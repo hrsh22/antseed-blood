@@ -1,0 +1,162 @@
+/// What the buyer tells its gateway: who was paid, and what it can do.
+///
+/// Matches Antseed's `spend-feed.ts` and `buyer-policy-probe.ts` in `apps/cli/src/gateway`.
+namespace gateway.feed
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Reporting,
+    /// The buyer is too old to report.
+    Unsupported,
+    /// The buyer doesn't know this gateway's secret.
+    Unauthorized,
+    Unreachable,
+}
+
+pub const PATH: str = "/_antseed/attributed-spend"
+pub const ABILITIES: str = "/_antseed/attributed-spend?capabilitiesOnly=1"
+/// The ability to keep a request with free sellers.
+pub const FREE_ONLY: str = "free-only-routing"
+
+pub struct Feed {
+    pub state: State,
+    /// New payments were recorded since someone last looked.
+    pub news: bool,
+    /// Which run of the buyer the numbers below belong to.
+    priv boot: str,
+    priv after: u64,
+}
+
+pub fn Feed.new() -> Feed { Feed { state: .Unreachable, news: false, boot: "", after: 0 } }
+
+/// Where the next page is.
+pub fn Feed.path(f: Feed) -> str { "$PATH?after=${f.after}" }
+
+/// An amount in millionths of a dollar or a number of tokens, as a text or a number. Unreadable is 0.
+priv fn amount(f: gateway.json.Fields, src: [u8], name: str) -> u64 {
+    let n = if f.text(src, name) is .Some(t) { std.num.parse_f64(gateway.models.trim(t)) ?? 0.0 } else { f.number(src, name) ?? 0.0 }
+    if n >= 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n { n.to_u64() } else { 0 }
+}
+
+/// A page of payments.
+pub struct Page { boot: str, cursor: u64, oldest: u64, pub payments: Vec<gateway.store.Payment> }
+
+priv fn payment(src: [u8], boot: str) -> Option<gateway.store.Payment> {
+    let .Some(f) = gateway.json.fields(src) else { return .None }
+    let .Some(tag) = f.text(src, "tag") else { return .None }
+    .Some(gateway.store.Payment {
+        reference: "spend:$boot:${amount(f, src, "seq")}", tag, identity: f.text(src, "buyerIdentity") ?? "", seller: f.text(src, "sellerPeerId"),
+        amount: amount(f, src, "amountUsdc"), input: amount(f, src, "inputTokens"), cached: amount(f, src, "cachedInputTokens"), output: amount(f, src, "outputTokens"),
+        at: amount(f, src, "at"), routing: (f.text(src, "purpose") ?? "") == "routing", exact: f.text(src, "requestId") is .Some(_),
+    })
+}
+
+priv fn read_page(src: [u8]) -> Option<Page> {
+    let .Some(f) = gateway.json.fields(src) else { return .None }
+    let .Some(boot) = f.text(src, "bootId") else { return .None }
+    let .Some(raw) = f.get(src, "events") else { return .None }
+    let .Some(events) = gateway.json.items(raw) else { return .None }
+    let page = Page { boot: boot.clone(), cursor: amount(f, src, "cursor"), oldest: amount(f, src, "oldestSeq"), payments: Vec.new() }
+    for (from, to) in events { if payment(raw[from..to], boot) is .Some(p) { page.payments.push(p) } }
+    .Some(page)
+}
+
+/// Whether a page lists an ability.
+pub fn lists(src: [u8], ability: str) -> bool {
+    let .Some(f) = gateway.json.fields(src) else { return false }
+    let .Some(raw) = f.get(src, "capabilities") else { return false }
+    let .Some(items) = gateway.json.items(raw) else { return false }
+    for (from, to) in items { if gateway.json.text(raw[from..to]) is .Some(name) && name == ability { return true } }
+    false
+}
+
+/// What the buyer's status says about reporting. A page still has to be readable.
+priv fn state_of(status: u16) -> State {
+    match status.to_u64() { 200 => .Reporting, 404 => .Unsupported, 401 | 403 => .Unauthorized, _ => .Unreachable }
+}
+
+priv fn Feed.become(mut f: Feed, state: State) needs { std.sys.Stdio } {
+    if f.state == state { return }
+    f.state = state
+    let text = match state {
+        .Reporting => "reporting", .Unsupported => "unsupported", .Unreachable => "unreachable",
+        .Unauthorized => "unauthorized (the buyer rejected the gateway control secret: run the gateway and the buyer with the same data dir, or set ANTSEED_GATEWAY_CONTROL_SECRET to the same value for both)",
+    }
+    std.sys.Stdio.eprintln("[gateway] spend feed: $text")
+}
+
+/// The buyer didn't answer.
+pub fn Feed.silent(mut f: Feed) needs { std.sys.Stdio } { f.become(.Unreachable) }
+
+/// Reads an answer about abilities only. Someone else records the payments then.
+pub fn Feed.saw(mut f: Feed, status: u16, body: [u8]) needs { std.sys.Stdio } {
+    let state = state_of(status)
+    if state == .Reporting && gateway.json.fields(body) is .None { state = .Unsupported }
+    f.become(state)
+}
+
+/// Reads a page and records what's on it. True when there's another page to ask for right away.
+pub fn Feed.take(mut f: Feed, mut store: gateway.store.Store, status: u16, body: [u8]) -> bool needs { sqlite.Native, std.sys.Stdio } fails { sqlite.Error } {
+    let state = state_of(status)
+    if state != .Reporting { f.become(state); return false }
+    let .Some(page) = read_page(body) else { f.become(.Unsupported); return false }
+    f.become(.Reporting)
+    if page.boot != f.boot {
+        // Another run numbers its payments from 1 again.
+        f.boot = page.boot.clone()
+        if f.after > 0 {
+            f.after = 0
+            return true
+        }
+    }
+    if f.after > 0 && page.oldest > f.after + 1 { std.sys.Stdio.eprintln("[gateway] spend feed dropped events ${f.after + 1}-${page.oldest - 1}") }
+    let added = store.record_all(page.payments)?
+    if added > 0 {
+        f.news = true
+        std.sys.Stdio.eprintln("[gateway] recorded $added spend event(s)")
+    }
+    let advanced = page.cursor > f.after
+    f.after = page.cursor
+    advanced && !page.payments.is_empty()
+}
+
+// --- routing policies ---
+
+/// Whether the buyer applies the policies it's sent.
+@derive(Copy, Eq, Show)
+pub enum Support { Yes, No, Unknown }
+
+pub struct Policies { pub support: Support, priv seen_at: Option<u64>, priv silent: bool, priv asked: bool, priv warned: bool }
+
+/// A buyer that restarts is trusted to still know policies for this long.
+priv const TRUST: u64 = 120_000
+
+pub fn Policies.new() -> Policies { Policies { support: .Unknown, seen_at: .None, silent: true, asked: false, warned: false } }
+
+/// How long to wait before asking again.
+pub fn Policies.again(p: Policies) -> u64 { if p.silent { 5_000 } else { 60_000 } }
+
+/// Notes an answer to the test question. `.None` when none came.
+pub fn Policies.heard(mut p: Policies, answer: Option<bool>, port: u16, now: u64) needs { std.sys.Stdio } {
+    let next = if answer is .Some(good) { if good { Support.Yes } else { Support.No } } else { Support.Unknown }
+    p.silent = next == .Unknown
+    if next == .Yes { p.seen_at = .Some(now) } else if next == .No { p.seen_at = .None }
+    if next == .Unknown && p.seen_at is .Some(at) && now - at < TRUST { next = .Yes }
+    let news = next != p.support || !p.asked
+    p.support = next
+    p.asked = true
+    if !news { return }
+    match next {
+        .No => std.sys.Stdio.eprintln("[gateway] WARNING: the buyer on port $port does not accept this gateway's routing policies (an older antseed buyer, or a different gateway control secret). Paid requests from keys whose policy restricts sellers are refused with 503 buyer_policy_unsupported until the buyer is upgraded and shares the control secret.")
+        .Unknown => std.sys.Stdio.eprintln("[gateway] WARNING: cannot reach the buyer on port $port to confirm it applies routing policies; keys whose policy restricts sellers are refused until it answers.")
+        .Yes => if p.warned { std.sys.Stdio.eprintln("[gateway] The buyer now applies routing policies.") }
+    }
+    p.warned = next != .Yes
+}
+
+/// Whether an answer to the test question comes from a buyer that reads policies.
+pub fn previews(status: u16, body: [u8]) -> bool {
+    if status != 200u16 { return false }
+    let .Some(f) = gateway.json.fields(body) else { return false }
+    if f.get(body, "candidates") is .Some(raw) { gateway.json.is_array(raw) } else { false }
+}

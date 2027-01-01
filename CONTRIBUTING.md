@@ -8,8 +8,7 @@ accept.
 - **Found a bug?** Open an issue, or go straight to a pull request with a test that fails without your
   fix.
 - **Want to add something?** Open an issue first, so nobody builds something that won't be merged. The
-  [status table](README.md#status) shows what is planned. The first version only does chat
-  completions.
+  goal is the gateway. Antseed's buyer, sellers and contracts stay Antseed's own.
 - **Found a security problem?** Report it privately, as [SECURITY.md](SECURITY.md) describes. Never in
   a public issue or pull request.
 - **Problem with the official Antseed app, or with Blood itself?** Report it to
@@ -23,15 +22,19 @@ Install Blood 0.0.30 as the [README](README.md#try-it) shows, then run what CI r
 blood check
 blood test
 blood lint
-mkdir -p build && blood build antseed.main -o build/antseed
-node tools/live.mjs ../antseed-upstream    # needs the official seller from the README
+mkdir -p build && blood build gateway.main -o build/gateway && blood build antseed.main -o build/antseed
+# These need Antseed next to this folder, as the README shows.
+node --no-warnings tools/compare.mjs ../antseed-upstream
+node --no-warnings tools/children.mjs ../antseed-upstream
+node --no-warnings tools/whole.mjs ../antseed-upstream
+node tools/live.mjs ../antseed-upstream
 ```
 
 Two rules matter more than the rest:
 
-1. **The official code decides.** This program must send and sign exactly what official Antseed does.
-   Anything signed or sent needs a test against the official code's own answer, made with
-   `tools/vectors.mjs`. Don't type expected bytes by hand.
+1. **The official code decides.** This program must answer, send and sign exactly what official
+   Antseed does. Anything new needs a test against the official code's own answer, in `tools/compare.mjs`
+   or a vectors file. Don't type expected bytes by hand.
 2. **Never test with real money.** No mainnet, no real wallet, no real keys, not even in a screenshot
    or a log.
 

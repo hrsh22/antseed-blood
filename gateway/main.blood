@@ -1,0 +1,91 @@
+/// The command line.
+namespace gateway
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[gateway] $text") }
+
+priv fn other(why: str) -> gateway.config.Problem { gateway.config.Problem.Other { why: why.clone() } }
+
+/// Whether anyone listens on a port of this machine.
+priv fn answers(port: u16) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0i64, nsec: 400_000_000i64 })) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Opens the database, or tells which version it has when that's another one. 0 is none at all.
+priv fn open(path: str) -> Result<gateway.store.Store, u64> needs { std.sys.Fs, sqlite.Native } fails { gateway.config.Problem } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err(0) }
+    try { .Ok(gateway.store.Store.open(path)?) } catch {
+        gateway.store.OtherVersion { found } => .Err(found)
+        sqlite.Error.Busy => fail other("the database $path is busy")
+        sqlite.Error.Constraint { what } => fail other("the database $path can't be read: $what")
+        sqlite.Error.Failed { what, .. } => fail other("the database $path can't be read: $what")
+    }
+}
+
+/// How long Antseed's own gateway may take to make the database ready.
+priv const PREPARE: u64 = 120_000
+
+/// Opens the database. Only Antseed's own gateway creates and upgrades it, so that one runs first if needed.
+priv fn database(c: gateway.config.Config) -> gateway.store.Store needs { gateway.Os, sqlite.Native } fails { gateway.config.Problem } {
+    let path = c.database()
+    let wanted = gateway.store.VERSION
+    let first = open(path)?
+    let found = match move first { .Ok(store) => return store, .Err(version) => version }
+    if found > wanted { fail other("the database $path has version $found, and this program knows $wanted. Use a newer antseed-blood.") }
+    say(if found == 0 { "making the database with Antseed's own gateway" } else { "upgrading the database from version $found with Antseed's own gateway" })
+    let official = gateway.child.Official.new()
+    defer (move official).close()
+    let from = std.sys.Clock.now() / 1_000_000
+    if !official.want(c, from) { fail other("${c.antseed} can't be started") }
+    while true {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let now = std.sys.Clock.now() / 1_000_000
+        let again = open(path) catch { _ => Result<gateway.store.Store, u64>.Err(0) }
+        if move again is .Ok(store) {
+            official.stop(now)
+            while !official.is_gone() && std.sys.Clock.now() / 1_000_000 - now < 30_000 { std.sys.Clock.sleep(std.time.millis(50)) }
+            return store
+        }
+        if official.is_gone() { fail other("Antseed's own gateway ended before the database was ready") }
+        if now - from > PREPARE { fail other("Antseed's own gateway didn't make the database ready. Is ${c.antseed} the version that goes with this program?") }
+    }
+    fail other("unreachable")
+}
+
+priv fn listen(c: gateway.config.Config) -> std.os.Fd needs { std.sys.Net } fails { gateway.config.Problem } {
+    let address = std.sys.SocketAddr.v4(c.host, c.port)
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1_024i32 }) catch { e => fail other("can't listen on ${address.text()}: $e") }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail other("can't listen: $e") } }
+    fd
+}
+
+priv fn run() needs { gateway.Os, sqlite.Native, std.os.Libc } fails { gateway.config.Problem } {
+    let c = gateway.config.read(std.os.args())?
+    std.sys.Process.ignore_sigpipe()
+    let secret = c.secret()?
+    let store = database(c)?
+    let wall = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+    let left = store.end_abandoned(wall, wall) ?? 0
+    if left > 0 { say("closed $left request(s) an earlier run left open") }
+    if !c.console && !(store.has_keys() ?? true) {
+        store.close()
+        fail other("No active API keys. Create one with `antseed gateway key create --label <name>`.")
+    }
+    let listener = listen(c) catch { e => { store.close(); fail e } }
+    let found = c.runs_buyer && answers(c.buyer_port)
+    c.note_buyer_port()
+    say("listening on http://${c.host.text()}:${c.port}/v1")
+    if c.console { say("console: ${c.public_url}/console") }
+    gateway.server.serve(move c, secret, move store, move listener, found) catch { e => fail other("$e") }
+}
+
+pub fn main() -> u8 needs { gateway.Os } {
+    provide { sqlite.Native, std.os.Libc } {
+        try { run()?; 0u8 } catch {
+            gateway.config.Problem.Help => { std.sys.Stdio.eprintln(gateway.config.USAGE); 0u8 }
+            gateway.config.Problem.Usage { why } => { std.sys.Stdio.eprintln("gateway: $why\n\n${gateway.config.USAGE}"); 2u8 }
+            gateway.config.Problem.Other { why } => { std.sys.Stdio.eprintln("gateway: $why"); 1u8 }
+        }
+    }
+}

@@ -1,0 +1,461 @@
+/// An answer on its way back: pass it on, note what it says about itself, and close the request in the log.
+namespace gateway.server
+
+/// Above this, the answer waits at the other side until the client has caught up.
+priv const MAX_WAITING: u64 = 262_144
+priv const MAX_REWRITTEN: u64 = 16_384
+priv const MAX_PROBLEM: u64 = 16_384
+
+priv fn error_body(kind: str, code: str, message: str) -> std.bytes.Bytes {
+    let inner = gateway.json.Object.new()
+    inner.text("message", message)
+    inner.text("type", kind)
+    inner.text("code", code)
+    let out = gateway.json.Object.new()
+    out.raw("error", inner.finish().view_of())
+    out.finish()
+}
+
+/// Answers the client without the buyer.
+fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [gateway.http1.Header], body: [u8]) needs { gateway.Os } {
+    s.up.drop(mut g.poll)
+    gateway.http1.put_status(mut s.client.tx, status)
+    gateway.http1.put_header(mut s.client.tx, "content-type", "application/json")
+    for h in extra { gateway.http1.put_header(mut s.client.tx, h.name, h.value) }
+    gateway.http1.put_header(mut s.client.tx, "connection", "close")
+    gateway.http1.put_header(mut s.client.tx, "content-length", "${body.len}")
+    gateway.http1.end_line(mut s.client.tx)
+    if s.req.method != "HEAD" { s.client.tx.push_bytes(body) }
+    s.head_sent = true
+    g.flush(mut s)
+}
+
+fn Gateway.refuse(mut g: Gateway, mut s: Session, status: u16, kind: str, code: str, message: str) needs { gateway.Os } {
+    g.answer(mut s, status, [], error_body(kind, code, message).view_of())
+}
+
+/// Everything is said. What's left only has to reach the client.
+fn Gateway.flush(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.up.drop(mut g.poll)
+    s.body = std.bytes.Bytes.new()
+    s.stage = .Flush
+    s.due = g.now + 120_000
+    s.push_out(g.now)
+}
+
+/// Sends what's waiting for the client. A client that takes nothing for two minutes at the end is given up.
+fn Session.push_out(mut s: Session, now: u64) needs { gateway.Os } {
+    if s.client.tx.is_empty() { return }
+    let before = s.client.tx.len()
+    if s.client.flush() == .Failed {
+        s.client.tx.clear()
+        s.unheard = true
+        return
+    }
+    if s.stage == .Flush && s.client.tx.len() < before { s.due = now + 120_000 }
+}
+
+/// Decides what to wait for next.
+fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    if s.unheard {
+        s.unheard = false
+        if s.stage != .Gone { g.left(mut s) }
+    }
+    if s.stage == .Flush && s.client.tx.is_empty() {
+        if s.whole { s.stage = .Gone } else {
+            // Closing now could take the answer away from a client that still sends.
+            s.client.finish()
+            s.stage = .Drain
+            s.due = g.now + 2_000
+        }
+    }
+    if s.stage == .Gone { return }
+    s.client.watch(mut g.poll, true, !s.client.tx.is_empty() || s.replaying)
+    if s.up.is_open() {
+        let sending = !s.up.tx.is_empty() || s.sent < s.body.len()
+        s.up.watch(mut g.poll, !s.up.connecting && !s.replaying && s.client.tx.len() < MAX_WAITING, s.up.connecting || sending)
+    }
+    if s.client.lost || s.up.lost {
+        say("the system can't watch another connection")
+        g.cut(mut s)
+    }
+}
+
+// --- to the buyer ---
+
+fn Gateway.connect(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    s.stage = .Connect
+    s.due = NEVER
+    let port = if s.handed { g.official.port } else { g.config.buyer_port }
+    let token = g.token()
+    match s.up.dial(mut g.poll, port, token) {
+        .Moved => g.connected(mut s),
+        .Blocked => (),
+        .Refused => g.refused(mut s),
+        .Ended | .Failed => g.unavailable(mut s, false),
+    }
+    g.settle(mut s)
+}
+
+fn Gateway.connected(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.stage = .Answer
+    s.due = NEVER
+    s.up.tx.push_bytes(s.head.view_of())
+    s.sent = 0
+    s.send_on()
+}
+
+/// Sends more of the request. When that fails, reading tells why.
+fn Session.send_on(mut s: Session) needs { gateway.Os } {
+    let step = s.up.flush()
+    if step == .Moved {
+        let (next, at) = s.up.send(s.body, s.sent)
+        step = next
+        s.sent = at
+    }
+    if step == .Failed || step == .Refused || step == .Ended {
+        s.up.tx.clear()
+        s.sent = s.body.len()
+    }
+}
+
+/// Nobody listens on the buyer's port. It may just be starting again, and hasn't seen the request.
+fn Gateway.refused(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    if s.handed { g.unavailable(mut s, true); return }
+    if s.since == 0 {
+        s.since = g.now
+        say("gateway holding request until the buyer is back: key=${s.who.key.id}")
+    }
+    if s.bound || g.now - s.since >= BUYER_WAIT { g.unavailable(mut s, true); return }
+    s.up.drop(mut g.poll)
+    s.stage = .Connect
+    s.due = g.now + 500
+}
+
+/// The buyer can't be reached, or went away without an answer.
+fn Gateway.unavailable(mut g: Gateway, mut s: Session, refused: bool) needs { gateway.Os, sqlite.Native } {
+    if s.handed { g.no_official(mut s); return }
+    let message = "Antseed buyer proxy is unavailable"
+    say("gateway upstream error: key=${s.who.key.id} tag=${s.tag}")
+    g.end(mut s, 502u16, .Some(gateway.shape.Problem { code: "buyer_unavailable", message: .Some(message.clone()) }))
+    // It was never accepted, so nobody can charge for it.
+    if refused { g.holds.release(s.tag) }
+    g.refuse(mut s, 502u16, "api_error", "buyer_unavailable", message)
+}
+
+/// The buyer's side can be read, written to, or ended.
+fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads: bool, writes: bool) needs { gateway.Os, sqlite.Native } {
+    if s.up.connecting {
+        if writes {
+            match s.up.settle() {
+                .Moved => g.connected(mut s),
+                .Blocked => (),
+                .Refused => g.refused(mut s),
+                .Ended | .Failed => g.unavailable(mut s, false),
+            }
+        }
+        g.settle(mut s)
+        return
+    }
+    if writes { s.send_on() }
+    if reads && !s.replaying {
+        match s.up.read(65_536) {
+            .Moved => g.take_answer(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
+            .Blocked => (),
+            .Ended => if s.stage == .Answer { g.unavailable(mut s, false) }
+                else if s.intake.end() { g.completed(mut s, mut asking) catch { e => g.trouble(mut s, "$e") } }
+                else { g.broken(mut s, "") }
+            .Refused | .Failed => if s.stage == .Answer { g.unavailable(mut s, false) } else { g.broken(mut s, "the connection failed") }
+        }
+    }
+    g.settle(mut s)
+}
+
+// --- back to the client ---
+
+fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    while s.stage == .Answer {
+        let end = gateway.http1.head_end(s.up.rx.view_of()) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        let .Some(len) = end else { return }
+        let res = gateway.http1.read_response(s.up.rx.view_range(0, len)) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        s.up.rx.consume(len)
+        if res.status >= 200u16 { g.take_answer_head(mut s, res) }
+    }
+    let data = std.bytes.Bytes.new()
+    s.intake.take(mut s.up.rx, mut data) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.broken(mut s, "the answer isn't valid HTTP"); return } }
+    if !data.is_empty() {
+        if s.counts { s.usage.push(data.view_of()) }
+        if s.first.len() < s.first_most { s.first.push_bytes(data.view_range(0, std.num.min(data.len(), s.first_most - s.first.len()))) }
+        if s.stage == .Collect {
+            s.kept.push_bytes(data.view_of())
+            // Only a short answer can be the one that's changed.
+            if s.rewrite == .Credits && s.kept.len() > MAX_REWRITTEN {
+                s.put_head(s.res.status, .None)
+                s.pass_on(s.kept.view_of())
+                s.kept = std.bytes.Bytes.new()
+                s.stage = .Stream
+            }
+        } else {
+            if s.copy.is_on() && !s.copy.add(mut g.shelf, data.view_of()) {
+                say("gateway stream too large to keep for a retry: tag=${s.tag}")
+                if s.away { g.abandon(mut s); return }
+            }
+            if !s.away { s.pass_on(data.view_of()) }
+        }
+    }
+    if s.intake.is_done() { g.completed(mut s, mut asking)? } else { s.push_out(g.now) }
+}
+
+fn Session.pass_on(mut s: Session, data: [u8]) {
+    if s.chunked { gateway.http1.put_chunk(mut s.client.tx, data) } else { s.client.tx.push_bytes(data) }
+}
+
+priv fn short(headers: Vec<gateway.http1.Header>, name: str) -> Option<str> {
+    let text = gateway.shape.clip(gateway.http1.value(headers, name), 200)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn is_peer_id(text: str) -> bool {
+    if text.len != 40 { return false }
+    for i in 0..text.len { if std.enc.hex_nibble(text.byte(i)) is .None { return false } }
+    true
+}
+
+/// What the answer's head says about who served it, for the log.
+priv fn outcome_of(res: gateway.http1.Response, prefix: str) -> gateway.store.Outcome {
+    let h = res.headers
+    let o = gateway.store.Outcome {
+        seller: short(h, "x-antseed-peer-id"), served_model: short(h, "x-antseed-service"), selection: gateway.shape.selection(gateway.http1.value(h, "x-antseed-route-selection")),
+        latency_ms: gateway.shape.millis(h, "x-antseed-latency-ms"),
+    }
+    if res.status < 400u16 { o.first_token_ms = gateway.shape.millis(h, "x-antseed-first-token-ms") }
+    let router = std.text.ascii_lower_str(gateway.models.trim(gateway.http1.value(h, "x-antseed-router-peer-id")))
+    if is_peer_id(router) {
+        o.router = .Some(router)
+        o.router_service = short(h, "x-antseed-router-service")
+        if gateway.shape.number(h, "x-antseed-router-rank") is .Some(n) && n > 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n { o.router_rank = .Some(n.to_u64()) }
+    }
+    // Images and speech have a price of their own, so free tokens don't make them free.
+    let unit = gateway.http1.value(h, "x-antseed-unit-priced")
+    let per_unit = unit == "1" || (unit != "0" && prefix == gateway.shape.SPEECH)
+    o.free = gateway.http1.value(h, "x-antseed-free-tier") == "covered" || (!per_unit && gateway.shape.is_free_seller(h))
+    o
+}
+
+fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: gateway.http1.Response) needs { gateway.Os } {
+    s.intake = gateway.pipe.Body.of(if s.req.method == "HEAD" { .Empty } else { res.framing })
+    s.res = res
+    s.responded = g.wall
+    s.stage = .Stream
+    if s.sent >= s.body.len() {
+        s.body = std.bytes.Bytes.new()
+        s.sent = 0
+    }
+    if s.handed {
+        if s.route.prefix == "/v1/key" && s.res.status == 200u16 && g.holds.held(.Key, s.who.key.id) > 0 {
+            s.rewrite = .Held
+            s.stage = .Collect
+        } else { s.put_head(s.res.status, .None) }
+        return
+    }
+    let status = s.res.status
+    let kind = std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type"))
+    s.outcome = outcome_of(s.res, s.route.prefix)
+    s.buyer_request = gateway.http1.find(s.res.headers, "x-antseed-request-id")
+    if status >= 400u16 { s.first_most = std.num.max(s.first_most, MAX_PROBLEM) }
+    else if s.model is .Some(_) && !kind.starts_with("video/") && !kind.starts_with("audio/") {
+        s.counts = true
+        s.usage = gateway.usage.Reader.new(kind)
+    }
+    if status == 200u16 && s.route.prefix == gateway.shape.MODELS && (s.policy.models is .Some(_) || s.zero_cap) { s.rewrite = .Models }
+    else if status == 402u16 && kind.starts_with("application/json") { s.rewrite = .Credits }
+    if s.rewrite != .No { s.stage = .Collect; return }
+    if status == 200u16 && !s.print.is_empty() && kind.starts_with("text/event-stream") { s.copy = gateway.keep.Copy.start() }
+    s.put_head(status, .None)
+}
+
+/// Starts the client's answer. `len` is its length when it was changed here.
+fn Session.put_head(mut s: Session, status: u16, len: Option<u64>) {
+    gateway.http1.put_status(mut s.client.tx, status)
+    for h in s.res.headers { if !gateway.shape.is_hop_by_hop(h.name) && h.name != "content-length" { gateway.http1.put_header(mut s.client.tx, h.name, h.value) } }
+    gateway.http1.put_header(mut s.client.tx, "connection", "close")
+    if !s.handed { gateway.http1.put_header(mut s.client.tx, "x-antseed-gateway-tag", s.tag) }
+    let size = if len is .Some(_) { len } else if s.res.framing is .Sized { len: known } { Option.Some(known) } else { Option<u64>.None }
+    if size is .Some(n) { gateway.http1.put_header(mut s.client.tx, "content-length", "$n") }
+    else if !(s.res.framing is .Empty) && s.req.minor == 1u8 {
+        gateway.http1.put_header(mut s.client.tx, "transfer-encoding", "chunked")
+        s.chunked = s.req.method != "HEAD"
+    }
+    gateway.http1.end_line(mut s.client.tx)
+    s.head_sent = true
+}
+
+/// The whole answer arrived.
+fn Gateway.completed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    s.up.drop(mut g.poll)
+    match s.rewrite {
+        .Models if s.stage == .Collect => {
+            let (status, changed) = gateway.shape.visible_models(s.kept.view_of(), s.policy, s.zero_cap)
+            g.finish_with(mut s, status, if changed is .Some(b) { b.clone() } else { s.kept.clone() })
+        }
+        .Held if s.stage == .Collect => {
+            let changed = gateway.shape.with_held(s.kept.view_of(), g.holds.held(.Key, s.who.key.id))
+            g.finish_with(mut s, 200u16, if changed is .Some(b) { b.clone() } else { s.kept.clone() })
+        }
+        .Credits if s.stage == .Collect => {
+            let ending = gateway.shape.out_of_credits(s.kept.view_of())
+            let .Some(words) = ending else { g.finish_with(mut s, 402u16, s.kept.clone()); return }
+            s.ending = words
+            let .Some(workspace) = g.store.workspace(s.who.key.workspace)? else { g.finish_with(mut s, 402u16, s.kept.clone()); return }
+            // The address is only named when this key pays from the workspace's own wallet.
+            let same = workspace.identity == s.who.key.identity
+            s.who.workspace = .Some(workspace)
+            if !same { g.credited(mut s, .None); return }
+            s.stage = .Wallet
+            g.ask(mut asking, .Wallet(s.client.token), gateway.call.Question { port: g.config.buyer_port, path: "/_antseed/buyer-identities", wait: 1_000 })
+        }
+        _ => {
+            let failed = s.intake.trailer("x-antseed-stream-error")
+            let status = s.res.status
+            if failed is .Some(code) && !code.is_empty() {
+                let message = s.intake.trailer("x-antseed-stream-error-message") ?? ""
+                let problem = gateway.shape.Problem { code: gateway.shape.clip(code, 100), message: .Some(if message.is_empty() { "Upstream stream failed" } else { gateway.shape.clip(message, 500) }) }
+                g.end(mut s, if status >= 400u16 { status } else { 502u16 }, .Some(problem))
+                // Asking again should bring a better one.
+                s.copy.forget(mut g.shelf)
+            } else { g.end(mut s, status, .None) }
+            s.over = true
+            if s.away {
+                s.stage = if s.copy.is_on() { .Kept } else { .Gone }
+                return
+            }
+            if s.chunked { gateway.http1.put_last_chunk(mut s.client.tx) }
+            g.flush(mut s)
+        }
+    }
+}
+
+/// Sends an answer that was changed here.
+fn Gateway.finish_with(mut g: Gateway, mut s: Session, status: u16, body: std.bytes.Bytes) needs { gateway.Os, sqlite.Native } {
+    s.put_head(status, .Some(body.len()))
+    s.client.tx.push_bytes(body.view_of())
+    s.kept = std.bytes.Bytes.new()
+    g.end(mut s, status, .None)
+    g.flush(mut s)
+}
+
+/// The wallet's address is known, or won't be.
+fn Gateway.credited(mut g: Gateway, mut s: Session, wallet: Option<str>) needs { gateway.Os, sqlite.Native } {
+    let name = if s.who.workspace is .Some(w) { w.name.clone() } else { "" }
+    let message = "${gateway.shape.out_of_credits_text(name, wallet)}${s.ending}"
+    g.finish_with(mut s, 402u16, gateway.shape.with_message(s.kept.view_of(), message))
+    g.settle(mut s)
+}
+
+/// The answer stopped before its end.
+fn Gateway.broken(mut g: Gateway, mut s: Session, why: str) needs { gateway.Os, sqlite.Native } {
+    let message = if why.is_empty() { "Upstream response stream ended before completing" } else { "Upstream response stream interrupted: $why" }
+    let status = s.res.status
+    if !s.handed { say("gateway upstream stream interrupted: key=${s.who.key.id} tag=${s.tag} ($message)") }
+    g.end(mut s, if s.head_sent && status >= 400u16 { status } else { 502u16 }, .Some(gateway.shape.Problem { code: "upstream_stream_interrupted", message: .Some(message.clone()) }))
+    s.copy.forget(mut g.shelf)
+    // Without its proper end, the client can tell that something is missing.
+    if s.head_sent { g.flush(mut s) } else { g.refuse(mut s, 502u16, "api_error", "upstream_stream_interrupted", message) }
+}
+
+// --- the end ---
+
+/// Closes the request in the log. Only the first call counts.
+fn Gateway.end(mut g: Gateway, mut s: Session, status: u16, problem: Option<gateway.shape.Problem>) needs { gateway.Os, sqlite.Native } {
+    if s.tag.is_empty() || s.ended { return }
+    s.ended = true
+    let tokens = if s.counts { s.usage.finish() } else { Option<gateway.usage.Tokens>.None }
+    let outcome = std.mem.replace(mut s.outcome, gateway.store.Outcome {})
+    if outcome.latency_ms is .None { outcome.latency_ms = .Some(if g.wall > s.started { g.wall - s.started } else { 0 }) }
+    if outcome.first_token_ms is .Some(_) && tokens is .Some(t) && t.output >= 20 && g.wall > s.responded {
+        let speed = t.output.to_f64() / ((g.wall - s.responded).to_f64() / 1000.0)
+        outcome.tokens_per_second = .Some(std.f64.floor(speed * 10.0 + 0.5) / 10.0)
+    }
+    let why = if status < 400u16 { Option<gateway.shape.Problem>.None } else if problem is .Some(p) { Option.Some(gateway.shape.Problem { code: p.code.clone(), message: p.message.clone() }) } else { Option.Some(gateway.shape.problem(s.first.view_of(), status)) }
+    let keeps = s.request_text is .Some(_)
+    let ended = gateway.store.Ended {
+        tag: s.tag.clone(), status, buyer_request: s.buyer_request.clone(), at: g.wall, problem: why, outcome: .Some(outcome), tokens,
+        request_text: s.request_text.clone(), answer_text: if keeps { .Some(std.text.from_utf8_lossy(s.first.view_of())) } else { .None },
+    }
+    g.store.end(ended) catch { e => say("gateway could not record request ${s.tag}: $e") }
+    g.holds.finish(s.tag, g.now)
+}
+
+/// The client went away.
+fn Gateway.left(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    if s.copy.is_on() && g.stopping_at is .None && (s.stage == .Stream || s.stage == .Flush) {
+        // Its connection may just have failed. The answer goes on for a while, in case it asks again.
+        s.client.drop(mut g.poll)
+        s.away = true
+        s.replaying = false
+        s.due = g.now + gateway.keep.GRACE
+        if s.over { s.stage = .Kept }
+        return
+    }
+    let waiting = s.stage == .Connect
+    let streamed = s.stage == .Stream && s.route.kind == .Paid && s.res.status == 200u16
+        && std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type")).starts_with("text/event-stream")
+    if waiting || s.stage == .Answer || (streamed && !s.over) {
+        if !s.tag.is_empty() && !s.ended { say("gateway client closed before the buyer answered: key=${s.who.key.id}") }
+        s.buyer_request = .None
+        g.end(mut s, 499u16, .Some(gateway.shape.Problem { code: "client_closed_request", message: .Some("Client closed the request before the buyer answered") }))
+        // The buyer never saw it.
+        if waiting { g.holds.release(s.tag) }
+    } else { g.end(mut s, s.res.status, .None) }
+    s.stage = .Gone
+}
+
+/// Nobody comes back for the answer.
+fn Gateway.abandon(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    s.copy.forget(mut g.shelf)
+    s.away = false
+    g.left(mut s)
+}
+
+/// A client asks for an answer again: it gets everything from the start, and then the rest as it comes.
+fn Gateway.rejoin(mut g: Gateway, mut s: Session, move client: gateway.pipe.Pipe, minor: u8) needs { gateway.Os, sqlite.Native } {
+    let old = std.mem.replace(mut s.client, move client)
+    (move old).close(mut g.poll)
+    s.away = false
+    s.due = NEVER
+    s.stage = .Stream
+    s.replaying = true
+    s.copy.rewind()
+    s.req.minor = minor
+    s.chunked = false
+    s.put_head(s.res.status, .None)
+    g.replay(mut s)
+    g.settle(mut s)
+}
+
+/// Sends more of what a client missed. Only a little at a time, so that others don't wait for it.
+fn Gateway.replay(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    for _ in 0..8 {
+        if s.stage != .Stream || s.unheard || s.client.tx.len() >= MAX_WAITING { return }
+        let part = std.bytes.Bytes.new()
+        let more = s.copy.next(mut part) catch { e => { g.broken(mut s, "the kept answer can't be read: $e"); return } }
+        if !more {
+            s.replaying = false
+            if s.over {
+                if s.chunked { gateway.http1.put_last_chunk(mut s.client.tx) }
+                g.flush(mut s)
+            }
+            return
+        }
+        if !part.is_empty() { s.pass_on(part.view_of()) }
+        s.push_out(g.now)
+    }
+}
+
+/// The program stops and can't wait any longer.
+fn Gateway.cut(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    if s.stage == .Connect || s.stage == .Answer || (s.away && !s.over) {
+        g.end(mut s, 503u16, .Some(gateway.shape.Problem { code: "gateway_stopping", message: .Some("The gateway stopped before the buyer answered") }))
+    } else { g.end(mut s, s.res.status, .None) }
+    s.stage = .Gone
+}

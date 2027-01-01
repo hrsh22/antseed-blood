@@ -1,0 +1,147 @@
+/// A small, safe API over SQLite: run a statement, or read its rows.
+///
+/// Statements are prepared once and kept for the life of the connection. A [[Db]] belongs to one thread.
+namespace sqlite
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Another program held the lock for longer than the busy timeout.
+    Busy,
+    /// A `UNIQUE`, `NOT NULL` or foreign key rule refused the change.
+    Constraint { what: str },
+    /// Anything else. `what` is SQLite's own message, for the log.
+    Failed { code: i32, what: str },
+}
+
+@derive(Eq, Show)
+pub enum Value { Null, Int(i64), Real(f64), Text(str) }
+
+pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn int(n: u64) -> Value { .Int(n.to_i64()) }
+pub fn maybe_text(s: Option<str>) -> Value { if s is .Some(v) { .Text(v.clone()) } else { .Null } }
+pub fn maybe_int(n: Option<u64>) -> Value { if n is .Some(v) { .Int(v.to_i64()) } else { .Null } }
+
+/// One row, in the order of the statement's columns.
+pub struct Row { pub values: Vec<Value> }
+
+pub fn Row.text(r: Row, i: u64) -> Option<str> { if r.values[i] is .Text(s) { .Some(s.clone()) } else { .None } }
+pub fn Row.int(r: Row, i: u64) -> Option<i64> { if r.values[i] is .Int(n) { .Some(n) } else { .None } }
+/// The column as a count, or `.None` when it's `NULL`, negative or not a whole number.
+pub fn Row.count(r: Row, i: u64) -> Option<u64> { if r.values[i] is .Int(n) && n >= 0i64 { .Some(n.to_u64()) } else { .None } }
+
+/// An open database.
+pub linear struct Db {
+    priv raw: u64,
+    priv statements: Map<str, u64>,
+}
+
+priv fn error_of(raw: u64, code: i32) -> Error needs { Native } {
+    let kind = code % 256i32
+    if kind == BUSY { return .Busy }
+    let out: [u8; 300] = [0u8; 300]
+    let len = Native.message(raw, mut out[0..300])
+    let what = std.text.from_utf8_lossy(out[0..std.num.clamp(len, 0i64, 300i64).to_u64()])
+    if kind == CONSTRAINT { .Constraint { what } } else { .Failed { code, what } }
+}
+
+/// Opens the file at `path`. Waits up to `busy_ms` when another program holds the lock.
+pub fn Db.open(path: str, busy_ms: u64, create: bool) -> Db needs { Native } fails { Error } {
+    let zero_ended = std.bytes.Bytes.new()
+    zero_ended.push_str(path)
+    zero_ended.push_byte(0u8)
+    let raw: u64 = 0
+    let code = Native.open(zero_ended.view_of(), if create { 1i32 } else { 0i32 }, mut raw)
+    if code != OK {
+        // SQLite hands out a handle even when it fails, to read the message from.
+        let why = if raw == 0 { Error.Failed { code, what: "could not allocate" } } else { error_of(raw, code) }
+        if raw != 0 { let _ = Native.close(raw) }
+        fail why
+    }
+    let _ = Native.extended_result_codes(raw, 1i32)
+    let _ = Native.busy_timeout(raw, std.num.min(busy_ms, 600_000).to_i32())
+    Db { raw, statements: Map.new() }
+}
+
+pub fn Db.close(move db: Db) needs { Native } {
+    let Db { raw, statements } = db
+    for stmt in statements.values_view() { let _ = Native.finalize(stmt) }
+    let _ = Native.close(raw)
+}
+
+priv fn Db.statement(mut db: Db, sql: str) -> u64 needs { Native } fails { Error } {
+    if db.statements.get_view_str(sql) is .Some(stmt) { return stmt }
+    let stmt: u64 = 0
+    let code = Native.prepare(db.raw, std.bytes.of_str(sql).view_of(), mut stmt)
+    if code != OK { fail error_of(db.raw, code) }
+    db.statements.insert(sql.clone(), stmt)
+    stmt
+}
+
+priv fn Db.bind(db: Db, stmt: u64, params: [Value]) needs { Native } fails { Error } {
+    if Native.bind_parameter_count(stmt).to_u64() != params.len { fail Error.Failed { code: 0i32, what: "wrong number of parameters" } }
+    for i in 0..params.len {
+        let at = (i + 1).to_i32()
+        let code = match params[i] {
+            .Null => Native.bind_null(stmt, at),
+            .Int(n) => Native.bind_int64(stmt, at, n),
+            .Real(x) => Native.bind_double(stmt, at, x),
+            .Text(s) => Native.bind_text(stmt, at, std.bytes.of_str(s).view_of()),
+        }
+        if code != OK { fail error_of(db.raw, code) }
+    }
+}
+
+priv fn read_column(stmt: u64, column: i32) -> Value needs { Native } {
+    let kind = Native.column_type(stmt, column)
+    if kind == TYPE_NULL { return .Null }
+    if kind == TYPE_INTEGER { return .Int(Native.column_int64(stmt, column)) }
+    if kind == TYPE_FLOAT { return .Real(Native.column_double(stmt, column)) }
+    let len = Native.column_len(stmt, column).to_u64()
+    let out = std.bytes.Bytes.zeroed(len)
+    let code = Native.column_copy(stmt, column, mut out.slice_mut(0, len))
+    assert code == OK
+    // Text written by another program can hold broken UTF-8. A blob reads as text too.
+    .Text((move out).into_str_lossy())
+}
+
+/// Runs a statement and returns its rows.
+pub fn Db.rows(mut db: Db, sql: str, params: [Value]) -> Vec<Row> needs { Native } fails { Error } {
+    let stmt = db.statement(sql)?
+    defer reset(stmt)
+    db.bind(stmt, params)?
+    let rows: Vec<Row> = Vec.new()
+    while true {
+        let code = Native.step(stmt)
+        if code == DONE { break }
+        if code != ROW { fail error_of(db.raw, code) }
+        rows.push(Row { values: [read_column(stmt, i.to_i32()) for i in 0..Native.column_count(stmt).to_u64()] })
+    }
+    rows
+}
+
+priv fn reset(stmt: u64) needs { Native } {
+    let _ = Native.reset(stmt)
+    let _ = Native.clear_bindings(stmt)
+}
+
+/// The first row, when there is one.
+pub fn Db.first(mut db: Db, sql: str, params: [Value]) -> Option<Row> needs { Native } fails { Error } {
+    let rows = db.rows(sql, params)?
+    if rows.is_empty() { .None } else { try rows.swap_remove(0) }
+}
+
+/// Runs a statement that changes something and returns how many rows it changed.
+pub fn Db.run(mut db: Db, sql: str, params: [Value]) -> u64 needs { Native } fails { Error } {
+    let _ = db.rows(sql, params)?
+    Native.changes(db.raw).to_u64()
+}
+
+/// True between [[Db.begin]] and [[Db.commit]] or [[Db.rollback]].
+pub fn Db.in_transaction(db: Db) -> bool needs { Native } { Native.get_autocommit(db.raw) == 0i32 }
+
+/// Starts a transaction and takes the write lock at once, so it can't fail halfway for want of it.
+pub fn Db.begin(mut db: Db) needs { Native } fails { Error } { let _ = db.run("BEGIN IMMEDIATE", [])? }
+pub fn Db.commit(mut db: Db) needs { Native } fails { Error } { let _ = db.run("COMMIT", [])? }
+
+/// Undoes the open transaction. Some errors make SQLite do that on its own, so this is safe to call anyway.
+pub fn Db.rollback(mut db: Db) needs { Native } { if db.in_transaction() { let _ = db.run("ROLLBACK", []) ?? 0 } }

@@ -1,0 +1,167 @@
+/// Compares what the gateway reads and changes with the official Antseed code.
+namespace gateway.shape_tests
+
+priv fn show(text: Option<str>) -> str { if text is .Some(t) { "`$t`" } else { "nothing" } }
+
+priv fn maybe(row: std.json.DocNode, key: str) -> Option<str> { gateway.testkit.node(row, key).as_str() }
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "paths lead to the official routes" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "routes")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let (method, target) = (gateway.testkit.text_at(row, 0) ?? "", gateway.testkit.text_at(row, 1) ?? "")
+        let want = gateway.testkit.row(row, 2)
+        let expected = if want.is_null() { "none" } else {
+            "Kind.${gateway.testkit.text(want, "kind")} ${gateway.testkit.text(want, "prefix")} ${gateway.testkit.text(want, "path")}"
+        }
+        let got = if gateway.shape.route(method, target) is .Some(r) { "${r.kind} ${r.prefix} ${r.path}" } else { "none" }
+        tally.same("$method $target", got, expected)
+    }
+    assert tally.wrong == 0
+}
+
+test "headers are kept back, and programs named, as in the official code" {
+    let doc = gateway.testkit.answers()?
+    let root = doc.root()
+    let tally = gateway.testkit.Tally {}
+    let passed = gateway.testkit.node(root, "passed")
+    for i in 0..passed.len() {
+        let row = gateway.testkit.row(passed, i)
+        let name = gateway.testkit.text_at(row, 0) ?? ""
+        tally.check("header $name", !gateway.shape.is_kept_back(name) == (gateway.testkit.row(row, 1).as_bool() ?? false))
+    }
+    let sources = gateway.testkit.node(root, "sources")
+    for i in 0..sources.len() {
+        let row = gateway.testkit.row(sources, i)
+        tally.same("source $i", gateway.shape.source(gateway.testkit.headers(gateway.testkit.row(row, 0))), gateway.testkit.text_at(row, 1) ?? "")
+    }
+    let free = gateway.testkit.node(root, "free")
+    for i in 0..free.len() {
+        let row = gateway.testkit.row(free, i)
+        let given = gateway.testkit.row(row, 0)
+        tally.check("free ${given.encode()}", gateway.shape.is_free_seller(gateway.testkit.headers(given)) == (gateway.testkit.row(row, 1).as_bool() ?? false))
+    }
+    assert tally.wrong == 0
+}
+
+test "a request names the same model and end user" {
+    let doc = gateway.testkit.answers()?
+    let root = doc.root()
+    let tally = gateway.testkit.Tally {}
+    let rows = gateway.testkit.node(root, "asked")
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let body = gateway.testkit.text(row, "body")
+        let got = gateway.shape.asked(bytes(body).view_of(), maybe(row, "type"), gateway.testkit.text(row, "header"))
+        tally.same("model in $body", show(got.model), show(maybe(row, "model")))
+        tally.same("user in $body", show(got.user), show(maybe(row, "user")))
+        tally.check("is $body an object", got.json == gateway.testkit.flag(row, "json"))
+    }
+    let forms = gateway.testkit.node(root, "forms")
+    for i in 0..forms.len() {
+        let row = gateway.testkit.row(forms, i)
+        let body = gateway.testkit.text(row, "body")
+        let got = gateway.shape.asked(bytes(body).view_of(), maybe(row, "type"), "")
+        tally.same("model in form $i ${gateway.testkit.text(row, "type")} $body", show(got.model), show(maybe(row, "model")))
+    }
+    assert tally.wrong == 0
+}
+
+test "presets change a body the same way" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "presets")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let preset = gateway.shape.Preset { model: gateway.testkit.text(row, "model"), params: gateway.testkit.text(row, "params"), prompt: maybe(row, "prompt") }
+        let got = gateway.shape.with_preset(bytes(gateway.testkit.text(row, "body")).view_of(), preset, gateway.testkit.text(row, "prefix"))
+        let text = if got is .Some(out) { out.to_str()? } else { "none" }
+        tally.same("preset $i", gateway.testkit.sorted(text), gateway.testkit.sorted(gateway.testkit.text(row, "result")))
+    }
+    assert tally.wrong == 0
+}
+
+test "failed answers are logged and rewritten the same way" {
+    let doc = gateway.testkit.answers()?
+    let root = doc.root()
+    let tally = gateway.testkit.Tally {}
+    let problems = gateway.testkit.node(root, "problems")
+    for i in 0..problems.len() {
+        let row = gateway.testkit.row(problems, i)
+        let got = gateway.shape.problem(bytes(gateway.testkit.text(row, "body")).view_of(), gateway.testkit.num(row, "status").to_u16())
+        tally.same("code $i", got.code, gateway.testkit.text(row, "code"))
+        tally.same("message $i", show(got.message), show(maybe(row, "message")))
+    }
+    let credits = gateway.testkit.node(root, "credits")
+    for i in 0..credits.len() {
+        let row = gateway.testkit.row(credits, i)
+        let body = bytes(gateway.testkit.text(row, "body"))
+        let got = if gateway.shape.out_of_credits(body.view_of()) is .Some(ending) {
+            let words = gateway.shape.out_of_credits_text("Team \"A\"", maybe(row, "wallet"))
+            gateway.testkit.sorted(gateway.shape.with_message(body.view_of(), "$words$ending").to_str()?)
+        } else { "none" }
+        tally.same("credits $i", got, if maybe(row, "result") is .Some(want) { gateway.testkit.sorted(want) } else { "none" })
+    }
+    assert tally.wrong == 0
+}
+
+test "model lists hide the same models" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "visible")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let models = gateway.testkit.node(row, "models")
+        let policy = gateway.policy.Policy {}
+        if models.is_array() { policy.models = .Some([gateway.testkit.text_at(models, k) ?? "" for k in 0..models.len()]) }
+        let body = gateway.testkit.text(row, "body")
+        let (status, changed) = gateway.shape.visible_models(bytes(body).view_of(), policy, gateway.testkit.flag(row, "hide"))
+        let text = if changed is .Some(out) { out.to_str()? } else { body }
+        tally.same("list $i", "$status ${gateway.testkit.sorted(text)}", "${gateway.testkit.num(row, "status")} ${gateway.testkit.sorted(gateway.testkit.text(row, "result"))}")
+    }
+    assert tally.wrong == 0
+}
+
+test "the reason a seller was picked is stored the same way" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "selections")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        tally.same("selection $i", show(gateway.shape.selection(gateway.testkit.text_at(row, 0) ?? "")), show(gateway.testkit.text_at(row, 1)))
+    }
+    assert tally.wrong == 0
+}
+
+test "answers report the same token counts however they arrive" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "streams")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let whole = std.bytes.Bytes.new()
+        whole.push_str(gateway.testkit.text(row, "before"))
+        let start = whole.len()
+        whole.resize(start + gateway.testkit.num(row, "fill"), 'x')
+        whole.push_str(gateway.testkit.text(row, "after"))
+        let reader = gateway.usage.Reader.new(gateway.testkit.text(row, "type"))
+        let splits = gateway.testkit.node(row, "splits")
+        let from: u64 = 0
+        for k in 0..splits.len() {
+            let to = gateway.testkit.row(splits, k).as_u64() ?? 0
+            reader.push(whole.view_range(from, to))
+            from = to
+        }
+        let want = gateway.testkit.node(row, "tokens")
+        let expected = if want.is_null() { "none" } else {
+            "${gateway.testkit.num(want, "inputTokens")} ${gateway.testkit.num(want, "cachedInputTokens")} ${gateway.testkit.num(want, "outputTokens")}"
+        }
+        let got = if reader.finish() is .Some(t) { "${t.input} ${t.cached} ${t.output}" } else { "none" }
+        tally.same("stream $i ${gateway.testkit.text(row, "before")}", got, expected)
+    }
+    assert tally.wrong == 0
+}

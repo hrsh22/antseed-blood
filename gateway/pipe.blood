@@ -1,0 +1,210 @@
+/// One connection that never waits: what has arrived on it, and what still has to be sent.
+namespace gateway.pipe
+
+/// How an attempt to read, write or connect went.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Something was read, or everything was sent.
+    Moved,
+    /// Nothing more can happen right now.
+    Blocked,
+    /// The other side is done sending.
+    Ended,
+    /// Nobody listens there, so nothing was sent.
+    Refused,
+    Failed,
+}
+
+pub linear struct Pipe {
+    priv fd: Option<std.os.Fd>,
+    /// Names this connection in the events of the poller.
+    pub token: u64,
+    priv reads: bool,
+    priv writes: bool,
+    /// The system couldn't watch this connection, so nothing would be heard from it again.
+    pub lost: bool,
+    pub connecting: bool,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+}
+
+/// A place for a connection that doesn't exist yet.
+pub fn Pipe.none() -> Pipe {
+    Pipe { fd: .None, token: 0, reads: false, writes: false, lost: false, connecting: false, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+pub fn Pipe.of(move fd: std.os.Fd, token: u64) -> Pipe {
+    Pipe { fd: .Some(fd), token, reads: false, writes: false, lost: false, connecting: false, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+priv fn Pipe.put(mut p: Pipe, move fd: std.os.Fd) needs { gateway.Os } {
+    let old = std.mem.replace(mut p.fd, .Some(fd))
+    if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+}
+
+/// Takes the connection out, and leaves a place for another.
+pub fn Pipe.take(mut p: Pipe) -> Pipe { std.mem.replace(mut p, Pipe.none()) }
+
+pub fn Pipe.is_open(p: Pipe) -> bool { p.fd is .Some(_) }
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else if code == std.os.ECONNREFUSED { .Refused } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// Starts connecting to a program on this machine. Ends an earlier connection first.
+pub fn Pipe.dial(mut p: Pipe, mut poll: std.sys.Poller, port: u16, token: u64) -> Step needs { gateway.Os } {
+    p.drop(mut poll)
+    let start = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) catch { e => return step_of(e) }
+    p.token = token
+    match move start {
+        .Connected { fd } => {
+            p.put(move fd)
+            .Moved
+        }
+        .InProgress { fd } => {
+            p.put(move fd)
+            p.connecting = true
+            .Blocked
+        }
+    }
+}
+
+/// Learns how connecting went, once the connection can be written to.
+pub fn Pipe.settle(mut p: Pipe) -> Step needs { gateway.Os } {
+    let .Some(fd) = p.fd else { return .Failed }
+    std.sys.Net.connect_finish(fd) catch { e => return step_of(e) }
+    p.connecting = false
+    .Moved
+}
+
+/// Reads once, up to `most` bytes, onto the end of `rx`.
+pub fn Pipe.read(mut p: Pipe, most: u64) -> Step needs { gateway.Os } {
+    let .Some(fd) = p.fd else { return .Failed }
+    let n = std.sys.Net.recv_upto(fd, mut p.rx, most) catch { e => return step_of(e) }
+    if n == 0 { .Ended } else { .Moved }
+}
+
+/// Sends `tx` as far as the connection takes it.
+pub fn Pipe.flush(mut p: Pipe) -> Step needs { gateway.Os } {
+    let sent: u64 = 0
+    let step = Step.Moved
+    {
+        let .Some(fd) = p.fd else { return .Failed }
+        while sent < p.tx.len() {
+            let n = std.sys.Net.send_from(fd, p.tx, sent) catch { e => { step = step_of(e); 0 } }
+            if n == 0 { break }
+            sent = sent + n
+        }
+    }
+    if sent == p.tx.len() {
+        p.tx.clear()
+        return .Moved
+    }
+    p.tx.consume(sent)
+    step
+}
+
+/// Sends `data` from `at` on, without copying it. Returns how far it got.
+pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs { gateway.Os } {
+    let .Some(fd) = p.fd else { return (.Failed, at) }
+    let sent = at
+    while sent < data.len() {
+        let n = std.sys.Net.send_from(fd, data, sent) catch { e => return (step_of(e), sent) }
+        if n == 0 { return (.Blocked, sent) }
+        sent = sent + n
+    }
+    (.Moved, sent)
+}
+
+/// Asks the poller to report when this can be read or written.
+pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bool) needs { gateway.Os } {
+    if p.reads == reads && p.writes == writes { return }
+    let .Some(fd) = p.fd else { return }
+    let known = p.reads || p.writes
+    let interest = std.sys.Interest.empty()
+    if reads { interest = interest.with(.Readable) }
+    if writes { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: p.token }
+    if interest.is_empty() {
+        std.sys.Poll.deregister_fd(mut poll, fd.borrow()) ?? ()
+    } else if known {
+        std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, interest) catch { std.sys.IoError { .. } => { p.lost = true } }
+    } else {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), token, interest) catch { std.sys.IoError { .. } => { p.lost = true } }
+    }
+    p.reads = reads
+    p.writes = writes
+}
+
+/// Tells the other side that nothing more will come.
+pub fn Pipe.finish(p: Pipe) needs { gateway.Os } {
+    if p.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
+}
+
+/// Ends the connection and forgets everything on it. The place can be used again.
+pub fn Pipe.drop(mut p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
+    p.watch(mut poll, false, false)
+    let old = std.mem.replace(mut p.fd, .None)
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    p.connecting = false
+    p.lost = false
+    p.token = 0
+    p.rx = std.bytes.Bytes.new()
+    p.tx = std.bytes.Bytes.new()
+}
+
+pub fn Pipe.close(move p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
+    p.drop(mut poll)
+    let Pipe { fd, .. } = p
+    if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
+}
+
+// --- bodies ---
+
+/// Takes a message's body out of what has arrived.
+pub struct Body { priv framing: gateway.http1.Framing, priv left: u64, priv chunks: gateway.http1.Chunks, priv done: bool }
+
+pub fn Body.of(framing: gateway.http1.Framing) -> Body {
+    let left = if framing is .Sized { len } { len } else { 0 }
+    let done = framing is .Empty || (framing is .Sized { .. } && left == 0)
+    Body { framing, left, chunks: gateway.http1.Chunks.new(), done }
+}
+
+pub fn Body.is_done(b: Body) -> bool { b.done }
+
+/// Moves the body's bytes from `rx` to `out`.
+pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { gateway.http1.Error } {
+    if b.done || rx.is_empty() { return }
+    match b.framing {
+        .Empty => (),
+        .UntilClose => {
+            out.push_bytes(rx.view_of())
+            rx.clear()
+        }
+        .Sized { .. } => {
+            let n = std.num.min(b.left, rx.len())
+            out.push_bytes(rx.view_range(0, n))
+            rx.consume(n)
+            b.left = b.left - n
+            b.done = b.left == 0
+        }
+        .Chunked => {
+            let n = b.chunks.feed(rx.view_of(), mut out)?
+            rx.consume(n)
+            b.done = b.chunks.is_done()
+        }
+    }
+}
+
+/// The other side closed the connection. True when that is how this body was meant to end.
+pub fn Body.end(mut b: Body) -> bool {
+    if b.framing is .UntilClose { b.done = true }
+    b.done
+}
+
+/// What came after a chunked body.
+pub fn Body.trailer(b: Body, name: str) -> Option<str> { gateway.http1.find(b.chunks.trailers, name) }

@@ -1,0 +1,318 @@
+/// HTTP/1.1 messages, as much as a gateway needs.
+///
+/// Strict where a message could be read two ways. Nothing is ever passed on as it was received: each
+/// side gets a head and a body written here, so the two sides can't disagree about where a body ends.
+namespace gateway.http1
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a valid message.
+    Bad,
+    /// The head or the trailers are longer than [[MAX_HEAD]].
+    HeadTooLarge,
+}
+
+/// Node's own limit for a head.
+pub const MAX_HEAD: u64 = 16_384
+priv const MAX_SIZE_LINE: u64 = 4_096
+
+/// A header. The name is in lower case. The value's bytes are kept as Latin-1 characters, as in Node.
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// How a message says where its body ends.
+@derive(Copy, Eq, Show)
+pub enum Framing { Empty, Sized { len: u64 }, Chunked, UntilClose }
+
+pub struct Request {
+    pub method: str,
+    pub target: str,
+    pub minor: u8,
+    pub headers: Vec<Header>,
+    pub framing: Framing,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub framing: Framing,
+}
+
+/// The value of a header. `name` must be in lower case.
+pub fn find(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if h.name == name { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// Like [[find]], with an empty text for a header that isn't there.
+pub fn value(headers: Vec<Header>, name: str) -> str { find(headers, name) ?? "" }
+
+// --- reading ---
+
+priv fn is_token(c: u8) -> bool {
+    if std.text.is_ascii_alnum(c) { return true }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-'
+        || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// One character per byte, as Node reads header values.
+pub fn latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes { let _ = out.push_scalar(b.to_u32()) }
+    out.into_str_lossy()
+}
+
+/// Headers Node keeps only once, whatever a message says twice.
+priv fn keeps_first(name: str) -> bool {
+    match name {
+        "age" | "authorization" | "content-length" | "content-type" | "etag" | "expires" | "from" | "host"
+            | "if-modified-since" | "if-unmodified-since" | "last-modified" | "location" | "max-forwards"
+            | "proxy-authorization" | "referer" | "retry-after" | "server" | "user-agent" => true,
+        _ => false,
+    }
+}
+
+priv fn add(mut headers: Vec<Header>, move name: str, move value: str) {
+    if name != "set-cookie" {
+        for i in 0..headers.len() {
+            if headers[i].name != name { continue }
+            if keeps_first(name) { return }
+            headers[i].value.push(if name == "cookie" { "; " } else { ", " })
+            headers[i].value.push(value)
+            return
+        }
+    }
+    headers.push(Header { name, value })
+}
+
+/// Reads `name: value` lines, each ending in CR LF.
+priv fn read_headers(lines: [u8]) -> Vec<Header> fails { Error } {
+    let headers: Vec<Header> = Vec.new()
+    let at: u64 = 0
+    while at < lines.len {
+        let .Some(len) = std.bytes.find_byte_opt(lines[at..lines.len], '\r') else { fail .Bad }
+        let line = lines[at..at + len]
+        if at + len + 1 >= lines.len || lines[at + len + 1] != '\n' { fail .Bad }
+        at = at + len + 2
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { fail .Bad }
+        if colon == 0 { fail .Bad }
+        for c in line[0..colon] { if !is_token(c) { fail .Bad } }
+        let raw = std.bytes.trim_ascii(line[colon + 1..line.len])
+        for c in raw { if c == '\n' || c == 0u8 { fail .Bad } }
+        add(mut headers, std.text.ascii_lower_str(latin1(line[0..colon])), latin1(raw))
+    }
+    headers
+}
+
+/// Where the head at the start of `rx` ends, its blank line included. `.None` while there's more to come.
+pub fn head_end(rx: [u8]) -> Option<u64> fails { Error } {
+    let blank: [u8; 4] = ['\r', '\n', '\r', '\n']
+    let window = std.num.min(rx.len, MAX_HEAD)
+    let at = std.bytes.find(rx, 0, window, blank[0..4])
+    if at != window { return .Some(at + 4) }
+    if rx.len >= MAX_HEAD { fail .HeadTooLarge }
+    .None
+}
+
+priv fn split_head(head: [u8]) -> (u64, u64) fails { Error } {
+    let .Some(line) = std.bytes.find_byte_opt(head, '\r') else { fail .Bad }
+    if head[line + 1] != '\n' { fail .Bad }
+    (line, line + 2)
+}
+
+/// The length a `content-length` header gives. Digits only, and short enough to add to safely.
+priv fn length_of(text: str) -> u64 fails { Error } {
+    if text.is_empty() || text.len > 15 { fail .Bad }
+    for i in 0..text.len { if !std.text.is_ascii_digit(text.byte(i)) { fail .Bad } }
+    std.num.parse_u64(text) catch { _ => fail .Bad }
+}
+
+priv fn framing_of(headers: Vec<Header>, otherwise: Framing) -> Framing fails { Error } {
+    let length = find(headers, "content-length")
+    if find(headers, "transfer-encoding") is .Some(coding) {
+        // Both at once is how one message is passed off as two.
+        if length is .Some(_) || std.text.ascii_lower_str(coding) != "chunked" { fail .Bad }
+        return .Chunked
+    }
+    if length is .Some(text) { return .Sized(length_of(text)?) }
+    otherwise
+}
+
+/// Two `content-length` headers that disagree can't both be right.
+priv fn check_lengths(lines: [u8]) fails { Error } {
+    let seen: Option<str> = .None
+    let at: u64 = 0
+    while at < lines.len {
+        let .Some(len) = std.bytes.find_byte_opt(lines[at..lines.len], '\r') else { fail .Bad }
+        let line = latin1(lines[at..at + len])
+        at = at + len + 2
+        let low = std.text.ascii_lower_str(line)
+        if !low.starts_with("content-length:") { continue }
+        let text = low["content-length:".len..low.len].trim()
+        if seen is .Some(first) && first != text { fail .Bad }
+        seen = .Some(text)
+    }
+}
+
+/// Reads a request's head. `head` is exactly what [[head_end]] measured.
+pub fn read_request(head: [u8]) -> Request fails { Error } {
+    let (line_len, rest) = split_head(head)?
+    let line = head[0..line_len]
+    let .Some(first) = std.bytes.find_byte_opt(line, ' ') else { fail .Bad }
+    let .Some(last) = std.bytes.rfind_byte(line, ' ') else { fail .Bad }
+    if first == 0 || last <= first + 1 { fail .Bad }
+    for c in line[0..first] { if !std.text.is_ascii_upper(c) && c != '-' { fail .Bad } }
+    for c in line[first + 1..last] { if c <= ' ' || c == 127u8 { fail .Bad } }
+    let version = line[last + 1..line.len]
+    let minor = if std.bytes.eq(version, std.bytes.of_str("HTTP/1.1").view_of()) { 1u8 }
+        else if std.bytes.eq(version, std.bytes.of_str("HTTP/1.0").view_of()) { 0u8 }
+        else { fail .Bad }
+    let lines = head[rest..head.len - 2]
+    let headers = read_headers(lines)?
+    check_lengths(lines)?
+    let framing = framing_of(headers, .Empty)?
+    Request { method: latin1(line[0..first]), target: latin1(line[first + 1..last]), minor, headers, framing }
+}
+
+/// Reads a response's head. `head` is exactly what [[head_end]] measured.
+pub fn read_response(head: [u8]) -> Response fails { Error } {
+    let (line_len, rest) = split_head(head)?
+    let line = head[0..line_len]
+    if line.len < 12 || !std.bytes.starts_with(line, std.bytes.of_str("HTTP/1.").view_of()) || line[8] != ' ' { fail .Bad }
+    if line.len > 12 && line[12] != ' ' { fail .Bad }
+    for c in line[9..12] { if !std.text.is_ascii_digit(c) { fail .Bad } }
+    let status = (std.num.parse_u64_bytes(line[9..12]) catch { _ => fail .Bad }).to_u16()
+    if status < 100u16 { fail .Bad }
+    let lines = head[rest..head.len - 2]
+    let headers = read_headers(lines)?
+    check_lengths(lines)?
+    let bodyless = status < 200u16 || status == 204u16 || status == 304u16
+    let framing = if bodyless { Framing.Empty } else { framing_of(headers, .UntilClose)? }
+    Response { status, headers, framing }
+}
+
+// --- chunked bodies ---
+
+@derive(Copy)
+priv enum Step { Size, Data { left: u64 }, DataEnd, Trailers, Done }
+
+/// Reads a chunked body as it arrives.
+pub struct Chunks {
+    priv step: Step,
+    /// The part of a size line, a chunk's end or the trailers that has arrived.
+    priv held: std.bytes.Bytes,
+    pub trailers: Vec<Header>,
+}
+
+pub fn Chunks.new() -> Chunks { Chunks { step: .Size, held: std.bytes.Bytes.new(), trailers: Vec.new() } }
+pub fn Chunks.is_done(c: Chunks) -> bool { c.step is .Done }
+
+priv fn size_of(line: [u8]) -> u64 fails { Error } {
+    let digits: u64 = 0
+    let size: u64 = 0
+    while digits < line.len && std.enc.hex_nibble(line[digits]) is .Some(n) {
+        if digits == 12 { fail .Bad }
+        size = size * 16 + n.to_u64()
+        digits = digits + 1
+    }
+    if digits == 0 { fail .Bad }
+    // What follows the size, after a `;`, is an extension nobody uses.
+    let rest = std.bytes.trim_ascii(line[digits..line.len])
+    if rest.len > 0 && rest[0] != ';' { fail .Bad }
+    size
+}
+
+/// Adds the body bytes in `src` to `out` and returns how much of `src` belonged to this body.
+pub fn Chunks.feed(mut c: Chunks, src: [u8], mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let at: u64 = 0
+    while at < src.len {
+        match c.step {
+            .Done => { break }
+            .Data { left } => {
+                let n = std.num.min(left, src.len - at)
+                out.push_bytes(src[at..at + n])
+                at = at + n
+                c.step = if n == left { .DataEnd } else { .Data(left - n) }
+            }
+            .DataEnd => {
+                if src[at] != (if c.held.is_empty() { '\r' } else { '\n' }) { fail .Bad }
+                if c.held.is_empty() { c.held.push_byte('\r') } else { c.held.clear(); c.step = .Size }
+                at = at + 1
+            }
+            .Size => {
+                let b = src[at]
+                at = at + 1
+                c.held.push_byte(b)
+                if c.held.len() > MAX_SIZE_LINE { fail .Bad }
+                if b != '\n' { continue }
+                let n = c.held.len()
+                if n < 2 || c.held.byte(n - 2) != '\r' { fail .Bad }
+                let size = size_of(c.held.view_range(0, n - 2))?
+                c.held.clear()
+                c.step = if size == 0 { .Trailers } else { .Data(size) }
+            }
+            .Trailers => {
+                let b = src[at]
+                at = at + 1
+                c.held.push_byte(b)
+                if c.held.len() > MAX_HEAD { fail .HeadTooLarge }
+                if b != '\n' { continue }
+                let n = c.held.len()
+                let ended = n == 2 || (n >= 4 && c.held.byte(n - 3) == '\n')
+                if !ended || c.held.byte(n - 2) != '\r' { continue }
+                c.trailers = read_headers(c.held.view_range(0, n - 2))?
+                c.held.clear()
+                c.step = .Done
+            }
+        }
+    }
+    at
+}
+
+// --- writing ---
+
+/// Adds `name: value`. A character that can't be in a header is left out, so a value can't start a new line.
+pub fn put_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    for c in value.chars() {
+        let code: u32 = c
+        if code == 9u32 || (code >= 32u32 && code != 127u32 && code < 256u32) { out.push_byte(code.to_u8()) }
+    }
+    end_line(mut out)
+}
+
+pub fn end_line(mut out: std.bytes.Bytes) { out.push_str("\r\n") }
+
+priv fn reason(status: u16) -> str {
+    match status.to_u64() {
+        100 => "Continue", 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect",
+        308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 410 => "Gone",
+        413 => "Payload Too Large", 415 => "Unsupported Media Type", 422 => "Unprocessable Entity", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "Status",
+    }
+}
+
+pub fn put_status(mut out: std.bytes.Bytes, status: u16) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason(status))
+    end_line(mut out)
+}
+
+/// Adds one chunk of a chunked body. An empty `data` adds nothing, since an empty chunk ends the body.
+pub fn put_chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.len == 0 { return }
+    out.push_hex(data.len, 1, .Lower)
+    end_line(mut out)
+    out.push_bytes(data)
+    end_line(mut out)
+}
+
+pub fn put_last_chunk(mut out: std.bytes.Bytes) { out.push_str("0\r\n\r\n") }

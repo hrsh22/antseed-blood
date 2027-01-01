@@ -1,0 +1,149 @@
+/// Reads JSON where it lies, without building a tree of it.
+///
+/// A request can be tens of megabytes, and a gateway only needs a few of its fields. As in JavaScript, the
+/// last of two fields with one name counts.
+namespace gateway.json
+
+/// The fields of an object: each name, and where its value is in the text.
+pub struct Fields { pub names: Vec<str>, priv from: Vec<u64>, priv to: Vec<u64> }
+
+priv fn skip(src: [u8], mut at: u64) -> bool {
+    let end = at
+    std.json.skip_value(src, mut end) catch { std.json.Bad { .. } => return false }
+    at = end
+    true
+}
+
+priv fn is_document(src: [u8]) -> bool {
+    let at = std.json.skip_ws(src, 0)
+    at < src.len && skip(src, mut at) && std.json.skip_ws(src, at) == src.len
+}
+
+/// A string's text. Broken UTF-8 turns into replacement characters, as in JavaScript.
+pub fn text(raw: [u8]) -> Option<str> {
+    if raw.len == 0 || raw[0] != '"' { return .None }
+    let at: u64 = 0
+    let bytes = std.json.get_str_bytes(raw, mut at) catch { std.json.Bad { .. } => return .None }
+    .Some((move bytes).into_str_lossy())
+}
+
+pub fn is_null(raw: [u8]) -> bool { raw.len > 0 && raw[0] == 'n' }
+pub fn is_object(raw: [u8]) -> bool { raw.len > 0 && raw[0] == '{' }
+pub fn is_array(raw: [u8]) -> bool { raw.len > 0 && raw[0] == '[' }
+pub fn is_true(raw: [u8]) -> bool { raw.len > 0 && raw[0] == 't' }
+
+/// A number, when it is one and it's finite.
+pub fn number(raw: [u8]) -> Option<f64> {
+    if raw.len == 0 || (raw[0] != '-' && !std.text.is_ascii_digit(raw[0])) { return .None }
+    let n = std.json.Cursor.new(raw).as_f64() catch { std.json.Bad { .. } => return .None }
+    if n == n && n <= std.f64.MAX && n >= -std.f64.MAX { .Some(n) } else { .None }
+}
+
+/// The fields of the object `src` is. `.None` when it's anything else, or not JSON.
+pub fn fields(src: [u8]) -> Option<Fields> {
+    if !is_document(src) { return .None }
+    let at = std.json.skip_ws(src, 0)
+    if src[at] != '{' { return .None }
+    let found = Fields { names: Vec.new(), from: Vec.new(), to: Vec.new() }
+    at = std.json.skip_ws(src, at + 1)
+    while src[at] != '}' {
+        if src[at] == ',' { at = std.json.skip_ws(src, at + 1) }
+        let name = (std.json.get_str_bytes(src, mut at) catch { std.json.Bad { .. } => return .None }).into_str_lossy()
+        at = std.json.skip_ws(src, std.json.skip_ws(src, at) + 1)
+        let from = at
+        if !skip(src, mut at) { return .None }
+        found.put(name, from, at)
+        at = std.json.skip_ws(src, at)
+    }
+    .Some(found)
+}
+
+priv fn Fields.place(f: Fields, name: str) -> Option<u64> {
+    for i in 0..f.names.len() { if f.names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn Fields.put(mut f: Fields, move name: str, from: u64, to: u64) {
+    if f.place(name) is .Some(i) {
+        f.from[i] = from
+        f.to[i] = to
+        return
+    }
+    f.names.push(name)
+    f.from.push(from)
+    f.to.push(to)
+}
+
+/// The value at `i`, as it's written in the `src` these fields were read from.
+pub fn Fields.at(f: Fields, src: [u8], i: u64) -> [u8] from { src } { src[f.from[i]..f.to[i]] }
+
+pub fn Fields.get(f: Fields, src: [u8], name: str) -> Option<[u8]> from { src } {
+    if f.place(name) is .Some(i) { .Some(f.at(src, i)) } else { .None }
+}
+
+/// Where a field's value starts and ends.
+pub fn Fields.span(f: Fields, name: str) -> Option<(u64, u64)> {
+    if f.place(name) is .Some(i) { .Some((f.from[i], f.to[i])) } else { .None }
+}
+
+/// Like [[Fields.get]], but a `null` counts as a field that isn't there.
+pub fn Fields.given(f: Fields, src: [u8], name: str) -> Option<[u8]> from { src } {
+    if f.get(src, name) is .Some(raw) && !is_null(raw) { .Some(raw) } else { .None }
+}
+
+/// The field as text, when it is text.
+pub fn Fields.text(f: Fields, src: [u8], name: str) -> Option<str> {
+    if f.get(src, name) is .Some(raw) { text(raw) } else { .None }
+}
+
+pub fn Fields.number(f: Fields, src: [u8], name: str) -> Option<f64> {
+    if f.get(src, name) is .Some(raw) { number(raw) } else { .None }
+}
+
+/// Where each item of the array `src` starts and ends. `.None` when it's anything else.
+pub fn items(src: [u8]) -> Option<Vec<(u64, u64)>> {
+    if !is_document(src) { return .None }
+    let at = std.json.skip_ws(src, 0)
+    if src[at] != '[' { return .None }
+    let found: Vec<(u64, u64)> = Vec.new()
+    at = std.json.skip_ws(src, at + 1)
+    while src[at] != ']' {
+        if src[at] == ',' { at = std.json.skip_ws(src, at + 1) }
+        let from = at
+        if !skip(src, mut at) { return .None }
+        found.push((from, at))
+        at = std.json.skip_ws(src, at)
+    }
+    .Some(found)
+}
+
+// --- writing ---
+
+/// Writes an object field by field, with values that are JSON already.
+pub struct Object { priv out: std.bytes.Bytes, priv empty: bool }
+
+pub fn Object.new() -> Object {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    Object { out, empty: true }
+}
+
+pub fn Object.raw(mut o: Object, name: str, value: [u8]) {
+    if !o.empty { o.out.push_byte(',') }
+    o.empty = false
+    std.json.push_str(mut o.out, name)
+    o.out.push_byte(':')
+    o.out.push_bytes(value)
+}
+
+pub fn Object.text(mut o: Object, name: str, value: str) {
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, value)
+    o.raw(name, quoted.view_of())
+}
+
+pub fn Object.finish(move o: Object) -> std.bytes.Bytes {
+    let Object { out, .. } = o
+    out.push_byte('}')
+    out
+}

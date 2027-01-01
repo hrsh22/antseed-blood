@@ -1,7 +1,8 @@
 # Security
 
 > [!WARNING]
-> This project is early and nobody has audited it. Don't give it a wallet with money in it.
+> This project is early and nobody has audited it. The gateway decides who may spend your money, and how
+> much. Keep little in the wallet it uses.
 
 ## Report a problem
 
@@ -19,6 +20,9 @@ gets fixes.
 
 ## What counts
 
+- The gateway accepting a wrong key, or letting a request past a rule or a spending cap.
+- A client reading another client's answer, log or key.
+- Anyone being able to crash the gateway, or make it use memory without limit.
 - Signing or paying the wrong amount, or paying the wrong seller.
 - Leaking a key, or making a signature that someone could reuse.
 - Accepting a seller that isn't the one you asked for, or data that was changed on the way.
@@ -32,8 +36,12 @@ sure? Report it here.
 
 ## What to know before you rely on it
 
+- The gateway speaks plain HTTP, like Antseed's. Put it behind something that adds HTTPS before you open it
+  to a network.
+- It reads the passphrase of your wallet from the environment and passes it to Antseed's buyer. It never
+  opens the wallet itself.
 - The seller you ask can read your question and its answer. Encryption only hides them from everyone
   in between.
-- Signing (libsecp256k1) and encryption (AWS-LC) use established C libraries. The Blood code around
+- The database (SQLite), signing (libsecp256k1) and encryption (AWS-LC) use established C libraries. The Blood code around
   them, and Blood's own X25519, SHA-256, Keccak and HKDF, have not been audited.
 - Those C libraries run with all of this program's rights. Blood doesn't sandbox them.

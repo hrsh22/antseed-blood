@@ -1,0 +1,139 @@
+/// Compares the gateway's rules with the official Antseed code.
+namespace gateway.rules_tests
+
+test "model names have the official keys" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "models")
+    let tally = gateway.testkit.Tally {}
+    assert rows.len() > 1000
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let name = gateway.testkit.text_at(row, 0) ?? ""
+        tally.same("canonical `$name`", gateway.models.canonical_key(name), gateway.testkit.text_at(row, 1) ?? "")
+        tally.same("policy `$name`", gateway.models.policy_key(name), gateway.testkit.text_at(row, 2) ?? "")
+    }
+    assert tally.wrong == 0
+}
+
+test "pinned sellers are split off as the official code does" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "pins")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let name = gateway.testkit.text_at(row, 0) ?? ""
+        let want = gateway.testkit.row(row, 1)
+        let (model, peer) = if gateway.models.pinned(name) is .Some(p) { (p.model, p.peer) } else { (name.clone(), "") }
+        tally.same("model of `$name`", model, gateway.testkit.text(want, "model"))
+        tally.same("seller of `$name`", peer, gateway.testkit.node(want, "peerId").as_str() ?? "")
+    }
+    assert tally.wrong == 0
+}
+
+priv fn saved_lists(root: std.json.DocNode) -> gateway.policy.Lists {
+    let saved = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    for name in ["fast", "cheap", "none"] {
+        let list = gateway.testkit.node(gateway.testkit.node(root, "lists"), name)
+        saved.ids.push(name.clone())
+        saved.members.push([gateway.testkit.text_at(list, i) ?? "" for i in 0..list.len()])
+    }
+    saved
+}
+
+test "policies combine to the official result" {
+    let doc = gateway.testkit.answers()?
+    let root = doc.root()
+    let saved = saved_lists(root)
+    let rows = gateway.testkit.node(root, "policies")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let levels = gateway.testkit.node(row, "levels")
+        let p = gateway.policy.Policy {}
+        for k in 0..levels.len() { p = p.narrow(gateway.policy.read(gateway.testkit.text_at(levels, k) ?? "", saved)?) }
+        tally.same("policy $i", p.json(), gateway.testkit.text(row, "sent"))
+        tally.same("header $i", p.header(), gateway.testkit.text(row, "header"))
+        tally.check("matters $i", p.matters() == gateway.testkit.flag(row, "matters"))
+        tally.check("restricts $i", p.restricts_sellers() == gateway.testkit.flag(row, "restricts"))
+        tally.check("free $i", p.is_free_only() == gateway.testkit.flag(row, "free"))
+        let models = gateway.testkit.node(row, "models")
+        for k in 0..models.len() {
+            let entry = gateway.testkit.row(models, k)
+            let model = gateway.testkit.text_at(entry, 0)
+            tally.check("model $k under $i", p.allows_model(model) == (gateway.testkit.row(entry, 1).as_bool() ?? false))
+        }
+    }
+    assert tally.wrong == 0
+}
+
+test "a policy that can't be read is refused" {
+    let saved = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    for bad in [
+        "", "[]", "1", "{\"allowedPeerIds\":null}", "{\"allowedPeerIds\":[1]}", "{\"maxInputUsdPerMillion\":\"0\"}", "{\"minTrustScore\":-1}",
+        "{\"requireTee\":\"yes\"}", "{\"sort\":\"best\"}", "{\"modelRoutes\":{\"a\":{}}}", "{\"allowedPeerGroups\":{}}", "{\"allowedPeerGroups\":[1]}",
+    ] {
+        let read: Result<gateway.policy.Policy, gateway.policy.Broken> = try gateway.policy.read(bad, saved)
+        if read is .Ok(_) { let _ = dbg("read $bad") }
+        assert read is .Err(_)
+    }
+}
+
+test "periods and dates match" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "moments")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let now = gateway.testkit.num(row, "now")
+        tally.same("date", gateway.limits.iso(now), gateway.testkit.text(row, "iso"))
+        for k in 0..4 {
+            let p = gateway.limits.PERIODS[k]
+            let start = gateway.testkit.row(gateway.testkit.node(row, "starts"), k).as_u64() ?? 1
+            let end = gateway.testkit.row(gateway.testkit.node(row, "ends"), k).as_u64()
+            tally.check("start of ${p.name()} at $now", gateway.limits.period_start(p, now) == start)
+            tally.check("end of ${p.name()} at $now", gateway.limits.period_end(p, now) == end)
+        }
+    }
+    assert tally.wrong == 0
+}
+
+test "amounts read the same" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "amounts")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let n = gateway.testkit.row(row, 0).as_u64() ?? 0
+        tally.same("exact $n", gateway.limits.exact(n), gateway.testkit.text_at(row, 1) ?? "")
+        tally.same("dollars $n", gateway.limits.dollars(n), gateway.testkit.text_at(row, 2) ?? "")
+    }
+    assert tally.wrong == 0
+}
+
+test "a full spend limit refuses the same requests with the same words" {
+    let doc = gateway.testkit.answers()?
+    let rows = gateway.testkit.node(doc.root(), "breaches")
+    let tally = gateway.testkit.Tally {}
+    for i in 0..rows.len() {
+        let row = gateway.testkit.row(rows, i)
+        let caps = gateway.testkit.node(row, "caps")
+        let spent = gateway.testkit.node(row, "spent")
+        let held = gateway.testkit.node(row, "held")
+        let level: gateway.limits.Level = match gateway.testkit.text(row, "level") { "key" => .Key, "member" => .Member, _ => .Workspace }
+        let found = gateway.limits.find_breach(
+            level,
+            gateway.limits.Caps {
+                daily: gateway.testkit.node(caps, "daily").as_u64(), weekly: gateway.testkit.node(caps, "weekly").as_u64(),
+                monthly: gateway.testkit.node(caps, "monthly").as_u64(), total: gateway.testkit.node(caps, "total").as_u64(),
+            },
+            gateway.limits.Spent {
+                daily: gateway.testkit.num(spent, "daily"), weekly: gateway.testkit.num(spent, "weekly"),
+                monthly: gateway.testkit.num(spent, "monthly"), total: gateway.testkit.num(spent, "total"),
+            },
+            gateway.testkit.num(held, "requests"), gateway.testkit.num(held, "videos"), gateway.testkit.num(row, "now"),
+        )
+        let got = if found is .Some(b) { b.body() } else { "none" }
+        tally.same("limit $i", got, gateway.testkit.node(row, "body").as_str() ?? "none")
+    }
+    assert tally.wrong == 0
+}

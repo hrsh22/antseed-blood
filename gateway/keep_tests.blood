@@ -1,0 +1,54 @@
+namespace gateway.keep.tests
+
+priv fn all_of(mut c: gateway.keep.Copy) -> std.bytes.Bytes fails { std.compress.deflate.Error } {
+    let out = std.bytes.Bytes.new()
+    c.rewind()
+    while c.next(mut out)? {}
+    out
+}
+
+test "a kept answer comes back byte for byte, as often as it's asked for" {
+    let shelf = gateway.keep.Shelf.new()
+    let c = gateway.keep.Copy.start()
+    let whole = std.bytes.Bytes.new()
+    let seed: u64 = 7
+    for i in 0..3_000 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let piece = std.bytes.of_str("data: {\"n\":$i,\"delta\":\"${seed % 1_000}\"}\n\n")
+        // Bytes that aren't text, too.
+        piece.push((seed % 256).to_u8())
+        whole.push_bytes(piece.view_of())
+        assert c.add(mut shelf, piece.view_of())
+        if i == 0 || i == 1_500 { assert all_of(mut c)?.view_of() == whole.view_of() }
+    }
+    assert all_of(mut c)?.view_of() == whole.view_of()
+    assert all_of(mut c)?.view_of() == whole.view_of()
+    assert shelf.used() > 0 && shelf.used() < whole.len() / 2
+    c.forget(mut shelf)
+    assert shelf.used() == 0 && !c.is_on()
+}
+
+test "an answer that gets too large isn't kept" {
+    let shelf = gateway.keep.Shelf.new()
+    let c = gateway.keep.Copy.start()
+    let seed: u64 = 99
+    let noise: Vec<u8> = Vec.new()
+    for _ in 0..1_048_576 {
+        seed = (seed * 1_103_515_245 + 12_345) % 4_294_967_296
+        noise.push((seed / 65_536 % 256).to_u8())
+    }
+    let rounds: u64 = 0
+    while c.add(mut shelf, noise.view_of()) { rounds = rounds + 1; assert rounds < 40 }
+    assert rounds >= 12 && !c.is_on() && shelf.used() == 0
+    assert !c.add(mut shelf, noise.view_of())
+}
+
+test "only the same request gets the same print" {
+    let body = std.bytes.of_str("body")
+    let same = gateway.keep.print_of("k", "/p", ["a:1", "b:2"], body.view_of())
+    assert same == gateway.keep.print_of("k", "/p", ["b:2", "a:1"], body.view_of())
+    assert same != gateway.keep.print_of("j", "/p", ["a:1", "b:2"], body.view_of())
+    assert same != gateway.keep.print_of("k", "/q", ["a:1", "b:2"], body.view_of())
+    assert same != gateway.keep.print_of("k", "/p", ["a:1"], body.view_of())
+    assert same != gateway.keep.print_of("k", "/p", ["a:1", "b:2"], std.bytes.of_str("other").view_of())
+}

@@ -1,0 +1,96 @@
+namespace gateway.tests
+
+priv fn request(text: str) -> gateway.http1.Request fails { gateway.http1.Error } {
+    let bytes = std.bytes.of_str(text)
+    let .Some(end) = gateway.http1.head_end(bytes.view_of())? else { fail .Bad }
+    gateway.http1.read_request(bytes.view_of()[0..end])?
+}
+
+priv fn refused(text: str) -> bool {
+    let got: Result<gateway.http1.Request, gateway.http1.Error> = try request(text)
+    got is .Err(_)
+}
+
+test "a request's line, headers and body length are read as Node reads them" {
+    let r = request("POST /v1/messages?beta=true HTTP/1.1\r\nHost: a\r\nX-Two: 1\r\nx-two:  2 \r\nHost: b\r\nCookie: a=1\r\ncookie: b=2\r\nContent-Length: 12\r\n\r\n{}")?
+    assert r.method == "POST" && r.target == "/v1/messages?beta=true" && r.minor == 1u8
+    assert r.framing == gateway.http1.Framing.Sized(12)
+    assert gateway.http1.value(r.headers, "host") == "a"
+    assert gateway.http1.value(r.headers, "x-two") == "1, 2"
+    assert gateway.http1.value(r.headers, "cookie") == "a=1; b=2"
+    assert gateway.http1.find(r.headers, "x-three") is .None
+    let chunked = request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    assert chunked.framing == gateway.http1.Framing.Chunked
+    assert request("GET / HTTP/1.0\r\n\r\n")?.framing == gateway.http1.Framing.Empty
+}
+
+test "a head that could be read two ways is refused" {
+    assert refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n")
+    assert refused("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n")
+    assert refused("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n")
+    assert refused("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+    assert refused("GET / HTTP/1.1\r\nA : b\r\n\r\n")
+    assert refused("GET / HTTP/1.1\r\n folded\r\n\r\n")
+    assert refused("GET / HTTP/1.1\r\nA: b\nC: d\r\n\r\n")
+    assert refused("GET / HTTP/2.0\r\n\r\n")
+    assert refused("GET  HTTP/1.1\r\n\r\n")
+    assert refused("GET /a b HTTP/1.1\r\n\r\n")
+    assert refused("get / HTTP/1.1\r\n\r\n")
+    assert refused("\r\n\r\n")
+}
+
+test "a long head is refused, and a short one waited for" {
+    let partial = std.bytes.of_str("GET / HTTP/1.1\r\nA: b\r\n")
+    assert gateway.http1.head_end(partial.view_of())? is .None
+    let long = std.bytes.of_str("GET / HTTP/1.1\r\nA: ${"b".repeat(20_000)}\r\n\r\n")
+    let got: Result<Option<u64>, gateway.http1.Error> = try gateway.http1.head_end(long.view_of())
+    assert got is .Err(.HeadTooLarge)
+}
+
+test "a chunked body comes out the same however it is cut up" {
+    let wire = std.bytes.of_str("5\r\nhello\r\n1;x=y\r\n,\r\nA\r\n 0123456\r\n\r\n0\r\nX-Code: bad\r\nX-Why: it broke\r\n\r\nNEXT")
+    for size in 1..wire.len() + 1 {
+        let c = gateway.http1.Chunks.new()
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < wire.len() && !c.is_done() {
+            let end = std.num.min(at + size, wire.len())
+            at = at + c.feed(wire.view_range(at, end), mut out)?
+        }
+        assert c.is_done() && at == wire.len() - 4
+        assert out.to_str()? == "hello, 0123456\r\n"
+        assert gateway.http1.value(c.trailers, "x-code") == "bad"
+        assert gateway.http1.value(c.trailers, "x-why") == "it broke"
+    }
+    let none = gateway.http1.Chunks.new()
+    let out = std.bytes.Bytes.new()
+    assert none.feed(std.bytes.of_str("0\r\n\r\n").view_of(), mut out)? == 5 && none.is_done() && none.trailers.is_empty()
+    for broken in ["zz\r\n", "5\r\nhelloX", "\r\n", "fffffffffffffffff\r\n", "5\n"] {
+        let c = gateway.http1.Chunks.new()
+        let got: Result<u64, gateway.http1.Error> = try c.feed(std.bytes.of_str(broken).view_of(), mut out)
+        assert got is .Err(_)
+    }
+}
+
+test "a response says how its body ends" {
+    for (text, want) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", gateway.http1.Framing.Sized(3)),
+        ("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n", gateway.http1.Framing.Chunked),
+        ("HTTP/1.1 502 Bad Gateway\r\n\r\n", gateway.http1.Framing.UntilClose),
+        ("HTTP/1.1 204 No Content\r\n\r\n", gateway.http1.Framing.Empty),
+    ] {
+        let bytes = std.bytes.of_str(text)
+        assert gateway.http1.read_response(bytes.view_of())?.framing == want
+    }
+}
+
+test "a header value can't start a new line" {
+    let out = std.bytes.Bytes.new()
+    gateway.http1.put_header(mut out, "x-a", "one\r\nx-b: two")
+    assert out.to_str()? == "x-a: onex-b: two\r\n"
+    let back = std.bytes.Bytes.new()
+    let bytes: [u8; 3] = ['a', 233u8, 'b']
+    gateway.http1.put_header(mut back, "x", gateway.http1.latin1(bytes[0..3]))
+    assert back.byte(4) == 233u8 && back.len() == 8
+}
