@@ -9,8 +9,12 @@ priv const USAGE: str = r#"antseed-blood: an unofficial Antseed buyer
     as it arrives. It uses a throwaway identity and can't pay, so the seller has
     to serve for free.
 
+    TEXT     The question, or - to read it from standard input. Use - for a long one:
+             Linux refuses a single argument over 128 KiB.
     --json   Print the events exactly as the seller sent them.
 "#
+
+priv const MAX_QUESTION: u64 = 16_777_216
 
 priv struct Ask {
     seller: str = "",
@@ -125,8 +129,19 @@ priv fn answer(mut conn: antseed.dial.Conn, ask: Ask) needs { std.sys.Net, std.s
     if !ask.json { std.sys.Stdio.write_out(b"\n") catch { _ => fail failed("stdout closed") } }
 }
 
+/// The question piped in, whole.
+priv fn read_question() -> str needs { std.sys.Stdio } fails { Failure } {
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_QUESTION) catch {
+        _ => fail failed("could not read standard input, or it is over 16 MiB")
+    }
+    let text = (move bytes).into_str() catch { _ => fail failed("standard input is not UTF-8 text") }
+    if text.is_empty() { fail .Usage { why: "standard input is empty" } }
+    text
+}
+
 priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secp.Native, crypto.Crypto } fails { Failure } {
     let ask = parse()?
+    if ask.text == "-" { ask.text = read_question()? }
     let addr = std.sys.SocketAddr.parse(ask.seller) catch { _ => fail Failure.Usage { why: "--seller must be an IP address and port" } }
     let peer = antseed.eth.Address.parse(ask.peer) catch { _ => fail Failure.Usage { why: "--peer must be 40 hex characters" } }
 

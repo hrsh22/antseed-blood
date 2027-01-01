@@ -32,9 +32,12 @@ const { address, peerId, model } = await new Promise((done, fail) => {
   });
 });
 
-const ask = (text, { peer = peerId, to = address, name = model, json = false } = {}) => new Promise((done) => {
-  const args = ['ask', '--seller', to, '--peer', peer, '--model', name, ...(json ? ['--json'] : []), text];
-  execFile(program, args, { timeout: 90_000, maxBuffer: 2 ** 26 }, (error, out, err) => done({ code: error ? error.code : 0, out, err }));
+// `stdin` sends the question through a pipe, as a long one has to be on Linux.
+const ask = (text, { peer = peerId, to = address, name = model, json = false, stdin = false } = {}) => new Promise((done) => {
+  const args = ['ask', '--seller', to, '--peer', peer, '--model', name, ...(json ? ['--json'] : []), stdin ? '-' : text];
+  const child = execFile(program, args, { timeout: 90_000, maxBuffer: 2 ** 26 }, (error, out, err) => done({ code: error ? error.code : 0, out, err }));
+  child.stdin.on('error', () => {}); // the program may stop before it reads everything
+  child.stdin.end(stdin ? text : '');
 });
 
 const checks = {
@@ -46,7 +49,11 @@ const checks = {
     const r = await ask('hi there', { json: true });
     return r.code === 0 && r.out.endsWith('data: [DONE]\n\n') && r.out.split('\n\n').length === 7;
   },
-  'a 400 KB question arrives whole, in chunks': async () => (await ask('x'.repeat(400_000))).out === '400000 characters\n',
+  'a 400 KB question arrives whole, in chunks': async () => (await ask('x'.repeat(400_000), { stdin: true })).out === '400000 characters\n',
+  'a piped question that is empty or not text is refused': async () => {
+    const [empty, binary] = await Promise.all([ask('', { stdin: true }), ask(Buffer.from([0xff, 0xfe]), { stdin: true })]);
+    return empty.code === 2 && empty.err.includes('is empty') && binary.code === 1 && binary.err.includes('not UTF-8');
+  },
   'twenty buyers at once each get their own answer': async () => {
     const all = await Promise.all(Array.from({ length: 20 }, (_, i) => ask(`number ${i}`)));
     return all.every((r, i) => r.out === `You said: number ${i}\n`);
