@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# Keep these out of GitHub's language stats, and fold the generated file in diffs.
+secp/vendor/** linguist-vendored
+antseed/vectors_tests.blood linguist-generated

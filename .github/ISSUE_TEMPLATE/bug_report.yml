@@ -1,0 +1,30 @@
+name: Bug report
+description: Something doesn't work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Leave out private keys, wallet addresses, peer ids and anything you asked a model that you want to keep to yourself.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include the full error message, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The exact commands. A local seller (`tools/seller.mjs`) is best, because anyone can repeat it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: The commit (`git rev-parse --short HEAD`), `blood --version`, and your system.
+      placeholder: 1a2b3c4, blood 0.0.30, macOS 15 on Apple silicon
+    validations:
+      required: true

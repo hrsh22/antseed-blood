@@ -1,0 +1,148 @@
+/// Usage totals that travel with each payment signature ("metadata").
+///
+/// The signature covers the hash of these exact bytes. Matches `encodeMetadata` (version 5) in
+/// Antseed's `packages/protocol/src/signatures.ts`.
+namespace antseed.usage
+
+priv const VERSION: u64 = 5
+priv const FREE_USAGE_VERSION: u64 = 1
+
+/// Most services listed in one payment. More would push the message past its 64 KiB limit.
+pub const MAX_SERVICES: u64 = 32
+
+/// Running totals for one service, or for the whole channel.
+@derive(Copy, Eq, Show)
+pub struct Totals {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub requests: u64 = 0,
+    pub output_images: u64 = 0,
+    pub video_generations: u64 = 0,
+    pub video_seconds: u64 = 0,
+    pub input_characters: u64 = 0,
+}
+
+@derive(Eq)
+pub struct Service {
+    pub id: [u8; 32],
+    pub amount: u64 = 0,
+    pub cached_input_tokens: u64 = 0,
+    pub totals: Totals,
+}
+
+/// Everything one payment reports.
+@derive(Eq)
+pub struct Usage {
+    pub totals: Totals,
+    /// Sorted by id, each id once. [[Usage.add]] keeps it that way.
+    pub services: Vec<Service>,
+}
+
+pub fn Usage.empty() -> Usage { Usage { totals: Totals {}, services: Vec.new() } }
+
+/// The id a service name has in usage reports.
+pub fn service_id(name: str) -> [u8; 32] { antseed.abi.text_hash(std.text.trim(name)) }
+
+/// Collects the usage of services past [[MAX_SERVICES]].
+pub fn other_services_id() -> [u8; 32] { antseed.abi.text_hash("antseed:other-services") }
+
+priv fn order(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    for i in 0..32 {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+
+priv fn Totals.add(mut t: Totals, more: Totals) {
+    t.input_tokens = t.input_tokens + more.input_tokens
+    t.output_tokens = t.output_tokens + more.output_tokens
+    t.requests = t.requests + more.requests
+    t.output_images = t.output_images + more.output_images
+    t.video_generations = t.video_generations + more.video_generations
+    t.video_seconds = t.video_seconds + more.video_seconds
+    t.input_characters = t.input_characters + more.input_characters
+}
+
+/// Adds one request to the totals, and to its service when it has a name.
+///
+/// Once 31 services are listed, new ones share the "other services" entry.
+pub fn Usage.add(mut u: Usage, service: str, amount: u64, cached_input_tokens: u64, delta: Totals) {
+    u.totals.add(delta)
+    u.add_service(service, amount, cached_input_tokens, delta)
+}
+
+/// Adds to one service only, leaving the channel totals alone.
+pub fn Usage.add_service(mut u: Usage, service: str, amount: u64, cached_input_tokens: u64, delta: Totals) {
+    if std.text.trim(service).is_empty() { return }
+    let other = other_services_id()
+    let id = service_id(service)
+    let listed: u64 = 0
+    let known = false
+    for s in u.services {
+        if s.id != other { listed = listed + 1 }
+        if s.id == id { known = true }
+    }
+    if !known && listed >= MAX_SERVICES - 1 { id = other }
+
+    let at: u64 = loop (i: u64 = 0) {
+        if i >= u.services.len() { break i }
+        if order(u.services[i].id, id) != Ordering.Less { break i }
+        continue(i + 1)
+    }
+    if at == u.services.len() || u.services[at].id != id {
+        // `at` is never past the end, so the insert can't fail.
+        try { u.services.insert(at, Service { id, totals: Totals {} })? } catch { std.NotFound { .. } => assert false }
+    }
+    u.services[at].amount = u.services[at].amount + amount
+    u.services[at].cached_input_tokens = u.services[at].cached_input_tokens + cached_input_tokens
+    u.services[at].totals.add(delta)
+}
+
+/// The exact bytes a payment signature covers.
+pub fn Usage.encode(u: Usage) -> Vec<u8> {
+    // 8 numbers, the offset of the list, its length, then 10 words per service.
+    let b = std.bytes.Bytes.with_capacity(antseed.abi.WORD * (10 + 10 * u.services.len()))
+    antseed.abi.put_u64(mut b, VERSION)
+    antseed.abi.put_u64(mut b, u.totals.input_tokens)
+    antseed.abi.put_u64(mut b, u.totals.output_tokens)
+    antseed.abi.put_u64(mut b, u.totals.requests)
+    antseed.abi.put_u64(mut b, u.totals.output_images)
+    antseed.abi.put_u64(mut b, u.totals.video_generations)
+    antseed.abi.put_u64(mut b, u.totals.video_seconds)
+    antseed.abi.put_u64(mut b, u.totals.input_characters)
+    antseed.abi.put_u64(mut b, 9 * antseed.abi.WORD)
+    antseed.abi.put_u64(mut b, u.services.len())
+    for s in u.services {
+        antseed.abi.put_bytes32(mut b, s.id)
+        antseed.abi.put_u64(mut b, s.amount)
+        antseed.abi.put_u64(mut b, s.totals.input_tokens)
+        antseed.abi.put_u64(mut b, s.cached_input_tokens)
+        antseed.abi.put_u64(mut b, s.totals.output_tokens)
+        antseed.abi.put_u64(mut b, s.totals.requests)
+        antseed.abi.put_u64(mut b, s.totals.output_images)
+        antseed.abi.put_u64(mut b, s.totals.video_generations)
+        antseed.abi.put_u64(mut b, s.totals.video_seconds)
+        antseed.abi.put_u64(mut b, s.totals.input_characters)
+    }
+    b.into_vec()
+}
+
+/// The older, shorter layout that free-usage channels sign.
+pub fn Usage.encode_free(u: Usage) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(antseed.abi.WORD * (6 + 6 * u.services.len()))
+    antseed.abi.put_u64(mut b, FREE_USAGE_VERSION)
+    antseed.abi.put_u64(mut b, u.totals.input_tokens)
+    antseed.abi.put_u64(mut b, u.totals.output_tokens)
+    antseed.abi.put_u64(mut b, u.totals.requests)
+    antseed.abi.put_u64(mut b, 5 * antseed.abi.WORD)
+    antseed.abi.put_u64(mut b, u.services.len())
+    for s in u.services {
+        antseed.abi.put_bytes32(mut b, s.id)
+        antseed.abi.put_u64(mut b, s.amount)
+        antseed.abi.put_u64(mut b, s.totals.input_tokens)
+        antseed.abi.put_u64(mut b, s.cached_input_tokens)
+        antseed.abi.put_u64(mut b, s.totals.output_tokens)
+        antseed.abi.put_u64(mut b, s.totals.requests)
+    }
+    b.into_vec()
+}

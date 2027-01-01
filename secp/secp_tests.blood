@@ -1,0 +1,63 @@
+namespace secp.tests
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(s, mut out[0..32]) ?? 0
+    assert n == 32
+    out
+}
+
+priv fn refusal_of_sign(ctx: secp.Context, key: [u8], digest: [u8]) -> Option<secp.Error> needs { secp.Native } {
+    let result: Result<secp.RecoverableSignature, secp.Error> = try { ctx.sign(key, digest)? }
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn refusal_of_recover(ctx: secp.Context, digest: [u8], rs: [u8], recid: u8) -> Option<secp.Error> needs { secp.Native } {
+    let result: Result<[u8; 64], secp.Error> = try { ctx.recover(digest, rs, recid)? }
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "public key of 1 is the generator point" {
+    provide { secp.Native } {
+        let seed: [u8; 32] = [7u8; 32]
+        let ctx = secp.Context.open(seed[0..32])?
+        defer ctx.close()
+        let one = hex32("0000000000000000000000000000000000000000000000000000000000000001")
+        let xy = ctx.public_key(one[0..32])?
+        assert std.enc.hex_str(xy[0..64]) == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"
+    }
+}
+
+test "a signature recovers to its signer, and not for another digest" {
+    provide { secp.Native } {
+        let seed: [u8; 32] = [7u8; 32]
+        let ctx = secp.Context.open(seed[0..32])?
+        defer ctx.close()
+        let key = hex32("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318")
+        let digest = std.crypto.keccak256(b"hello")
+        let other = std.crypto.keccak256(b"hellp")
+        let want = ctx.public_key(key[0..32])?
+        let sig = ctx.sign(key[0..32], digest[0..32])?
+        let got = ctx.recover(digest[0..32], sig.rs[0..64], sig.recid)?
+        let wrong = ctx.recover(other[0..32], sig.rs[0..64], sig.recid)?
+        assert got == want
+        assert wrong != want
+    }
+}
+
+test "bad keys, lengths and recovery ids are refused" {
+    provide { secp.Native } {
+        let seed: [u8; 32] = [7u8; 32]
+        let ctx = secp.Context.open(seed[0..32])?
+        defer ctx.close()
+        let zero: [u8; 32] = [0u8; 32]
+        let order = hex32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+        assert !ctx.is_valid_secret(zero[0..32])
+        assert !ctx.is_valid_secret(order[0..32])
+        assert !ctx.is_valid_secret(order[0..31])
+        assert refusal_of_sign(ctx, zero[0..32], order[0..32]) is .Some(.InvalidSecretKey)
+        assert refusal_of_sign(ctx, zero[0..31], order[0..32]) is .Some(.InvalidLength)
+        let rs: [u8; 64] = [1u8; 64]
+        assert refusal_of_recover(ctx, order[0..32], rs[0..64], 4u8) is .Some(.InvalidSignature)
+    }
+}

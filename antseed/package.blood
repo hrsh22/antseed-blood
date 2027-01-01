@@ -1,0 +1,12 @@
+/// `antseed`: the Antseed buyer.
+Package {
+    name: "antseed"
+    version: "0.1.0"
+    entry: "antseed.main"
+    caps: [.Clock, .Env, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "secp", allow_ffi: true, caps: [] },
+        Dep { name: "crypto", source: .Blood, caps: [] },
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] },
+    ]
+}

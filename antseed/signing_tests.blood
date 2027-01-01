@@ -1,0 +1,156 @@
+/// Compares addresses, signatures, channel ids and usage bytes with the official Antseed code.
+namespace antseed.signing_tests
+
+test "addresses match" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "keys")
+        assert rows.len() == 12
+        for i in 0..rows.len() {
+            let row = antseed.testkit.row(rows, i)
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            assert id.address.to_hex() == antseed.testkit.text(row, "address")
+        }
+    }
+}
+
+test "text signatures match, and verify only for the right signer and text" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "texts")
+        assert rows.len() == 7
+        for i in 0..rows.len() {
+            let row = antseed.testkit.row(rows, i)
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            let text = antseed.testkit.text(row, "text")
+            let sig = id.sign_text(text)?
+            assert sig == antseed.testkit.text(row, "sig")
+            assert id.verify_text(id.address, text, sig)
+            assert !id.verify_text(id.address, "${text}x", sig)
+            let stranger = antseed.eth.Address.parse("0x00000000000000000000000000000000000000ff")?
+            assert !id.verify_text(stranger, text, sig)
+            assert !id.verify_text(id.address, text, sig[0..128])
+            assert !id.verify_text(id.address, text, "not hex")
+        }
+    }
+}
+
+test "data signatures match" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "datas")
+        assert rows.len() == 8
+        for i in 0..rows.len() {
+            let row = antseed.testkit.row(rows, i)
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            let data = antseed.testkit.hex(row, "data")?
+            let sig = id.sign_data(data.view_of())?
+            assert std.enc.hex_str(sig[0..65]) == antseed.testkit.text(row, "sig")
+            assert id.verify_data(id.address, data.view_of(), sig[0..65])
+            data.push(1u8)
+            assert !id.verify_data(id.address, data.view_of(), sig[0..65])
+        }
+    }
+}
+
+test "the high-s twin of a good signature is refused" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let row = antseed.testkit.row(antseed.testkit.node(doc.root(), "texts"), 1)
+        let id = antseed.testkit.identity(row)?
+        defer id.close()
+        let sig = antseed.testkit.hex(row, "sig")?
+        // s' = n - s, with the other v, recovers to the same address in plain ECDSA.
+        let order = antseed.eth.hex_32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")?
+        let borrow: i64 = 0
+        for k in 0..32 {
+            let at = 31 - k
+            let d = order[at].to_i64() - sig[32 + at].to_i64() - borrow
+            borrow = if d < 0 { 1 } else { 0 }
+            sig[32 + at] = (d + borrow * 256).to_u8()
+        }
+        sig[64] = 55u8 - sig[64]
+        assert !id.verify_text(id.address, antseed.testkit.text(row, "text"), std.enc.hex_str(sig.view_of()))
+    }
+}
+
+test "channel ids match" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "channels")
+    assert rows.len() == 8
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let buyer = antseed.eth.Address.parse(antseed.testkit.text(row, "buyer"))?
+        let seller = antseed.eth.Address.parse(antseed.testkit.text(row, "seller"))?
+        let salt = antseed.testkit.hex32(row, "salt")?
+        let paid = antseed.typed.channel_id(buyer, seller, salt)
+        let free = antseed.typed.free_usage_channel_id(buyer, seller, salt)
+        assert antseed.eth.hex_0x(paid[0..32]) == antseed.testkit.text(row, "paid")
+        assert antseed.eth.hex_0x(free[0..32]) == antseed.testkit.text(row, "free")
+    }
+}
+
+priv fn signed(id: antseed.eth.Identity, digest: [u8; 32]) -> str needs { secp.Native } fails { secp.Error } {
+    let sig = id.sign_digest(digest)?
+    antseed.eth.hex_0x(sig[0..65])
+}
+
+test "payment signatures match" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "typed")
+        assert rows.len() == 12
+        for i in 0..rows.len() {
+            let row = antseed.testkit.row(rows, i)
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            let chain = antseed.testkit.num(row, "chain")
+            let contract = antseed.eth.Address.parse(antseed.testkit.text(row, "contract"))?
+            let operator = antseed.eth.Address.parse(antseed.testkit.text(row, "operator"))?
+            let channel = antseed.testkit.hex32(row, "channel")?
+            let hash = antseed.testkit.hex32(row, "hash")?
+            let a = std.num.parse_u64(antseed.testkit.text(row, "a"))?
+            let b = std.num.parse_u64(antseed.testkit.text(row, "b"))?
+            let channels = antseed.typed.Domain.channels(chain, contract)
+            let deposits = antseed.typed.Domain.deposits(chain, contract)
+            let free = antseed.typed.Domain.free_usage(chain, contract)
+            assert signed(id, channels.spending_auth(channel, a, hash))? == antseed.testkit.text(row, "spending")
+            assert signed(id, channels.reserve_auth(channel, a, b))? == antseed.testkit.text(row, "reserve")
+            assert signed(id, deposits.set_operator(operator, a))? == antseed.testkit.text(row, "operatorSig")
+            assert signed(id, free.free_usage_open(channel, b))? == antseed.testkit.text(row, "freeOpen")
+            assert signed(id, free.free_usage_auth(channel, a, hash, b))? == antseed.testkit.text(row, "freeAuth")
+        }
+    }
+}
+
+test "usage bytes match after every sequence of requests" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "usages")
+    assert rows.len() == 6
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let adds = antseed.testkit.node(row, "adds")
+        let usage = antseed.usage.Usage.empty()
+        for k in 0..adds.len() {
+            let add = antseed.testkit.row(adds, k)
+            usage.add(antseed.testkit.text(add, "service"), antseed.testkit.num(add, "amount"), antseed.testkit.num(add, "cached"), antseed.usage.Totals {
+                input_tokens: antseed.testkit.num(add, "input"),
+                output_tokens: antseed.testkit.num(add, "output"),
+                requests: 1,
+                output_images: antseed.testkit.num(add, "images"),
+                video_generations: antseed.testkit.num(add, "videos"),
+                video_seconds: antseed.testkit.num(add, "seconds"),
+                input_characters: antseed.testkit.num(add, "characters"),
+            })
+        }
+        assert usage.services.len() == antseed.testkit.num(row, "services")
+        let encoded = usage.encode()
+        let hash = std.crypto.keccak256(encoded.view_of())
+        assert antseed.eth.hex_0x(encoded.view_of()) == antseed.testkit.text(row, "encoded")
+        assert antseed.eth.hex_0x(hash[0..32]) == antseed.testkit.text(row, "hash")
+        assert antseed.eth.hex_0x(usage.encode_free().view_of()) == antseed.testkit.text(row, "free")
+    }
+}

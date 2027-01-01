@@ -1,0 +1,31 @@
+/// Raw C bindings. Everything here is `priv`: callers use the checked API in `secp.blood`.
+namespace secp
+
+/// `SECP256K1_CONTEXT_NONE`.
+priv const CONTEXT_NONE: u32 = 0x0001u32
+
+/// `SECP256K1_EC_UNCOMPRESSED`.
+priv const EC_UNCOMPRESSED: u32 = 0x0002u32
+
+/// Owns one `secp256k1_context *`. Open with [[Context.open]], release with [[Context.close]].
+@repr(transparent)
+pub linear struct Context {
+    priv raw: u64,
+}
+
+/// The ten libsecp256k1 functions this package uses. Wire with `provide { secp.Native }`.
+pub shareable extern service Native {
+    priv fn context_create(flags: u32) -> Option<Context> = "secp256k1_context_create"
+    priv fn context_destroy(ctx: Context) = "secp256k1_context_destroy"
+    // Changes the context behind the pointer, so only `Context.open` may call it, before anyone shares it.
+    priv fn context_randomize(ctx: Context, @ptr seed32: [u8]) -> i32 = "secp256k1_context_randomize"
+
+    priv fn ec_seckey_verify(ctx: Context, @ptr seckey: [u8]) -> i32 = "secp256k1_ec_seckey_verify"
+    priv fn ec_pubkey_create(ctx: Context, @ptr mut pubkey: [u8], @ptr seckey: [u8]) -> i32 = "secp256k1_ec_pubkey_create"
+    priv fn ec_pubkey_serialize(ctx: Context, @ptr mut output: [u8], mut outputlen: std.ffi.CSize, @ptr pubkey: [u8], flags: u32) -> i32 = "secp256k1_ec_pubkey_serialize"
+
+    priv fn ecdsa_sign_recoverable(ctx: Context, @ptr mut sig: [u8], @ptr msghash32: [u8], @ptr seckey: [u8], @ptr noncefp: Option<[u8]>, @ptr ndata: Option<[u8]>) -> i32 = "secp256k1_ecdsa_sign_recoverable"
+    priv fn ecdsa_recoverable_signature_serialize_compact(ctx: Context, @ptr mut output64: [u8], mut recid: i32, @ptr sig: [u8]) -> i32 = "secp256k1_ecdsa_recoverable_signature_serialize_compact"
+    priv fn ecdsa_recoverable_signature_parse_compact(ctx: Context, @ptr mut sig: [u8], @ptr input64: [u8], recid: i32) -> i32 = "secp256k1_ecdsa_recoverable_signature_parse_compact"
+    priv fn ecdsa_recover(ctx: Context, @ptr mut pubkey: [u8], @ptr sig: [u8], @ptr msghash32: [u8]) -> i32 = "secp256k1_ecdsa_recover"
+}

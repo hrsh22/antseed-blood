@@ -1,0 +1,121 @@
+/// The payment messages buyer and seller exchange inside a connection, as JSON.
+///
+/// Matches Antseed's `packages/protocol/src/payment-codec.ts`.
+namespace antseed.payment
+
+/// Larger messages are dropped by the other side, so they are refused here too.
+pub const MAX_LEN: u64 = 65_536
+
+@derive(Eq, Show)
+pub enum Error {
+    TooLarge { len: u64 },
+    /// The message isn't valid. `why` is for the log.
+    Invalid { why: str },
+}
+
+/// Buyer to seller: you may collect up to `cumulative_amount` in total from this channel.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct SpendingAuth {
+    pub channel_id: antseed.wire.Word,
+    pub cumulative_amount: antseed.wire.Amount,
+    pub metadata_hash: antseed.wire.Word,
+    pub metadata: str,
+    pub spending_auth_sig: str,
+    /// Only on the message that opens a channel, with the two below.
+    @std.Json(omit_empty) pub reserve_salt: Option<antseed.wire.Word> = .None,
+    @std.Json(omit_empty) pub reserve_max_amount: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub reserve_deadline: Option<u64> = .None,
+    @std.Json(omit_empty) pub reserve_batch: Option<ReserveBatch> = .None,
+    @std.Json(omit_empty) pub one_off_request_id: Option<str> = .None,
+}
+
+/// Raises the channel's ceiling: a payment for what is owed, and a new reserve, used together.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ReserveBatch {
+    pub cumulative_amount: antseed.wire.Amount,
+    pub metadata_hash: antseed.wire.Word,
+    pub metadata: str,
+    pub spending_auth_sig: str,
+    pub max_amount: antseed.wire.Amount,
+    pub deadline: u64,
+    pub reserve_auth_sig: str,
+}
+
+/// Seller to buyer: the channel is open, or the last payment was accepted.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct AuthAck { pub channel_id: antseed.wire.Word }
+
+/// Seller to buyer: pay before this request is served.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct PaymentRequired {
+    pub min_budget_per_request: antseed.wire.Amount,
+    pub suggested_amount: antseed.wire.Amount,
+    pub request_id: str,
+    @std.Json(omit_empty) pub input_usd_per_million: Option<f64> = .None,
+    @std.Json(omit_empty) pub output_usd_per_million: Option<f64> = .None,
+    @std.Json(omit_empty) pub cached_input_usd_per_million: Option<f64> = .None,
+    @std.Json(omit_empty) pub required_cumulative_amount: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub current_spent: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub current_accepted_cumulative: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub channel_id: Option<antseed.wire.Word> = .None,
+    @std.Json(omit_empty) pub reserve_max_amount: Option<antseed.wire.Amount> = .None,
+    /// `channel_exhausted` or `one_off_channel_required`.
+    @std.Json(omit_empty) pub code: Option<str> = .None,
+}
+
+/// Seller to buyer, after a request: sign for what it cost.
+///
+/// These are the seller's claims. Check them before signing.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct NeedAuth {
+    pub channel_id: antseed.wire.Word,
+    pub required_cumulative_amount: antseed.wire.Amount,
+    pub current_accepted_cumulative: antseed.wire.Amount,
+    /// The most this channel can ever pay, as the seller knows it.
+    pub deposit: antseed.wire.Amount,
+    @std.Json(omit_empty) pub request_id: Option<str> = .None,
+    @std.Json(omit_empty) pub last_request_cost: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub input_tokens: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub output_tokens: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub cached_input_tokens: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub fresh_input_tokens: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub service: Option<str> = .None,
+    /// Present when the service isn't billed per token. Not understood yet, so kept as it came.
+    @std.Json(omit_empty) pub billing_usage: Option<std.json.Value> = .None,
+}
+
+/// Buyer to seller: settle and close this channel, at the amount signed here if there is one.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct CloseRequest {
+    pub version: u64 = 1,
+    pub channel_id: antseed.wire.Word,
+    @std.Json(omit_empty) pub cumulative_amount: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub metadata_hash: Option<antseed.wire.Word> = .None,
+    @std.Json(omit_empty) pub metadata: Option<str> = .None,
+    @std.Json(omit_empty) pub spending_auth_sig: Option<str> = .None,
+}
+
+/// Seller to buyer: how the close went.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct CloseResult {
+    pub channel_id: antseed.wire.Word,
+    /// `closed` or `rejected`.
+    pub status: str,
+    @std.Json(omit_empty) pub tx_hash: Option<str> = .None,
+    @std.Json(omit_empty) pub final_amount: Option<antseed.wire.Amount> = .None,
+    @std.Json(omit_empty) pub code: Option<str> = .None,
+    @std.Json(omit_empty) pub reason: Option<str> = .None,
+    @std.Json(omit_empty) pub retry_after_ms: Option<u64> = .None,
+    @std.Json(omit_empty) pub required_cumulative_amount: Option<antseed.wire.Amount> = .None,
+}
+
+pub fn encode<T: std.Json>(message: T) -> Vec<u8> fails { Error } {
+    let bytes = std.bytes.of_str(std.json.encode(message))
+    if bytes.len() > MAX_LEN { fail .TooLarge { len: bytes.len() } }
+    bytes
+}
+
+pub fn decode<T: std.Json>(bytes: [u8]) -> T fails { Error } {
+    if bytes.len > MAX_LEN { fail .TooLarge { len: bytes.len } }
+    std.json.decode_bytes<T>(bytes) catch { bad => fail Error.Invalid { why: bad.format() } }
+}

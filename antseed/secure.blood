@@ -1,0 +1,150 @@
+/// Encryption for a TCP connection, once both sides have agreed on keys.
+///
+/// Each message is `u32 length | ciphertext | 16-byte tag`, AES-256-GCM. Each direction has its own
+/// key, and the nonce counts messages from 0. Matches Antseed's
+/// `packages/node/src/p2p/secure-channel.ts`.
+namespace antseed.secure
+
+priv const TAG_LEN: u64 = 16
+priv const HEADER_LEN: u64 = 4
+pub const MAX_PLAINTEXT: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The peer's public key can't give a safe shared secret.
+    BadKey,
+    /// A frame is shorter than its tag, or larger than allowed.
+    BadLength { len: u64 },
+    /// The bytes were changed on the way, or came from someone else. Close the connection.
+    BadTag,
+}
+
+/// Who took part in the handshake. Every value is mixed into the keys, so changing any of them on
+/// the way makes the two sides disagree.
+pub struct Transcript {
+    pub initiator: str,
+    pub responder: str,
+    pub initiator_nonce: str,
+    pub responder_nonce: str,
+    pub initiator_key: str,
+    pub responder_key: str,
+}
+
+/// A connection's keys, as seen by the side that dialed. Release with [[Keys.close]].
+pub linear struct Keys {
+    send: std.crypto.Secret<[u8; 32]>,
+    recv: std.crypto.Secret<[u8; 32]>,
+    /// The same on both ends of this connection, and different on any other.
+    pub binding: [u8; 32],
+}
+
+/// Derives the dialing side's keys from its one-time secret and the peer's public key.
+pub fn derive(secret: [u8; 32], peer_key: [u8; 32], t: Transcript) -> Keys fails { Error } {
+    let shared: [u8; 32] = [0u8; 32]
+    std.crypto.x25519_shared_into(secret, peer_key, mut shared[0..32]) catch { _ => fail Error.BadKey }
+    defer std.mem.volatile_zero(mut shared[0..32])
+    let text = std.bytes.of_str("${t.initiator}|${t.responder}|${t.initiator_nonce}|${t.responder_nonce}|${t.initiator_key}|${t.responder_key}")
+    let binding = std.crypto.sha256(text.view_of())
+    let prk: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut prk[0..32])
+    std.crypto.hkdf_sha256_extract_into(binding[0..32], shared[0..32], mut prk[0..32])
+    let okm: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut okm[0..64])
+    // 64 bytes is far below HKDF's limit, so this can't fail.
+    std.crypto.hkdf_sha256_expand_into(prk[0..32], b"antseed-tcp-enc-v1", mut okm[0..64]) catch { _ => fail Error.BadKey }
+    let send: [u8; 32] = [0u8; 32]
+    let recv: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        send[i] = okm[i]
+        recv[i] = okm[i + 32]
+    }
+    Keys {
+        send: std.crypto.Secret.from_mut<[u8; 32]>(mut send),
+        recv: std.crypto.Secret.from_mut<[u8; 32]>(mut recv),
+        binding,
+    }
+}
+
+pub fn Keys.close(move k: Keys) {
+    let Keys { send, recv, binding } = k
+    let _ = binding
+    send.wipe()
+    recv.wipe()
+}
+
+priv fn nonce(counter: u64) -> crypto.aes_gcm.Nonce {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0..8 { n[11 - i] = ((counter >> (i * 8)) & 0xFF).to_u8() }
+    crypto.aes_gcm.Nonce.new(n)
+}
+
+/// Encrypts outgoing messages.
+pub linear struct Sealer {
+    priv key: crypto.aes_gcm.Key,
+    priv sent: u64,
+}
+
+/// Decrypts incoming messages. Bytes may arrive split anywhere.
+pub linear struct Opener {
+    priv key: crypto.aes_gcm.Key,
+    priv received: u64,
+    priv buf: std.bytes.Bytes,
+    priv at: u64,
+}
+
+/// The two directions of one connection.
+pub fn Keys.split(move k: Keys) -> (Sealer, Opener) fails { crypto.Error } {
+    defer k.close()
+    let send = crypto.aes_gcm.Key.from_bytes(k.send.expose_bytes())?
+    errdefer send.wipe()
+    let recv = crypto.aes_gcm.Key.from_bytes(k.recv.expose_bytes())?
+    (Sealer { key: send, sent: 0 }, Opener { key: recv, received: 0, buf: std.bytes.Bytes.new(), at: 0 })
+}
+
+/// Appends one encrypted message to `out`.
+pub fn Sealer.seal_into(mut s: Sealer, plain: [u8], mut out: Vec<u8>) needs { crypto.Crypto } fails { Error, crypto.Error } {
+    if plain.len > MAX_PLAINTEXT { fail Error.BadLength { len: plain.len } }
+    out.reserve(HEADER_LEN + plain.len + TAG_LEN)
+    out.push_u32_be((plain.len + TAG_LEN).to_u32())
+    // The counter moves on even if sealing fails, so a nonce is never used twice.
+    let n = nonce(s.sent)
+    s.sent = s.sent + 1
+    s.key.seal_into(n, b"", plain, mut out)?
+}
+
+pub fn Sealer.close(move s: Sealer) {
+    let Sealer { key, sent } = s
+    let _ = sent
+    key.wipe()
+}
+
+pub fn Opener.feed(mut o: Opener, bytes: [u8]) {
+    if o.at > 0 {
+        o.buf.consume(o.at)
+        o.at = 0
+    }
+    o.buf.push_bytes(bytes)
+}
+
+/// Decrypts the next complete message into `plain`, replacing what it held. False means more bytes
+/// are needed. After any failure the connection can't be trusted: close it.
+pub fn Opener.next_into(mut o: Opener, mut plain: Vec<u8>) -> bool needs { crypto.Crypto } fails { Error } {
+    let have = o.buf.len() - o.at
+    if have < HEADER_LEN { return false }
+    let bytes = o.buf.view_of()
+    let len = std.bytes.load_u32_be(bytes, o.at).to_u64()
+    if len < TAG_LEN || len > MAX_PLAINTEXT + TAG_LEN { fail .BadLength { len } }
+    if have < HEADER_LEN + len { return false }
+    plain.clear()
+    let start = o.at + HEADER_LEN
+    o.key.open_into(nonce(o.received), b"", bytes[start..start + len], mut plain) catch { _ => fail Error.BadTag }
+    o.received = o.received + 1
+    o.at = start + len
+    true
+}
+
+pub fn Opener.close(move o: Opener) {
+    let Opener { key, received, buf, at } = o
+    let _ = (received, at, buf.len())
+    key.wipe()
+}

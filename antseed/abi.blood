@@ -1,0 +1,27 @@
+/// The part of Solidity's ABI encoding that Antseed signs over: 32-byte words.
+namespace antseed.abi
+
+pub const WORD: u64 = 32
+
+/// Appends a number as a 32-byte big-endian word.
+///
+/// Amounts and counters are `u64` throughout this program. USDC has 6 decimals, so that is over
+/// 18 trillion dollars, and Blood traps on overflow instead of wrapping.
+pub fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    for _ in 0..3 { out.push_u64_be(0) }
+    out.push_u64_be(v)
+}
+
+pub fn put_address(mut out: std.bytes.Bytes, a: antseed.eth.Address) {
+    out.push_u64_be(0)
+    out.push_u32_be(0u32)
+    out.push_bytes(a.bytes[0..20])
+}
+
+pub fn put_bytes32(mut out: std.bytes.Bytes, v: [u8; 32]) { out.push_bytes(v[0..32]) }
+
+/// The hash of some text, as Solidity's `keccak256("...")` gives it.
+pub fn text_hash(text: str) -> [u8; 32] {
+    let bytes = std.bytes.of_str(text)
+    std.crypto.keccak256(bytes.view_of())
+}

@@ -1,0 +1,179 @@
+/// The command line.
+namespace antseed
+
+priv const USAGE: str = r#"antseed-blood: an unofficial Antseed buyer
+
+  antseed ask --seller HOST:PORT --peer PEER_ID --model NAME [--json] TEXT
+
+    Asks one seller a question over an encrypted connection and prints the answer
+    as it arrives. It uses a throwaway identity and can't pay, so the seller has
+    to serve for free.
+
+    TEXT     The question, or - to read it from standard input. Use - for a long one:
+             Linux refuses a single argument over 128 KiB.
+    --json   Print the events exactly as the seller sent them.
+"#
+
+priv const MAX_QUESTION: u64 = 16_777_216
+
+priv struct Ask {
+    seller: str = "",
+    peer: str = "",
+    model: str = "",
+    json: bool = false,
+    text: str = "",
+}
+
+priv enum Failure { Usage { why: str }, Failed { why: str } }
+
+priv fn parse() -> Ask needs { std.sys.Env } fails { Failure } {
+    let ask = Ask {}
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i = i + 1
+        if arg == "--json" { ask.json = true; continue }
+        if !arg.starts_with("--") {
+            if !ask.text.is_empty() { fail .Usage { why: "give the question as one argument, in quotes" } }
+            ask.text = arg.clone()
+            continue
+        }
+        let .Some(value) = std.sys.Env.arg(i) else { fail .Usage { why: "$arg needs a value" } }
+        i = i + 1
+        match arg {
+            "--seller" => { ask.seller = value }
+            "--peer" => { ask.peer = value }
+            "--model" => { ask.model = value }
+            _ => { fail .Usage { why: "unknown option $arg" } }
+        }
+    }
+    if ask.seller.is_empty() || ask.peer.is_empty() || ask.model.is_empty() || ask.text.is_empty() {
+        fail .Usage { why: "--seller, --peer, --model and the question are all needed" }
+    }
+    ask
+}
+
+@derive(std.Json) priv struct Message { role: str, content: str }
+@derive(std.Json) priv struct ChatRequest { model: str, stream: bool, messages: Vec<Message> }
+@derive(std.Json) priv struct Delta { content: Option<str> }
+@derive(std.Json) priv struct Choice { delta: Delta }
+@derive(std.Json) priv struct ChatChunk { choices: Vec<Choice> }
+
+/// Prints the new text in each complete line of a streamed answer, and keeps the rest for later.
+priv fn print_text(mut pending: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while std.bytes.find_byte_opt(pending.view_of(), 0x0Au8) is .Some(end) {
+        let line = std.bytes.Bytes.from_vec(pending.view_range(0, end).to_vec()).into_str_lossy()
+        pending.consume(end + 1)
+        if !line.starts_with("data: {") { continue }
+        // Lines that aren't chat text, such as a usage report in another shape, have nothing to print.
+        let chunk = std.json.decode<ChatChunk>(line[6..line.len]) catch { std.json.Bad { .. } => { continue } }
+        for choice in chunk.choices {
+            if choice.delta.content is .Some(text) { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? }
+        }
+    }
+}
+
+priv fn failed(why: str) -> Failure { Failure.Failed { why: why.clone() } }
+
+priv fn answer(mut conn: antseed.dial.Conn, ask: Ask) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, crypto.Crypto } fails { Failure } {
+    let request = antseed.httpmsg.Request {
+        id: "ask-1",
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: [antseed.httpmsg.Header { name: "content-type", value: "application/json" }].to_vec(),
+        body: std.bytes.of_str(std.json.encode(ChatRequest {
+            model: ask.model.clone(),
+            stream: true,
+            messages: [Message { role: "user", content: ask.text.clone() }].to_vec(),
+        })),
+    }
+    conn.link.request(request) catch { _ => fail failed("could not build the request") }
+    let until = antseed.dial.now_ms() + 120_000
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let event = conn.next(until) catch {
+            antseed.dial.Error.Timeout => fail failed("no answer within two minutes"),
+            antseed.dial.Error.Closed => fail failed("the seller closed the connection"),
+            antseed.dial.Error.Network { what } => fail failed("network: $what"),
+            antseed.link.Error.Dead => fail failed("the seller stopped responding"),
+            antseed.link.Error.Broken { why } => fail failed("protocol error: $why"),
+        }
+        match move event {
+            .Response { response, streaming } => {
+                if response.status != 200u16 {
+                    let body = std.bytes.Bytes.from_vec(response.body.clone()).into_str_lossy()
+                    fail failed("the seller answered ${response.status}: $body")
+                }
+                if streaming { continue }
+                // Some sellers send a short stream as one finished message.
+                pending.push_bytes(response.body.view_of())
+                if ask.json { std.sys.Stdio.write_out(pending.view_of()) catch { _ => fail failed("stdout closed") } }
+                else { print_text(mut pending) catch { _ => fail failed("stdout closed") } }
+                break
+            }
+            .Chunk { chunk } => {
+                if ask.json { std.sys.Stdio.write_out(chunk.data.view_of()) catch { _ => fail failed("stdout closed") } }
+                else {
+                    pending.push_bytes(chunk.data.view_of())
+                    print_text(mut pending) catch { _ => fail failed("stdout closed") }
+                }
+                if chunk.done { break }
+            }
+            .Failed { response } => { fail failed("the seller failed with ${response.status}") }
+            .Payment { kind, payload } => {
+                let _ = payload
+                if kind == antseed.frame.PAYMENT_REQUIRED { fail failed("this seller wants payment, which isn't supported yet") }
+            }
+            .Bye => { fail failed("the seller said goodbye") }
+        }
+    }
+    if !ask.json { std.sys.Stdio.write_out(b"\n") catch { _ => fail failed("stdout closed") } }
+}
+
+/// The question piped in, whole.
+priv fn read_question() -> str needs { std.sys.Stdio } fails { Failure } {
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_QUESTION) catch {
+        _ => fail failed("could not read standard input, or it is over 16 MiB")
+    }
+    let text = (move bytes).into_str() catch { _ => fail failed("standard input is not UTF-8 text") }
+    if text.is_empty() { fail .Usage { why: "standard input is empty" } }
+    text
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secp.Native, crypto.Crypto } fails { Failure } {
+    let ask = parse()?
+    if ask.text == "-" { ask.text = read_question()? }
+    let addr = std.sys.SocketAddr.parse(ask.seller) catch { _ => fail Failure.Usage { why: "--seller must be an IP address and port" } }
+    let peer = antseed.eth.Address.parse(ask.peer) catch { _ => fail Failure.Usage { why: "--peer must be 40 hex characters" } }
+
+    let random = std.bytes.Bytes.from_vec(std.sys.Random.bytes(32) catch { _ => fail failed("no randomness") })
+    let secret: [u8; 32] = [0u8; 32]
+    for i in 0..32 { secret[i] = random.byte(i) }
+    random.zeroize()
+    let id = antseed.eth.Identity.open(mut secret) catch { _ => fail failed("could not make an identity") }
+    defer id.close()
+
+    let conn = antseed.dial.Conn.open(id, peer, addr) catch {
+        antseed.handshake.Error.Refused { reason } => fail failed("the seller refused: $reason"),
+        antseed.handshake.Error.Invalid { why } => fail failed("handshake failed: $why"),
+        antseed.dial.Error.Network { what } => fail failed("could not connect: $what"),
+        antseed.dial.Error.Timeout => fail failed("the seller did not answer in time"),
+        antseed.dial.Error.Closed => fail failed("the seller hung up during the handshake"),
+        _ => fail failed("could not set up encryption"),
+    }
+    defer conn.close()
+    answer(mut conn, ask)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { secp.Native, crypto.awslc.Sys, crypto.awslc.Live } {
+        if std.sys.Env.arg(0) is .Some(command) && command == "ask" {
+            try { run()?; 0u8 } catch {
+                Failure.Usage { why } => { std.sys.Stdio.eprintln("antseed: $why\n\n$USAGE"); 2u8 }
+                Failure.Failed { why } => { std.sys.Stdio.eprintln("antseed: $why"); 1u8 }
+            }
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            2u8
+        }
+    }
+}

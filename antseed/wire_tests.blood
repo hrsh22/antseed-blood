@@ -1,0 +1,141 @@
+/// Compares frames, HTTP messages and payment messages with the official Antseed code.
+namespace antseed.wire_tests
+
+test "frames match, and decode however the bytes are split" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "frames")
+    assert rows.len() == 4
+    let all = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let one = std.bytes.Bytes.new()
+        antseed.frame.encode_into(mut one, antseed.testkit.num(row, "type").to_u8(), antseed.testkit.num(row, "id").to_u32(), antseed.testkit.hex(row, "payload")?.view_of())?
+        assert std.enc.hex_str(one.view_of()) == antseed.testkit.text(row, "frame")
+        all.push_bytes(one.view_of())
+    }
+    for step in [1u64, 2, 7, 9, 10, 64, 10_000] {
+        let decoder = antseed.frame.Decoder.new()
+        let seen: u64 = 0
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min(at + step, all.len())
+            decoder.feed(all.view_range(at, end))
+            at = end
+            while true {
+                let .Some(frame) = decoder.next()? else { break }
+                let row = antseed.testkit.row(rows, seen)
+                assert frame.kind.to_u64() == antseed.testkit.num(row, "type")
+                assert frame.id.to_u64() == antseed.testkit.num(row, "id")
+                assert frame.payload == antseed.testkit.hex(row, "payload")?
+                seen = seen + 1
+            }
+        }
+        assert seen == 4
+    }
+}
+
+test "a frame that claims to be huge is refused before it is buffered" {
+    let decoder = antseed.frame.Decoder.new()
+    decoder.feed(b"\x20\x00\x00\x00\x01\x04\x00\x00\x01")
+    let got: Result<Option<antseed.frame.Frame>, antseed.frame.Error> = try { decoder.next()? }
+    assert got is .Err(.TooLarge { len: _ })
+}
+
+priv fn headers(row: std.json.DocNode) -> Vec<antseed.httpmsg.Header> {
+    let list = antseed.testkit.node(row, "headers")
+    let out: Vec<antseed.httpmsg.Header> = Vec.new()
+    for i in 0..list.len() {
+        let pair = antseed.testkit.row(list, i)
+        out.push(antseed.httpmsg.Header {
+            name: antseed.testkit.row(pair, 0).as_str() ?? "",
+            value: antseed.testkit.row(pair, 1).as_str() ?? "",
+        })
+    }
+    out
+}
+
+test "HTTP requests match in both directions, and cut-off ones are refused" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "requests")
+    assert rows.len() == 3
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let want = antseed.httpmsg.Request {
+            id: antseed.testkit.text(row, "requestId"),
+            method: antseed.testkit.text(row, "method"),
+            path: antseed.testkit.text(row, "path"),
+            headers: headers(row),
+            body: antseed.testkit.hex(row, "body")?,
+        }
+        let bytes = want.encode()?
+        assert std.enc.hex_str(bytes.view_of()) == antseed.testkit.text(row, "encoded")
+        assert antseed.httpmsg.Request.decode(bytes.view_of())? == want
+        for cut in 0..bytes.len() {
+            let got: Option<antseed.httpmsg.Request> = try { antseed.httpmsg.Request.decode(bytes.view_of()[0..cut])? }
+            assert got is .None
+        }
+    }
+}
+
+test "HTTP responses match in both directions, and cut-off ones are refused" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "responses")
+    assert rows.len() == 3
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let want = antseed.httpmsg.Response {
+            id: antseed.testkit.text(row, "requestId"),
+            status: antseed.testkit.num(row, "statusCode").to_u16(),
+            headers: headers(row),
+            body: antseed.testkit.hex(row, "body")?,
+        }
+        let bytes = want.encode()?
+        assert std.enc.hex_str(bytes.view_of()) == antseed.testkit.text(row, "encoded")
+        assert antseed.httpmsg.Response.decode(bytes.view_of())? == want
+        for cut in 0..bytes.len() {
+            let got: Option<antseed.httpmsg.Response> = try { antseed.httpmsg.Response.decode(bytes.view_of()[0..cut])? }
+            assert got is .None
+        }
+    }
+}
+
+test "body chunks match in both directions" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "chunks")
+    assert rows.len() == 2
+    for i in 0..rows.len() {
+        let row = antseed.testkit.row(rows, i)
+        let id = antseed.testkit.text(row, "requestId")
+        let done = i == 0
+        let data = antseed.testkit.hex(row, "data")?
+        let bytes = antseed.httpmsg.encode_chunk(id, done, data.view_of())?
+        assert std.enc.hex_str(bytes.view_of()) == antseed.testkit.text(row, "encoded")
+        assert antseed.httpmsg.Chunk.decode(bytes.view_of())? == antseed.httpmsg.Chunk { id, done, data }
+    }
+}
+
+test "payment messages round-trip to the same JSON" {
+    let doc = antseed.testkit.answers()?
+    let rows = antseed.testkit.node(doc.root(), "payments")
+    for name in ["spend", "open", "batch"] {
+        let text = antseed.testkit.text(rows, name)
+        let message = antseed.payment.decode<antseed.payment.SpendingAuth>(std.bytes.of_str(text).view_of())?
+        let back = antseed.payment.encode(message)?
+        assert std.bytes.Bytes.from_vec(back).to_str()? == text
+        assert message.reserve_salt.is_some() == (name == "open")
+        assert message.reserve_batch.is_some() == (name == "batch")
+    }
+}
+
+priv fn need_auth(amount: str) -> Option<antseed.payment.NeedAuth> {
+    let zero = "0x0000000000000000000000000000000000000000000000000000000000000000"
+    let text = "{\"channelId\":\"$zero\",\"requiredCumulativeAmount\":$amount,\"currentAcceptedCumulative\":\"0\",\"deposit\":\"1\",\"extra\":[1]}"
+    try { antseed.payment.decode<antseed.payment.NeedAuth>(std.bytes.of_str(text).view_of())? }
+}
+
+test "amounts are whole numbers in quotes, or the message is refused" {
+    assert need_auth("\"18446744073709551615\"") is .Some(m) && m.required_cumulative_amount.units == std.u64.MAX
+    for bad in ["\"18446744073709551616\"", "\"\"", "\"-1\"", "\"+1\"", "\"1.5\"", "\"0x10\"", "\" 1\"", "\"1_000\"", "5", "null"] {
+        assert need_auth(bad) is .None
+    }
+}
