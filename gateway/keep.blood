@@ -1,0 +1,106 @@
+/// An answer that is kept while it streams. A client that loses its connection can then send its request
+/// again and get the whole answer, instead of paying for a new one.
+///
+/// Matches `apps/cli/src/gateway/stream-resume.ts` of Antseed, except that nothing is written to a file:
+/// answers are kept compressed in memory, and there is a limit for all of them together.
+namespace gateway.keep
+
+/// How long a dropped answer goes on, waiting for its client to ask again.
+pub const GRACE: u64 = 30_000
+/// This much is compressed at a time.
+priv const BLOCK: u64 = 32_768
+/// The most one answer may take, compressed.
+priv const MOST: u64 = 16_777_216
+/// The most all answers may take together, compressed.
+priv const MOST_TOGETHER: u64 = 67_108_864
+
+/// What all kept answers share.
+pub struct Shelf {
+    priv used: u64,
+    priv tools: std.compress.deflate.CompressScratch,
+    priv packed: Vec<u8>,
+}
+
+pub fn Shelf.new() -> Shelf { Shelf { used: 0, tools: std.compress.deflate.CompressScratch.new(), packed: Vec.new() } }
+
+pub fn Shelf.used(shelf: Shelf) -> u64 { shelf.used }
+
+pub struct Copy {
+    priv on: bool,
+    priv blocks: Vec<Vec<u8>>,
+    priv size: u64,
+    /// Too little to compress yet.
+    priv rest: std.bytes.Bytes,
+    /// Which part is replayed next.
+    priv at: u64,
+}
+
+/// Keeps nothing.
+pub fn Copy.none() -> Copy { Copy { on: false, blocks: Vec.new(), size: 0, rest: std.bytes.Bytes.new(), at: 0 } }
+
+/// Keeps everything that is added from now on.
+pub fn Copy.start() -> Copy { Copy { on: true, ..Copy.none() } }
+
+/// Whether all of the answer so far is here.
+pub fn Copy.is_on(c: Copy) -> bool { c.on }
+
+/// Keeps more of the answer. False when it became too large, and nothing of it is kept any more.
+pub fn Copy.add(mut c: Copy, mut shelf: Shelf, data: [u8]) -> bool {
+    if !c.on { return false }
+    let from: u64 = 0
+    while from < data.len {
+        let n = std.num.min(data.len - from, BLOCK - c.rest.len())
+        c.rest.push_bytes(data[from..from + n])
+        from = from + n
+        if c.rest.len() == BLOCK && !c.pack(mut shelf) {
+            c.forget(mut shelf)
+            return false
+        }
+    }
+    true
+}
+
+priv fn Copy.pack(mut c: Copy, mut shelf: Shelf) -> bool {
+    shelf.packed.clear()
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(c.rest.view_of(), 1u8, mut shelf.tools, mut shelf.packed)
+    let n = shelf.packed.len()
+    if c.size + n > MOST || shelf.used + n > MOST_TOGETHER { return false }
+    let block: Vec<u8> = Vec.with_capacity(n)
+    block.append_copy(shelf.packed)
+    c.blocks.push(block)
+    c.size = c.size + n
+    shelf.used = shelf.used + n
+    c.rest.clear()
+    true
+}
+
+/// Gives back the room it took.
+pub fn Copy.forget(mut c: Copy, mut shelf: Shelf) {
+    shelf.used = shelf.used - c.size
+    c = Copy.none()
+}
+
+/// Starts reading it from the beginning.
+pub fn Copy.rewind(mut c: Copy) { c.at = 0 }
+
+/// Puts the next part into `out`. False after the last one.
+pub fn Copy.next(mut c: Copy, mut out: std.bytes.Bytes) -> bool fails { std.compress.deflate.Error } {
+    let at = c.at
+    if at > c.blocks.len() { return false }
+    c.at = at + 1
+    if at == c.blocks.len() { out.push_bytes(c.rest.view_of()) }
+    else { out.push_bytes(std.compress.deflate.inflate_raw(c.blocks[at].view_of(), BLOCK)?.view_of()) }
+    true
+}
+
+/// Tells whether two requests are the same: one key, sending the same to the same place, under the same
+/// demands on who answers it. A client that asks again after losing its connection sends what it sent before.
+pub fn print_of(key: str, path: str, demands: Vec<str>, body: [u8]) -> str {
+    let all = demands.clone()
+    all.sort()
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("$key\n$path\n").view_of())
+    for part in all { h.update(std.bytes.of_str("$part\n").view_of()) }
+    h.update(body)
+    std.enc.hex_str(h.finish())
+}

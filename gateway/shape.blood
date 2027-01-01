@@ -1,0 +1,646 @@
+/// What the gateway reads from a request and changes in it, and the same for an answer.
+///
+/// Matches Antseed's `apps/cli/src/gateway/server.ts` and `request-shaping.ts`. The gateway has to read a
+/// body the way the buyer will, or its rules would be about another model than the one that gets paid for.
+namespace gateway.shape
+
+// --- routes ---
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A seller serves it, for money.
+    Paid,
+    /// The buyer answers it itself, for free.
+    Free,
+    /// Antseed's own gateway answers it: key pages, top-ups and video jobs.
+    Official,
+}
+
+pub struct Route {
+    pub kind: Kind,
+    /// The path as it's recorded and compared, without the query.
+    pub prefix: str,
+    /// The path the buyer gets, with the query.
+    pub path: str,
+}
+
+pub const MODELS: str = "/v1/models"
+pub const SPEECH: str = "/v1/audio/speech"
+
+priv fn kind_of(method: str, path: str) -> Option<Kind> {
+    if method == "GET" {
+        return match path {
+            "/v1/models" => .Some(.Free),
+            "/v1/key" | "/v1/key/rewards" | "/v1/key/savings" => .Some(.Official),
+            _ => .None,
+        }
+    }
+    if method != "POST" { return .None }
+    match path {
+        "/v1/messages" | "/v1/chat/completions" | "/v1/responses" | "/v1/images/generations" | "/v1/images/edits" | "/v1/systemone"
+            | "/v1/audio/speech" => .Some(.Paid),
+        "/v1/messages/count_tokens" => .Some(.Free),
+        "/v1/key/topup" | "/api/v1/video/queue" | "/api/v1/video/retrieve" | "/fal/v1/video/queue" | "/fal/v1/video/retrieve" => .Some(.Official),
+        _ => .None,
+    }
+}
+
+/// The API route a request is for. Clients add `/v1` once, twice or not at all, so all three work.
+pub fn route(method: str, target: str) -> Option<Route> {
+    let end = target.find("?") ?? target.len
+    let given = target[0..end].clone()
+    let query = target[end..target.len].clone()
+    let path = std.text.ascii_lower_str(given)
+    let spellings: Vec<str> = Vec.new()
+    spellings.push(path.clone())
+    if !path.starts_with("/v1/") { spellings.push("/v1$path") }
+    if path.starts_with("/v1/v1/") { spellings.push(path[3..path.len].clone()) }
+    for prefix in spellings {
+        if kind_of(method, prefix) is .Some(kind) { return .Some(Route { kind, prefix: prefix.clone(), path: "$prefix$query" }) }
+    }
+    if method != "GET" { return .None }
+    for spelling in spellings {
+        if !spelling.starts_with("/v1/models/") || spelling.len == "/v1/models/".len { continue }
+        // A model's id keeps the case it was sent in.
+        let id = given[given.len - (spelling.len - "/v1/models/".len)..given.len].clone()
+        return .Some(Route { kind: .Free, prefix: MODELS, path: "/v1/models/$id$query" })
+    }
+    .None
+}
+
+// --- the model a request names ---
+
+/// What a request says that the gateway acts on.
+pub struct Asked {
+    /// The model the buyer will route by.
+    pub model: Option<str>,
+    /// Who the client says is behind the request.
+    pub user: Option<str>,
+    /// The body is a JSON object.
+    pub json: bool,
+}
+
+/// Cuts a text after `most` UTF-16 units, which is how JavaScript counts.
+pub fn clip(text: str, most: u64) -> str {
+    if text.len <= most { return text.clone() }
+    let units: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        units = units + if code > 0xFFFFu32 { 2 } else { 1 }
+        if units > most { break }
+        at = at + if code < 0x80u32 { 1 } else if code < 0x800u32 { 2 } else if code < 0x10000u32 { 3 } else { 4 }
+    }
+    text[0..at].clone()
+}
+
+priv fn filled(text: str) -> Option<str> {
+    let t = gateway.models.trim(text)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Reads a request. `user_header` is the client's `x-antseed-end-user`, empty when it sent none.
+pub fn asked(body: [u8], content_type: Option<str>, user_header: str) -> Asked {
+    let is_json = if content_type is .Some(kind) { kind.contains("json") } else { true }
+    let root = if is_json && body.len > 0 { gateway.json.fields(body) } else { Option<gateway.json.Fields>.None }
+    let named = ""
+    let model: Option<str> = .None
+    if root is .Some(f) {
+        // `service` wins over `model`, even when it isn't a name.
+        let raw = if f.given(body, "service") is .Some(service) { gateway.json.text(service) } else { f.text(body, "model") }
+        if raw is .Some(text) { model = filled(text) }
+        named = f.text(body, "user") ?? ""
+    } else if content_type is .Some(kind) && std.text.ascii_lower_str(kind).starts_with("multipart/form-data") {
+        let (service, plain) = form_model(body, kind)
+        if (if service is .Some(_) { service } else { plain }) is .Some(text) { model = filled(text) }
+    }
+    let user = filled(if named.is_empty() { user_header } else { named })
+    Asked { model, user: if user is .Some(name) { .Some(clip(name, 256)) } else { .None }, json: root is .Some(_) }
+}
+
+// --- forms ---
+
+priv const MAX_FORM_TEXT: u64 = 4096
+
+/// The boundary a `multipart/form-data` content type names.
+pub fn boundary(content_type: str) -> Option<str> {
+    let kind = gateway.models.trim(content_type)
+    let low = std.text.ascii_lower_str(kind)
+    if !low.starts_with("multipart/form-data") { return .None }
+    let at = "multipart/form-data".len
+    while at < kind.len && std.text.is_ascii_space(kind.byte(at)) { at = at + 1 }
+    if at >= kind.len || kind.byte(at) != ';' { return .None }
+    while true {
+        let hit = low.find_from("boundary=", at) ?? low.len
+        if hit == low.len { return .None }
+        at = hit + "boundary=".len
+        if at >= kind.len { return .None }
+        let from = at
+        if kind.byte(at) == '"' {
+            let close = kind.find_from("\"", at + 1) ?? 0
+            if close > at + 1 { return filled(kind[at + 1..close]) }
+        }
+        let to = from
+        while to < kind.len && kind.byte(to) != ';' && !std.text.is_ascii_space(kind.byte(to)) { to = to + 1 }
+        if to > from { return filled(kind[from..to]) }
+    }
+    .None
+}
+
+/// The `service` and `model` fields of a form.
+priv fn form_model(body: [u8], content_type: str) -> (Option<str>, Option<str>) {
+    let service: Option<str> = .None
+    let model: Option<str> = .None
+    let .Some(name) = boundary(content_type) else { return (service, model) }
+    let mark = std.bytes.of_str("--$name")
+    let next_mark = std.bytes.of_str("\r\n--$name")
+    let blank = std.bytes.of_str("\r\n\r\n")
+    let at = std.bytes.find(body, 0, body.len, mark.view_of())
+    while at < body.len {
+        at = at + mark.len()
+        if at + 1 < body.len && body[at] == '-' && body[at + 1] == '-' { break }
+        let head = std.bytes.find(body, at, body.len, blank.view_of())
+        if head == body.len { break }
+        let from = head + 4
+        let end = std.bytes.find(body, from, body.len, next_mark.view_of())
+        if end == body.len { break }
+        if part_name(body[at..head]) is .Some(field) && end - from <= MAX_FORM_TEXT {
+            let value = std.text.from_utf8_lossy(body[from..end])
+            if field == "service" && service is .None { service = .Some(value) }
+            else if field == "model" && model is .None { model = .Some(value) }
+        }
+        at = end + 2
+    }
+    (service, model)
+}
+
+/// The name of a text field. `.None` for a file, and for a part whose name can't be read for sure.
+priv fn part_name(head: [u8]) -> Option<str> {
+    let wanted = "content-disposition:"
+    let at: u64 = 0
+    while at <= head.len {
+        let end = std.bytes.find(head, at, head.len, std.bytes.of_str("\r\n").view_of())
+        let line = head[at..end]
+        at = end + 2
+        if line.len < wanted.len || !std.bytes.eq_ignore_ascii_case(line, 0, wanted.len, wanted) { continue }
+        if std.bytes.find_any2(line, '\r', '\n') is .Some(_) { continue }
+        return disposition_name(gateway.models.trim(gateway.http1.latin1(line[wanted.len..line.len])))
+    }
+    .None
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_blanks(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len && is_blank(s.byte(at)) { at = at + 1 }
+    at
+}
+
+/// The `name` of a `form-data` disposition without a file name. `.None` unless every byte of it makes sense.
+priv fn disposition_name(s: str) -> Option<str> {
+    let word = "form-data"
+    if s.len < word.len || std.text.ascii_lower_str(s[0..word.len].clone()) != word { return .None }
+    if s.len > word.len && s.byte(word.len) != ';' && !is_blank(s.byte(word.len)) { return .None }
+    let seen: Vec<str> = Vec.new()
+    let name: Option<str> = .None
+    let at = word.len
+    while true {
+        at = skip_blanks(s, at)
+        if at >= s.len { break }
+        if s.byte(at) != ';' { return .None }
+        at = skip_blanks(s, at + 1)
+        if at >= s.len { break }
+        let from = at
+        while at < s.len && (std.text.is_ascii_alnum(s.byte(at)) || s.byte(at) == '*' || s.byte(at) == '_' || s.byte(at) == '-') { at = at + 1 }
+        let key = std.text.ascii_lower_str(s[from..at].clone())
+        if key.is_empty() || at >= s.len || s.byte(at) != '=' || seen.contains(key) { return .None }
+        at = at + 1
+        let value = std.bytes.Bytes.new()
+        if at < s.len && s.byte(at) == '"' {
+            at = at + 1
+            while true {
+                if at >= s.len { return .None }
+                let c = s.byte(at)
+                if c == '"' { break }
+                if c == '\\' && at + 1 < s.len && (s.byte(at + 1) == '"' || s.byte(at + 1) == '\\') { at = at + 1 }
+                value.push_byte(s.byte(at))
+                at = at + 1
+            }
+            at = at + 1
+        } else {
+            while at < s.len && s.byte(at) != ';' && !is_blank(s.byte(at)) {
+                if s.byte(at) == '"' || s.byte(at) == '\\' { return .None }
+                value.push_byte(s.byte(at))
+                at = at + 1
+            }
+            if value.is_empty() { return .None }
+        }
+        if key == "name" { name = .Some(value.into_str_lossy()) }
+        seen.push(key)
+    }
+    if seen.contains("filename") || seen.contains("filename*") { .None } else { name }
+}
+
+// --- presets ---
+
+/// The preset a model name stands for, as in `@preset/support`.
+pub fn preset_slug(model: Option<str>) -> Option<str> {
+    if model is .Some(name) && name.starts_with("@preset/") { .Some(name["@preset/".len..name.len].clone()) } else { .None }
+}
+
+pub struct Preset {
+    pub model: str,
+    /// A JSON object of settings the client didn't have to send.
+    pub params: str,
+    pub prompt: Option<str>,
+}
+
+priv fn quoted(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out
+}
+
+/// The items of `list` with `first` put before them. Anything but a list counts as an empty one.
+priv fn prepended(first: std.bytes.Bytes, list: Option<[u8]>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    out.push_bytes(first.view_of())
+    if list is .Some(raw) && gateway.json.items(raw) is .Some(items) {
+        for (from, to) in items {
+            out.push_byte(',')
+            out.push_bytes(raw[from..to])
+        }
+    }
+    out.push_byte(']')
+    out
+}
+
+/// `prompt`, then the client's own text when it sent one.
+priv fn joined(prompt: str, own: Option<[u8]>) -> std.bytes.Bytes {
+    let text = if own is .Some(raw) { gateway.json.text(raw) ?? "" } else { "" }
+    quoted(if text.is_empty() { prompt } else { "$prompt\n\n$text" })
+}
+
+/// The body with the preset under it: its model, its settings where the client has none, and its prompt first.
+/// `body` has to be a JSON object.
+pub fn with_preset(body: [u8], preset: Preset, prefix: str) -> Option<std.bytes.Bytes> {
+    let .Some(own) = gateway.json.fields(body) else { return .None }
+    let params_text = std.bytes.of_str(preset.params)
+    let params = params_text.view_of()
+    let .Some(extra) = gateway.json.fields(params) else { return .None }
+    let prompt = filled(preset.prompt ?? "")
+    let special = if prompt is .None { "" } else {
+        match prefix { "/v1/chat/completions" => "messages", "/v1/messages" => "system", "/v1/responses" => "instructions", _ => "" }
+    }
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    if prompt is .Some(words) && !special.is_empty() {
+        let given = if own.get(body, special) is .Some(raw) { Option.Some(raw) } else { extra.get(params, special) }
+        first = match special {
+            "messages" => {
+                let message = gateway.json.Object.new()
+                message.text("role", "system")
+                message.text("content", words)
+                prepended(message.finish(), given)
+            }
+            "system" if (if given is .Some(raw) { gateway.json.is_array(raw) } else { false }) => {
+                let block = gateway.json.Object.new()
+                block.text("type", "text")
+                block.text("text", words)
+                prepended(block.finish(), given)
+            }
+            _ => joined(words, given),
+        }
+    }
+    let model = quoted(preset.model)
+    let out = gateway.json.Object.new()
+    // The order is the one JavaScript gives: the preset's names first, each with the value that won.
+    for i in 0..extra.names.len() {
+        let name = extra.names[i]
+        if name == "service" { continue }
+        if name == "model" { out.raw(name, model.view_of()) }
+        else if name == special { out.raw(name, first.view_of()) }
+        else if own.get(body, name) is .Some(value) { out.raw(name, value) }
+        else { out.raw(name, extra.at(params, i)) }
+    }
+    for i in 0..own.names.len() {
+        let name = own.names[i]
+        if name == "service" || extra.names.contains(name) { continue }
+        if name == "model" { out.raw(name, model.view_of()) }
+        else if name == special { out.raw(name, first.view_of()) }
+        else { out.raw(name, own.at(body, i)) }
+    }
+    if !extra.names.contains("model") && !own.names.contains("model") { out.raw("model", model.view_of()) }
+    if !special.is_empty() && !extra.names.contains(special) && !own.names.contains(special) { out.raw(special, first.view_of()) }
+    .Some(out.finish())
+}
+
+// --- headers ---
+
+/// Whether a client's header stays with the gateway. The key decides who pays and which sellers may serve, so
+/// nothing about that comes from the client, and its credentials are of no use to anyone further on.
+pub fn is_kept_back(name: str) -> bool {
+    match name {
+        // Credentials.
+        "authorization" | "proxy-authorization" | "cookie" | "x-api-key" | "x-goog-api-key" | "api-key"
+            // What the gateway sets itself.
+            | "host" | "content-length" | "x-antseed-attribution-tag" | "x-antseed-buyer-identity" | "x-antseed-max-video-usdc"
+            | "x-antseed-routing-policy" | "x-antseed-exclude-video-models" | "x-antseed-gateway-auth" | "x-antseed-gateway-key"
+            | "x-antseed-end-user" | "x-antseed-require-tee" | "x-antseed-spending-auth" | "x-antseed-request-id"
+            | "x-antseed-capture-response-auth-preimages" | "x-antseed-system-proxy-source"
+            // About one connection.
+            | "connection" | "keep-alive" | "proxy-authenticate" | "te" | "trailer" | "trailers" | "transfer-encoding" | "upgrade" | "expect"
+            // About the page a browser was on. The buyer refuses those.
+            | "origin" | "referer" => true,
+        _ => name.starts_with("x-forwarded-") || name.starts_with("sec-fetch-"),
+    }
+}
+
+/// Whether an answer's header is about one connection only.
+pub fn is_hop_by_hop(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "trailers" | "transfer-encoding"
+            | "upgrade" => true,
+        _ => false,
+    }
+}
+
+priv fn source_name(text: str) -> str {
+    let out = ""
+    for i in 0..text.len {
+        let c = std.text.ascii_lower(text.byte(i))
+        if std.text.is_ascii_alnum(c) || c == '.' { out.push_byte(c) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push_byte('-') }
+    }
+    let name = out.trim_bytes({ c => c == '-' })
+    if name.len > 64 { name[0..64].clone() } else { name }
+}
+
+/// Which program sent the request, as the buyer records it.
+pub fn source(headers: Vec<gateway.http1.Header>) -> str {
+    let originator = source_name(gateway.http1.value(headers, "originator"))
+    if !originator.is_empty() { return if originator.starts_with("cursor") { "cursor" } else { originator } }
+    for h in headers { if h.name.starts_with("x-cursor-") { return "cursor" } }
+    let agent = gateway.models.trim(gateway.http1.value(headers, "user-agent"))
+    let end: u64 = 0
+    while end < agent.len && agent.byte(end) != '/' && !std.text.is_ascii_space(agent.byte(end)) { end = end + 1 }
+    if source_name(agent[0..end]).starts_with("cursor") { "cursor" } else { "public-tunnel" }
+}
+
+/// A header that holds a number, as JavaScript reads one.
+pub fn number(headers: Vec<gateway.http1.Header>, name: str) -> Option<f64> {
+    let text = gateway.models.trim(gateway.http1.value(headers, name))
+    if text.is_empty() { return .None }
+    let n = std.num.parse_f64(text) catch { std.Malformed => return .None }
+    if n == n && n <= std.f64.MAX && n >= -std.f64.MAX { .Some(n) } else { .None }
+}
+
+/// A header that holds a time in milliseconds.
+pub fn millis(headers: Vec<gateway.http1.Header>, name: str) -> Option<u64> {
+    if number(headers, name) is .Some(n) && n >= 0.0 && n < 9.0e15 { .Some(n.to_u64()) } else { .None }
+}
+
+/// Whether the seller charges nothing, going by the prices the buyer puts on the answer.
+pub fn is_free_seller(headers: Vec<gateway.http1.Header>) -> bool {
+    let input = number(headers, "x-antseed-input-usd-per-million") ?? 1.0
+    let output = number(headers, "x-antseed-output-usd-per-million") ?? 1.0
+    let cached = number(headers, "x-antseed-cached-input-usd-per-million") ?? 0.0
+    input == 0.0 && output == 0.0 && cached == 0.0
+}
+
+// --- answers ---
+
+/// Why a request failed, for the log.
+@derive(Eq, Show)
+pub struct Problem { pub code: str, pub message: Option<str> }
+
+priv fn squeezed(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let code: u32 = c
+        if std.text.is_whitespace(c) || code == 0xFEFFu32 { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn words(f: gateway.json.Fields, src: [u8], name: str) -> Option<str> {
+    if f.text(src, name) is .Some(text) { filled(text) } else { .None }
+}
+
+priv fn clipped(text: Option<str>) -> Option<str> {
+    if text is .Some(t) && !t.is_empty() { .Some(clip(t, 500)) } else { .None }
+}
+
+priv fn or_else(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+/// Reads the start of a failed answer, in whichever format it is.
+pub fn problem(body: [u8], status: u16) -> Problem {
+    let fallback = "http_$status"
+    let text = std.text.from_utf8_lossy(body[0..std.num.min(body.len, 16_384)])
+    let src_text = std.bytes.of_str(text)
+    let src = src_text.view_of()
+    let .Some(root) = gateway.json.fields(src) else {
+        // JSON that isn't an object says nothing. Anything else is quoted.
+        let at = std.json.skip_ws(src, 0)
+        let ok = true
+        std.json.skip_value(src, mut at) catch { std.json.Bad { .. } => { ok = false } }
+        if ok && std.json.skip_ws(src, at) == src.len { return Problem { code: fallback, message: .None } }
+        return Problem { code: fallback, message: clipped(.Some(squeezed(text))) }
+    }
+    if root.text(src, "error") is .Some(said) {
+        return Problem { code: words(root, src, "code") ?? fallback, message: clipped(.Some(said)) }
+    }
+    let outer = or_else(words(root, src, "message"), words(root, src, "detail"))
+    let code = or_else(words(root, src, "code"), words(root, src, "type"))
+    let message = outer.clone()
+    if root.get(src, "error") is .Some(raw) && gateway.json.fields(raw) is .Some(inner) {
+        code = or_else(words(inner, raw, "code"), words(inner, raw, "type"))
+        message = or_else(words(inner, raw, "message"), outer)
+    }
+    Problem { code: clip(code ?? fallback, 100), message: clipped(message) }
+}
+
+/// What someone with a key is told when the workspace's wallet can't pay a seller.
+pub fn out_of_credits_text(workspace: str, wallet: Option<str>) -> str {
+    let send = if wallet is .Some(address) { ", or send USDC on Base to the workspace wallet $address" } else { "" }
+    "This API key's workspace ($workspace) is out of Antseed credits for this request. A workspace admin can add funds in the gateway console under Wallet & Funding$send, then retry. Free sellers need no funds: pin one as <peerId>@<model>."
+}
+
+/// How the buyer's "too few credits" answer ends its message. `.None` for any other answer.
+pub fn out_of_credits(body: [u8]) -> Option<str> {
+    let .Some(root) = gateway.json.fields(body) else { return .None }
+    let .Some(raw) = root.get(body, "error") else { return .None }
+    let .Some(inner) = gateway.json.fields(raw) else { return .None }
+    let .Some(message) = inner.text(raw, "message") else { return .None }
+    let fault = "antseed_buyer_fault"
+    if (inner.text(raw, "type") ?? "") == fault && message.ends_with("(insufficient_deposits)") { return .Some(" (insufficient_deposits)") }
+    if (inner.text(raw, "code") ?? "") == fault && (inner.text(raw, "param") ?? "") == "insufficient_deposits" { .Some("") } else { .None }
+}
+
+/// The same error with another message. Only the message changes.
+pub fn with_message(body: [u8], message: str) -> std.bytes.Bytes {
+    let out = gateway.json.Object.new()
+    let .Some(root) = gateway.json.fields(body) else { return out.finish() }
+    for i in 0..root.names.len() {
+        let raw = root.at(body, i)
+        if root.names[i] != "error" { out.raw(root.names[i], raw); continue }
+        let .Some(inner) = gateway.json.fields(raw) else { continue }
+        let changed = gateway.json.Object.new()
+        for k in 0..inner.names.len() {
+            if inner.names[k] == "message" { changed.text("message", message) } else { changed.raw(inner.names[k], inner.at(raw, k)) }
+        }
+        out.raw("error", changed.finish().view_of())
+    }
+    out.finish()
+}
+
+/// A key's page with what its running requests hold added. Antseed's own gateway doesn't know about those.
+pub fn with_held(body: [u8], held: u64) -> Option<std.bytes.Bytes> {
+    let .Some(root) = gateway.json.fields(body) else { return .None }
+    let .Some(data) = root.get(body, "data") else { return .None }
+    let .Some(page) = gateway.json.fields(data) else { return .None }
+    let .Some(old) = page.get(data, "held") else { return .None }
+    let .Some(part) = gateway.json.fields(old) else { return .None }
+    let changed = gateway.json.Object.new()
+    for i in 0..part.names.len() {
+        let name = part.names[i]
+        let known = std.num.parse_f64(part.text(old, name) ?? "") catch { std.Malformed => return .None }
+        let amount = std.f64.floor(known * 1_000_000.0 + 0.5).to_u64()
+        changed.text(name, gateway.limits.exact(if name == "video_usd" { amount } else { amount + held }))
+    }
+    let inner = gateway.json.Object.new()
+    let changed_bytes = changed.finish()
+    for i in 0..page.names.len() { inner.raw(page.names[i], if page.names[i] == "held" { changed_bytes.view_of() } else { page.at(data, i) }) }
+    let out = gateway.json.Object.new()
+    out.raw("data", inner.finish().view_of())
+    .Some(out.finish())
+}
+
+// --- model lists ---
+
+priv fn is_shown(entry: [u8], policy: gateway.policy.Policy, hide_video: bool) -> bool {
+    let .Some(f) = gateway.json.fields(entry) else { return policy.models is .None }
+    if hide_video && (f.text(entry, "type") ?? "") == "video" { return false }
+    if policy.models is .None { return true }
+    if f.text(entry, "id") is .Some(id) && policy.allows_model(.Some(id)) { return true }
+    let .Some(aliases) = f.get(entry, "aliases") else { return false }
+    let .Some(items) = gateway.json.items(aliases) else { return false }
+    for (from, to) in items {
+        if gateway.json.text(aliases[from..to]) is .Some(name) && policy.allows_model(.Some(name)) { return true }
+    }
+    false
+}
+
+/// A list of models without the ones this key may not use. One model it may not use reads as one that isn't there.
+pub fn visible_models(body: [u8], policy: gateway.policy.Policy, hide_video: bool) -> (u16, Option<std.bytes.Bytes>) {
+    let .Some(root) = gateway.json.fields(body) else { return (200u16, .None) }
+    if root.get(body, "data") is .Some(data) && gateway.json.items(data) is .Some(entries) {
+        let kept = std.bytes.Bytes.new()
+        kept.push_byte('[')
+        for (from, to) in entries {
+            if !is_shown(data[from..to], policy, hide_video) { continue }
+            if kept.len() > 1 { kept.push_byte(',') }
+            kept.push_bytes(data[from..to])
+        }
+        kept.push_byte(']')
+        let out = gateway.json.Object.new()
+        for i in 0..root.names.len() {
+            if root.names[i] == "data" { out.raw("data", kept.view_of()) } else { out.raw(root.names[i], root.at(body, i)) }
+        }
+        return (200u16, .Some(out.finish()))
+    }
+    let .Some(id) = root.text(body, "id") else { return (200u16, .None) }
+    if is_shown(body, policy, hide_video) { return (200u16, .None) }
+    let inner = gateway.json.Object.new()
+    inner.text("message", "Model \"$id\" was not found on the network.")
+    inner.text("type", "invalid_request_error")
+    inner.text("code", "model_not_found")
+    let out = gateway.json.Object.new()
+    out.raw("error", inner.finish().view_of())
+    (404u16, .Some(out.finish()))
+}
+
+// --- how a seller was picked ---
+
+priv fn one_of(f: gateway.json.Fields, src: [u8], name: str, options: [str]) -> Option<str> {
+    let .Some(text) = f.text(src, name) else { return .None }
+    for option in options { if option == text { return .Some(text) } }
+    .None
+}
+
+/// A whole number that JavaScript can hold exactly.
+priv fn is_count(f: gateway.json.Fields, src: [u8], name: str) -> bool {
+    if f.number(src, name) is .Some(n) { n >= 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n } else { false }
+}
+
+priv fn put_number(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+    if f.number(src, name) is .Some(_) && f.get(src, name) is .Some(raw) { out.raw(name, raw) } else { put_word(mut out, name, "null") }
+}
+
+priv fn put_count(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+    if is_count(f, src, name) { put_number(mut out, f, src, name) } else { put_word(mut out, name, "null") }
+}
+
+/// A share between 0 and 1. Anything outside is moved to the nearer end.
+priv fn put_share(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+    let n = f.number(src, name) ?? 0.5
+    if n < 0.0 { put_word(mut out, name, "0") } else if n > 1.0 { put_word(mut out, name, "1") } else { put_number(mut out, f, src, name) }
+}
+
+priv fn put_flag(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+    let on = if f.get(src, name) is .Some(raw) { gateway.json.is_true(raw) } else { false }
+    put_word(mut out, name, if on { "true" } else { "false" })
+}
+
+priv fn put_word(mut out: gateway.json.Object, name: str, word: str) { out.raw(name, std.bytes.of_str(word).view_of()) }
+
+/// What a seller says about how it served everyone lately.
+priv fn reported(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(f) = gateway.json.fields(raw) else { return .None }
+    if !is_count(f, raw, "requests") || f.number(raw, "successRate") is .None { return .None }
+    let out = gateway.json.Object.new()
+    put_count(mut out, f, raw, "requests")
+    put_share(mut out, f, raw, "successRate")
+    put_number(mut out, f, raw, "firstTokenMsP50")
+    put_number(mut out, f, raw, "tokensPerSecondP50")
+    .Some(out.finish())
+}
+
+/// The buyer's `x-antseed-route-selection` header as JSON for the log, or `.None` when it's missing or broken.
+/// Matches `apps/cli/src/proxy/route-selection.ts`.
+pub fn selection(header: str) -> Option<str> {
+    if header.is_empty() || header.len > 2048 { return .None }
+    let plain = std.enc.base64_decode_vec_with(std.bytes.of_str(header).view_of(), .Url, .Lenient) catch { std.Malformed => return .None }
+    let src = plain.view_of()
+    let .Some(f) = gateway.json.fields(src) else { return .None }
+    for name in ["expectedCostUsd", "expectedSeconds", "successRate", "observations"] { if f.number(src, name) is .None { return .None } }
+    for name in ["poolSize", "inFlight", "rank", "of", "attempt"] { if !is_count(f, src, name) { return .None } }
+    let .Some(record) = one_of(f, src, "record", ["model", "other-models", "none"]) else { return .None }
+    let .Some(ordering) = one_of(f, src, "ordering", ["expected-cost", "trust", "price", "latency"]) else { return .None }
+    let .Some(pick) = one_of(f, src, "pick", ["spread", "best", "conversation", "exploration", "failover", "order"]) else { return .None }
+    let out = gateway.json.Object.new()
+    put_number(mut out, f, src, "expectedCostUsd")
+    put_number(mut out, f, src, "expectedPriceUsd")
+    put_number(mut out, f, src, "expectedSeconds")
+    put_share(mut out, f, src, "successRate")
+    if (f.number(src, "observations") ?? 0.0) < 0.0 { put_word(mut out, "observations", "0") } else { put_number(mut out, f, src, "observations") }
+    out.text("record", record)
+    for name in ["firstTokenMs", "tokensPerSecond", "lastSuccessAt", "lastFailureAt"] { put_number(mut out, f, src, name) }
+    if f.text(src, "lastFailureReason") is .Some(why) { out.text("lastFailureReason", clip(why, 200)) } else { put_word(mut out, "lastFailureReason", "null") }
+    for name in ["failing", "coolingDown", "stale"] { put_flag(mut out, f, src, name) }
+    out.text("ordering", ordering)
+    put_flag(mut out, f, src, "sharesTraffic")
+    put_share(mut out, f, src, "trafficShare")
+    put_count(mut out, f, src, "poolSize")
+    if one_of(f, src, "channel", ["open", "new", "free"]) is .Some(channel) { out.text("channel", channel) } else { put_word(mut out, "channel", "null") }
+    for name in ["inFlight", "maxConcurrency", "routeChainPosition"] { put_count(mut out, f, src, name) }
+    if f.get(src, "reported") is .Some(raw) && reported(raw) is .Some(figures) { out.raw("reported", figures.view_of()) }
+    for name in ["rank", "of", "attempt"] { put_count(mut out, f, src, name) }
+    out.text("pick", pick)
+    .Some(out.finish().into_str_lossy())
+}

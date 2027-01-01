@@ -1,0 +1,233 @@
+/// When two model names mean the same model.
+///
+/// Matches Antseed's `packages/protocol/src/model-identity.ts` and the model rules in
+/// `apps/cli/src/routing-policy/policy.ts`. The buyer compares names the same way, so the gateway
+/// must not see two models where the buyer sees one.
+namespace gateway.models
+
+priv const FAMILIES: [str; 4] = ["opus", "sonnet", "haiku", "fable"]
+/// Model families whose version can be written with any punctuation: `gpt-5.6`, `gpt-5-6`, `gpt-56`.
+priv const VERSIONED: [str; 18] = [
+    "aion", "opus", "sonnet", "haiku", "fable", "deepseek", "gemini", "gemma", "glm", "gpt", "grok", "hermes",
+    "kimi", "llama", "mimo", "minimax", "mistral", "qwen",
+]
+
+priv fn is_sep(c: u8) -> bool { c == '-' || c == ':' || c == '.' || c == '_' || std.text.is_ascii_space(c) || c == 11u8 || c == 12u8 }
+
+/// Lower case, trimmed, and one byte per character. Other alphabets become a byte no rule matches,
+/// which is enough: they never survive into a key.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        let code: u32 = c
+        if code < 128u32 { out.push_byte(code.to_u8()) }
+        else if is_space(c) { out.push(" ") }
+        else { out.push_byte(1u8) }
+    }
+    out.trim()
+}
+
+/// The end of the separators at `at`, or `.None` when there are none.
+priv fn after_seps(s: str, at: u64) -> Option<u64> {
+    let end = at
+    while end < s.len && is_sep(s.byte(end)) { end = end + 1 }
+    if end == at { .None } else { .Some(end) }
+}
+
+priv fn word_at(s: str, at: u64, word: str) -> Option<u64> {
+    if s.matches_at(at, word) { .Some(at + word.len) } else { .None }
+}
+
+/// Whether a family name that ended at `at` really ended there, rather than being part of a longer word.
+priv fn ends_word(s: str, at: u64, digits: bool) -> bool {
+    at == s.len || is_sep(s.byte(at)) || (digits && std.text.is_ascii_digit(s.byte(at)))
+}
+
+priv fn starts_word(s: str, at: u64, word: str) -> bool {
+    if word_at(s, at, word) is .Some(end) { ends_word(s, end, true) } else { false }
+}
+
+priv fn starts_family(s: str, at: u64) -> bool {
+    for family in FAMILIES { if starts_word(s, at, family) { return true } }
+    false
+}
+
+/// Skips `words`, each followed by separators.
+priv fn skip_words(s: str, words: [str]) -> Option<u64> {
+    let at: u64 = 0
+    for word in words {
+        let .Some(end) = word_at(s, at, word) else { return .None }
+        let .Some(next) = after_seps(s, end) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// Drops a vendor's name when the model's own family follows it.
+priv fn drop_vendor(s: str, vendor: [str], family: str) -> str {
+    if skip_words(s, vendor) is .Some(at) && starts_word(s, at, family) { s[at..s.len].clone() } else { s.clone() }
+}
+
+priv fn all_digits(s: str, from: u64, to: u64) -> bool {
+    for i in from..to { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// How long a trailing `latest` or release date is, without the separators before it.
+priv fn release_len(s: str) -> u64 {
+    let n = s.len
+    if n >= 10 && all_digits(s, n - 10, n - 6) && s.byte(n - 6) == '-' && all_digits(s, n - 5, n - 3) && s.byte(n - 3) == '-' && all_digits(s, n - 2, n) { return 10 }
+    for len in [8u64, 7, 6] {
+        if n < len { continue }
+        if len == 7 && all_digits(s, n - 7, n - 3) && s.byte(n - 3) == '-' && all_digits(s, n - 2, n) && n > 7 && is_sep(s.byte(n - 8)) { return 7 }
+        if all_digits(s, n - len, n) && n > len && is_sep(s.byte(n - len - 1)) { return len }
+    }
+    if s.ends_with("latest") { 6 } else { 0 }
+}
+
+priv fn drop_release(s: str) -> str {
+    let len = release_len(s)
+    if len == 0 || len == s.len { return s.clone() }
+    let end = s.len - len
+    let at = end
+    while at > 0 && is_sep(s.byte(at - 1)) { at = at - 1 }
+    if at == end { s.clone() } else { s[0..at].clone() }
+}
+
+/// `claude-3-5-sonnet` and `claude-sonnet-3-5` are both `sonnet-3-5`.
+priv fn reorder_claude(s: str) -> str {
+    let .Some(from) = skip_words(s, ["claude"]) else { return s.clone() }
+    let end = from
+    while end < s.len && std.text.is_ascii_digit(s.byte(end)) { end = end + 1 }
+    if end > from {
+        // A second number belongs to the version when there is one.
+        if after_seps(s, end) is .Some(next) {
+            let more = next
+            while more < s.len && std.text.is_ascii_digit(s.byte(more)) { more = more + 1 }
+            if more > next { end = more }
+        }
+        if after_seps(s, end) is .Some(at) {
+            for family in FAMILIES {
+                if word_at(s, at, family) is .Some(tail) && ends_word(s, tail, false) {
+                    return "$family-${s[from..end].clone()}${s[tail..s.len].clone()}"
+                }
+            }
+        }
+    }
+    if starts_family(s, from) { s[from..s.len].clone() } else { s.clone() }
+}
+
+/// Drops a trailing "coding only" from a Claude family name.
+priv fn drop_coding_only(s: str) -> str {
+    if s.ends_with("codingonly") { return s[0..s.len - 10].clone() }
+    if !s.ends_with("only") { return s.clone() }
+    let at = s.len - 4
+    let before = at
+    while before > 0 && is_sep(s.byte(before - 1)) { before = before - 1 }
+    if before == at || before < 6 || !s.matches_at(before - 6, "coding") { return s.clone() }
+    let word = before - 6
+    let end = word
+    while end > 0 && is_sep(s.byte(end - 1)) { end = end - 1 }
+    if end == word { s.clone() } else { s[0..end].clone() }
+}
+
+/// Where the model starts: `vendor/model` is `model`, but only the first part is a vendor.
+priv fn model_start(s: str) -> u64 {
+    if s.starts_with("accounts/") {
+        let slash = s.find_from("/", 9) ?? 0
+        if slash > 9 && s.matches_at(slash, "/models/") && s.len > slash + 8 { return slash + 8 }
+    }
+    if s.contains("/") { (s.find("/") ?? 0) + 1 } else { 0 }
+}
+
+priv fn undecorated(text: str) -> str {
+    let s = plain(text)
+    s = s[model_start(s)..s.len].clone()
+    s = drop_release(s)
+    s = drop_vendor(s, ["anthropic"], "claude")
+    s = drop_vendor(s, ["openai"], "gpt")
+    s = reorder_claude(s)
+    for family in FAMILIES {
+        if goes_on(s, 0, family) { return drop_coding_only(s) }
+    }
+    s
+}
+
+/// Whether `word` is at `at` with a version after it.
+priv fn goes_on(s: str, at: u64, word: str) -> bool {
+    if word_at(s, at, word) is .Some(end) { end < s.len && ends_word(s, end, true) } else { false }
+}
+
+priv fn is_versioned(s: str) -> bool {
+    for family in VERSIONED { if goes_on(s, 0, family) { return true } }
+    for (first, second) in [("e2ee", "glm"), ("venice", "uncensored")] {
+        let .Some(end) = word_at(s, 0, first) else { continue }
+        if goes_on(s, after_seps(s, end) ?? end, second) { return true }
+    }
+    false
+}
+
+/// The key two names share when they mean the same model. Empty for a name with nothing to compare.
+pub fn canonical_key(name: str) -> str {
+    let s = undecorated(name)
+    s = drop_vendor(s, ["google"], "gemma")
+    s = drop_vendor(s, ["aion", "labs"], "aion")
+    s = drop_vendor(s, ["zai", "org"], "glm")
+    s = drop_vendor(s, ["z", "ai"], "glm")
+    if skip_words(s, ["stealth"]) is .Some(at) && skip_ox(s, at) { s = s[at..s.len].clone() }
+    let versioned = is_versioned(s)
+    let key = ""
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || (c == '.' && !versioned) { key.push_byte(c) }
+    }
+    key.trim_bytes({ c => c == '.' })
+}
+
+priv fn skip_ox(s: str, at: u64) -> bool {
+    let .Some(end) = word_at(s, at, "ox") else { return false }
+    let .Some(next) = after_seps(s, end) else { return false }
+    if word_at(s, next, "alpha") is .Some(tail) { ends_word(s, tail, false) } else { false }
+}
+
+/// The key policies compare models by. A seller pinned in front, as in `peer@model`, doesn't count.
+pub fn policy_key(model: str) -> str {
+    let trimmed = trim(model)
+    let at = trimmed.find("@") ?? 0
+    let service = if at > 0 { trimmed[at + 1..trimmed.len].clone() } else { trimmed }
+    let key = canonical_key(service)
+    if key.is_empty() { service.lower() } else { key }
+}
+
+priv fn is_space(c: std.text.Char) -> bool {
+    let code: u32 = c
+    std.text.is_whitespace(c) || code == 0xFEFFu32
+}
+
+/// Trims what JavaScript trims.
+pub fn trim(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len
+    while from < to {
+        let d = text.decode_char(from)
+        if !is_space(d.c) { break }
+        from = from + d.len
+    }
+    while to > from {
+        let start = std.text.char_start_before(text, to)
+        if !is_space(text.decode_char(start).c) { break }
+        to = start
+    }
+    text[from..to].clone()
+}
+
+/// `<peer id>@<model>`, taken apart. `.None` when no seller is pinned.
+pub struct Pinned { pub peer: str, pub model: str }
+
+pub fn pinned(model: str) -> Option<Pinned> {
+    let from: u64 = if model.starts_with("0x") { 2 } else { 0 }
+    let at = from + 40
+    if model.len <= at + 1 || model.byte(at) != '@' { return .None }
+    for i in from..at { if !std.text.is_ascii_hexdigit(model.byte(i)) { return .None } }
+    .Some(Pinned { peer: std.text.ascii_lower_str(model[from..at].clone()), model: model[at + 1..model.len].clone() })
+}

@@ -1,0 +1,443 @@
+/// A request on its way in: read it, check the key, the rules and the caps.
+namespace gateway.server
+
+priv const MAX_BODY: u64 = 67_108_864
+priv const MAX_CONSOLE_BODY: u64 = 1_048_576
+/// How long a request waits for a buyer that is starting again.
+priv const BUYER_WAIT: u64 = 120_000
+
+/// The client sent something, can take more, or left.
+fn Gateway.on_client(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads: bool, writes: bool) needs { gateway.Os, sqlite.Native } {
+    if s.stage == .Gone { return }
+    if writes {
+        s.push_out(g.now)
+        if s.replaying { g.replay(mut s) }
+    }
+    if reads {
+        match s.client.read(65_536) {
+            .Moved => match s.stage {
+                .Head => g.take_head(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
+                .Body => g.take_body(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
+                // Nothing may follow the request.
+                _ => s.client.rx.clear(),
+            }
+            .Blocked => (),
+            .Ended | .Refused | .Failed => { g.left(mut s) }
+        }
+    }
+    g.settle(mut s)
+}
+
+/// Something failed here, not at the client or the buyer.
+fn Gateway.trouble(mut g: Gateway, mut s: Session, why: str) needs { gateway.Os, sqlite.Native } {
+    say("gateway error: $why")
+    s.copy.forget(mut g.shelf)
+    let sent = s.stage != .Connect && !s.head.is_empty() && s.sent > 0
+    g.end(mut s, 500u16, .Some(gateway.shape.Problem { code: "internal_error", message: .Some("Gateway error") }))
+    if !sent { g.holds.release(s.tag) }
+    if s.head_sent { s.stage = .Gone } else { g.refuse(mut s, 500u16, "api_error", "internal_error", "Gateway error") }
+}
+
+/// Answers something that isn't a request at all.
+fn Gateway.unreadable(mut g: Gateway, mut s: Session, status: u16) needs { gateway.Os } {
+    s.req.minor = 1u8
+    gateway.http1.put_status(mut s.client.tx, status)
+    gateway.http1.put_header(mut s.client.tx, "connection", "close")
+    gateway.http1.put_header(mut s.client.tx, "content-length", "0")
+    gateway.http1.end_line(mut s.client.tx)
+    g.flush(mut s)
+}
+
+priv fn status_of(e: gateway.http1.Error) -> u16 { match e { .Bad => 400u16, .HeadTooLarge => 431u16 } }
+
+fn Gateway.take_head(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    let end = gateway.http1.head_end(s.client.rx.view_of()) catch { e => { g.unreadable(mut s, status_of(e)); return } }
+    let .Some(len) = end else { return }
+    s.req = gateway.http1.read_request(s.client.rx.view_range(0, len)) catch { e => { g.unreadable(mut s, status_of(e)); return } }
+    s.client.rx.consume(len)
+    s.started = g.wall
+    s.due = g.now + 300_000
+    let target = s.req.target.clone()
+    let path = target[0..target.find("?") ?? target.len].clone()
+    if s.req.method == "GET" && path == "/healthz" {
+        g.answer(mut s, 200u16, [], std.bytes.of_str(r#"{"status":"ok"}"#).view_of())
+        return
+    }
+    if g.config.console && (path == "/console" || path.starts_with("/console/")) {
+        s.handed = true
+        s.limit = MAX_CONSOLE_BODY
+        g.expect_body(mut s, mut asking)?
+        return
+    }
+    let .Some(route) = gateway.shape.route(s.req.method, target) else {
+        say("gateway rejected route: ${s.req.method} $target")
+        g.refuse(mut s, 404u16, "invalid_request_error", "not_found", "Not found")
+        return
+    }
+    s.route = route
+    if !g.identify(mut s)? { return }
+    s.limit = MAX_BODY
+    s.handed = s.route.kind == .Official || g.extras()?.exports
+    if !s.handed && gateway.http1.find(s.req.headers, "x-antseed-spending-auth") is .Some(_) {
+        g.refuse(mut s, 400u16, "invalid_request_error", "spending_auth_not_allowed", "Client-supplied spending authorizations are not allowed on the API gateway")
+        return
+    }
+    g.expect_body(mut s, mut asking)?
+}
+
+/// Finds out who is asking. False when nobody who may.
+fn Gateway.identify(mut g: Gateway, mut s: Session) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    let given = gateway.http1.value(s.req.headers, "authorization")
+    let secret = if given.starts_with("Bearer ") { gateway.models.trim(given["Bearer ".len..given.len]) } else { "" }
+    let found = if secret.is_empty() { Option<gateway.store.Key>.None } else { g.store.key(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of())))? }
+    let .Some(key) = found else {
+        say("gateway rejected authentication: ${s.req.method} ${s.req.target}")
+        g.unauthorized(mut s, "invalid_api_key", "Invalid API key")
+        return false
+    }
+    if !key.active {
+        say("gateway rejected authentication: ${s.req.method} ${s.req.target}")
+        g.unauthorized(mut s, "key_revoked", "API key has been revoked")
+        return false
+    }
+    if key.expires_at is .Some(at) && at <= g.wall {
+        g.unauthorized(mut s, "key_expired", "API key has expired")
+        return false
+    }
+    let member = if key.owner is .Some(id) { g.store.member(id)? } else { Option<gateway.store.Member>.None }
+    if member is .Some(m) && m.disabled {
+        g.unauthorized(mut s, "key_revoked", "API key has been revoked")
+        return false
+    }
+    let workspace = g.store.workspace(key.workspace)?
+    s.who = gateway.budget.Who { key, member, workspace }
+    true
+}
+
+fn Gateway.unauthorized(mut g: Gateway, mut s: Session, code: str, message: str) needs { gateway.Os } {
+    g.answer(mut s, 401u16, [header("www-authenticate", "Bearer")], error_body("authentication_error", code, message).view_of())
+}
+
+fn Gateway.expect_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    s.intake = gateway.pipe.Body.of(s.req.framing)
+    if s.req.framing is .Sized { len } {
+        if len > s.limit { g.too_large(mut s); return }
+        s.body = std.bytes.Bytes.with_capacity(len)
+    }
+    if std.text.ascii_lower_str(gateway.http1.value(s.req.headers, "expect")) == "100-continue" { s.client.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); let _ = s.client.flush() }
+    s.stage = .Body
+    g.take_body(mut s, mut asking)?
+}
+
+fn Gateway.too_large(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.body = std.bytes.Bytes.new()
+    g.refuse(mut s, 413u16, "invalid_request_error", "request_too_large", "Request bodies are limited to ${s.limit / 1_048_576} MiB")
+}
+
+fn Gateway.take_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    s.intake.take(mut s.client.rx, mut s.body) catch { e => { g.unreadable(mut s, status_of(e)); return } }
+    if s.body.len() > s.limit { g.too_large(mut s); return }
+    if !s.intake.is_done() { return }
+    s.whole = true
+    s.due = NEVER
+    s.client.rx = std.bytes.Bytes.new()
+    if s.handed { g.hand_over(mut s) } else { g.prepare(mut s, mut asking)? }
+}
+
+// --- the rules ---
+
+/// Narrows a policy by one that is stored at a lower level. `.None` when that one can't be read.
+fn Gateway.narrowed(mut g: Gateway, policy: gateway.policy.Policy, stored: Option<str>) -> Option<gateway.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(json) = stored else { return .Some(policy.clone()) }
+    let lists = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    let ids = gateway.policy.list_ids(json) catch { gateway.policy.Broken => return .None }
+    for id in ids {
+        if g.store.peer_list(id)? is .Some(peers) {
+            lists.ids.push(id.clone())
+            lists.members.push(peers)
+        }
+    }
+    let below = gateway.policy.read(json, lists) catch { gateway.policy.Broken => return .None }
+    .Some(policy.narrow(below))
+}
+
+fn Gateway.policy_for(mut g: Gateway, s: Session, preset: Option<str>) -> Option<gateway.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
+    let levels: Vec<Option<str>> = Vec.new()
+    levels.push(g.store.setting("routing.default", g.now)?)
+    if s.who.workspace is .Some(w) {
+        levels.push(w.org_policy.clone())
+        levels.push(w.policy.clone())
+    }
+    if s.who.member is .Some(m) { levels.push(m.policy.clone()) }
+    levels.push(s.who.key.policy.clone())
+    levels.push(s.who.key.owner_policy.clone())
+    levels.push(preset.clone())
+    let policy = gateway.policy.Policy {}
+    for level in levels {
+        let .Some(next) = g.narrowed(policy, level)? else { return .None }
+        policy = next
+    }
+    let tee = std.text.ascii_lower_str(gateway.models.trim(gateway.http1.value(s.req.headers, "x-antseed-require-tee")))
+    .Some(if tee.is_empty() || tee == "0" || tee == "false" { policy } else { policy.narrow(gateway.policy.Policy.requires_tee()) })
+}
+
+/// The request is complete: decides whether it may go to the buyer.
+fn Gateway.prepare(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    let kind = gateway.http1.find(s.req.headers, "content-type")
+    let user = gateway.http1.value(s.req.headers, "x-antseed-end-user")
+    let asked = gateway.shape.asked(s.body.view_of(), kind, user)
+    s.model = asked.model.clone()
+    let preset_policy: Option<str> = .None
+    if gateway.shape.preset_slug(asked.model) is .Some(slug) {
+        if !asked.json {
+            g.refuse(mut s, 400u16, "invalid_request_error", "preset_requires_json", "Presets can only be used with JSON request bodies")
+            return
+        }
+        let .Some(preset) = g.store.preset(slug, s.who.key.workspace)? else {
+            g.refuse(mut s, 400u16, "invalid_request_error", "preset_not_found", "No preset named \"$slug\"")
+            return
+        }
+        let .Some(body) = gateway.shape.with_preset(s.body.view_of(), preset.body, s.route.prefix) else {
+            g.trouble(mut s, "the preset $slug has broken settings")
+            return
+        }
+        s.body = body
+        s.model = .Some(preset.body.model.clone())
+        preset_policy = preset.policy.clone()
+        asked = gateway.shape.asked(s.body.view_of(), kind, user)
+    }
+    s.user = asked.user.clone()
+
+    let paid = s.route.kind == .Paid
+    let lists_models = s.route.prefix == gateway.shape.MODELS
+    let found = g.policy_for(s, preset_policy)?
+    let .Some(policy) = found else {
+        // Going on without it would lift a restriction.
+        g.trouble(mut s, "a stored routing policy can't be read")
+        return
+    }
+    s.chosen_free = policy.is_free_only()
+    s.zero_cap = (paid || lists_models) && s.who.has_zero_cap()
+    // A cap of $0 can never pay a seller, so only free ones are left.
+    if s.zero_cap { policy = policy.narrow(gateway.policy.Policy.free_only()) }
+    if (paid || s.model is .Some(_)) && !policy.allows_model(s.model) {
+        let message = if s.model is .Some(name) { "Model \"$name\" is not allowed for this API key" } else { "This API key may only use specific models; name one in the request" }
+        g.refuse(mut s, 403u16, "permission_error", "model_not_allowed", message)
+        return
+    }
+    if policy.matters() {
+        if paid && policy.restricts_sellers() && g.policies.support != .Yes {
+            g.refuse(mut s, 503u16, "api_error", "buyer_policy_unsupported", "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
+            return
+        }
+        s.orders.push(header("x-antseed-routing-policy", policy.header()))
+        s.orders.push(g.pass())
+        if lists_models && s.zero_cap { s.orders.push(header("x-antseed-exclude-video-models", "1")) }
+    }
+    s.needs_free = (paid || lists_models) && policy.is_free_only() && !s.orders.is_empty()
+    s.policy = policy
+    if !paid || s.req.method != "POST" { g.go_on(mut s, mut asking)?; return }
+    s.print = gateway.keep.print_of(s.who.key.id, s.route.path, s.demands(), s.body.view_of())
+    s.stage = .Claim
+}
+
+/// What the request asks of whoever answers it. What a client changes between tries isn't part of it.
+fn Session.demands(s: Session) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for h in s.orders { if h.name == "x-antseed-routing-policy" { out.push("policy:${h.value}") } }
+    for h in s.req.headers {
+        if (h.name.starts_with("x-antseed-") || h.name.starts_with("anthropic-")) && !gateway.shape.is_kept_back(h.name) { out.push("${h.name}:${h.value}") }
+    }
+    out
+}
+
+/// Gives a client that asks again the answer that was kept for it. Everyone else goes on.
+fn Gateway.claims(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } {
+    for i in 0..sessions.len_linear() {
+        if sessions[i].stage != .Claim { continue }
+        let found: Option<u64> = .None
+        for j in 0..sessions.len_linear() { if sessions[j].away && sessions[j].copy.is_on() && sessions[j].print == sessions[i].print { found = .Some(j) } }
+        if found is .Some(j) {
+            let minor = sessions[i].req.minor
+            let client = sessions[i].client.take()
+            sessions[i].stage = .Gone
+            say("gateway resumed a dropped stream for its retry: key=${sessions[j].who.key.id} tag=${sessions[j].tag}")
+            g.rejoin(mut sessions[j], move client, minor)
+        } else {
+            g.go_on(mut sessions[i], mut asking) catch { e => g.trouble(mut sessions[i], "$e") }
+            g.settle(mut sessions[i])
+        }
+    }
+}
+
+fn Gateway.go_on(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if !s.needs_free { g.check_caps(mut s)?; return }
+    // Asked on the connection the request will take, so that it can't reach another buyer.
+    s.stage = .Probe
+    g.ask(mut asking, .FreeOnly(s.client.token), gateway.call.Question {
+        port: g.config.buyer_port, path: gateway.feed.ABILITIES, headers: [g.pass()], keeps: true, most: 65_536, wait: 3_000,
+    })
+}
+
+fn Gateway.no_free_buyer(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    g.refuse(mut s, 503u16, "api_error", "buyer_upgrade_required", "Free-only routing policies require an updated Antseed buyer that enforces free-only routing.")
+}
+
+/// The buyer said whether it keeps free requests free.
+fn Gateway.probed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, bound: bool, move pipe: gateway.pipe.Pipe) needs { gateway.Os, sqlite.Native } {
+    let old = std.mem.replace(mut s.up, move pipe)
+    (move old).close(mut g.poll)
+    s.bound = bound && s.up.is_open()
+    if !s.bound { s.up.drop(mut g.poll) }
+    if s.bound { g.begin(mut s, false) catch { e => g.trouble(mut s, "$e") } }
+    else if s.chosen_free || s.route.kind != .Paid { g.no_free_buyer(mut s) }
+    else { g.check_caps(mut s) catch { e => g.trouble(mut s, "$e") } }
+    g.settle(mut s)
+}
+
+// --- the caps ---
+
+fn Gateway.check_caps(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if s.route.kind != .Paid { g.begin(mut s, false)?; return }
+    if s.who.has_caps() && g.feed.state != .Reporting {
+        // Caps are only as good as the payments that are known.
+        s.stage = .Feed
+        s.since = g.now
+        s.round = g.rounds
+        return
+    }
+    g.admit(mut s)?
+}
+
+/// The buyer was asked for payments again while this waited.
+fn Gateway.fed(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if g.rounds == s.round { return }
+    s.round = g.rounds
+    let message = match g.feed.state {
+        .Reporting => { g.admit(mut s)?; return }
+        .Unreachable => { if g.now - s.since < BUYER_WAIT { return }; "The buyer for this API key is not reachable" }
+        .Unsupported => "The buyer for this API key does not report spend; upgrade it to enforce spend limits",
+        .Unauthorized => "The buyer for this API key does not report spend to this gateway; the buyer rejected the gateway control secret: run the gateway and the buyer with the same data dir, or set ANTSEED_GATEWAY_CONTROL_SECRET to the same value for both",
+    }
+    g.refuse(mut s, 503u16, "api_error", "spend_tracking_unavailable", message)
+}
+
+fn Gateway.admit(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    match gateway.budget.admit(g.holds, mut g.store, s.who, g.wall)? {
+        .Fine => if s.needs_free { g.no_free_buyer(mut s) } else { g.begin(mut s, true)? }
+        .Pricing => g.answer(mut s, 429u16, [header("retry-after", "5")], error_body("rate_limit_error", "video_pricing_in_progress",
+            "A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.").view_of()),
+        .Reached { breach } => {
+            say("gateway spend limit reached: key=${s.who.key.id} level=${breach.level.name()} period=${breach.period.name()}")
+            g.answer(mut s, 402u16, [], std.bytes.of_str(breach.body()).view_of())
+        }
+    }
+}
+
+// --- going out ---
+
+/// Puts the request in the log and sends it.
+fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    let id = std.Uuid.v4() catch { e => { g.trouble(mut s, "no random numbers: $e"); return } }
+    let tag = "gw_${id.text()}"
+    let key = s.who.key.clone()
+    let model = if s.model is .Some(name) { Option.Some(gateway.shape.clip(name, 200)) } else { Option<str>.None }
+    s.started = g.wall
+    g.store.start(key, gateway.store.Started { tag: tag.clone(), method: s.req.method.clone(), path: s.route.prefix.clone(), model, user: s.user.clone(), at: g.wall })?
+    s.tag = tag
+    if holds { g.holds.add(s.tag, key, g.config.hold) }
+    g.store.touch(key.id, g.wall)?
+    say("gateway request: key=${key.id} identity=${key.identity} ${s.req.method} ${s.req.target} -> ${s.route.path}")
+    if g.extras()?.keeps_text {
+        s.first_most = 65_536
+        s.request_text = .Some(std.text.from_utf8_lossy(s.body.view_range(0, std.num.min(s.body.len(), 65_536))))
+    }
+    s.head = s.buyer_head(g.config.buyer_port, g.secret)
+    s.since = 0
+    if s.bound { g.connected(mut s) } else { g.connect(mut s) }
+}
+
+/// The head the buyer gets.
+fn Session.buyer_head(s: Session, port: u16, secret: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${s.req.method} ${s.route.path} HTTP/1.1\r\n")
+    for h in s.req.headers { if !gateway.shape.is_kept_back(h.name) { gateway.http1.put_header(mut out, h.name, h.value) } }
+    let other_wallet = s.who.key.identity != "default"
+    for h in s.orders { if !(other_wallet && h.name == "x-antseed-gateway-auth") { gateway.http1.put_header(mut out, h.name, h.value) } }
+    if other_wallet {
+        gateway.http1.put_header(mut out, "x-antseed-buyer-identity", s.who.key.identity)
+        gateway.http1.put_header(mut out, "x-antseed-gateway-auth", secret)
+    }
+    gateway.http1.put_header(mut out, "x-antseed-system-proxy-source", gateway.shape.source(s.req.headers))
+    gateway.http1.put_header(mut out, "x-antseed-attribution-tag", s.tag)
+    gateway.http1.put_header(mut out, "host", "127.0.0.1:$port")
+    gateway.http1.put_header(mut out, "connection", "close")
+    gateway.http1.put_header(mut out, "content-length", "${s.body.len()}")
+    gateway.http1.end_line(mut out)
+    out
+}
+
+/// The head Antseed's own gateway gets. It checks the request again, so it gets all of it.
+fn Session.official_head(s: Session) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${s.req.method} ${s.req.target} HTTP/1.1\r\n")
+    // A reverse proxy on this machine may say who it speaks for. Nobody else may.
+    let local = s.peer.starts_with("127.")
+    for h in s.req.headers {
+        let dropped = match h.name {
+            "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "expect" | "content-length"
+                // These let a program on this machine act for any key.
+                | "x-antseed-gateway-key" | "x-antseed-gateway-auth" => true,
+            "cf-connecting-ip" | "forwarded" | "x-real-ip" => !local,
+            _ => !local && h.name.starts_with("x-forwarded-"),
+        }
+        if !dropped { gateway.http1.put_header(mut out, h.name, h.value) }
+    }
+    if !local { gateway.http1.put_header(mut out, "x-forwarded-for", s.peer) }
+    gateway.http1.put_header(mut out, "connection", "close")
+    if !(s.req.framing is .Empty) { gateway.http1.put_header(mut out, "content-length", "${s.body.len()}") }
+    gateway.http1.end_line(mut out)
+    out
+}
+
+/// Leaves the request to Antseed's own gateway, once that runs.
+fn Gateway.hand_over(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.head = s.official_head()
+    s.stage = .Official
+    s.due = g.now + gateway.child.START_WAIT + 30_000
+    if !g.official.want(g.config, g.now) { g.no_official(mut s) }
+}
+
+fn Gateway.no_official(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    g.refuse(mut s, 503u16, "api_error", "gateway_unavailable", "Antseed's own gateway, which serves this page, is not available")
+}
+
+/// Moves on a request that waits for something other than its connections.
+fn Gateway.wake(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } {
+    let was = s.stage
+    match s.stage {
+        .Feed => g.fed(mut s) catch { e => g.trouble(mut s, "$e") }
+        .Official => match g.official.state {
+            .Ready => g.connect(mut s),
+            // It was just stopping, or it failed to start.
+            .Off => if g.now >= s.due { g.no_official(mut s) } else if s.since == 0 { s.since = g.now; if !g.official.want(g.config, g.now) { g.no_official(mut s) } } else { g.no_official(mut s) }
+            .Starting | .Stopping => if g.now >= s.due { g.no_official(mut s) }
+        }
+        _ => if g.now >= s.due { g.expired(mut s) }
+    }
+    if s.stage != was { g.settle(mut s) }
+}
+
+/// A stage lasted too long.
+fn Gateway.expired(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
+    match s.stage {
+        .Head => if s.client.rx.is_empty() { s.stage = .Gone } else { g.unreadable(mut s, 408u16) }
+        .Body => g.unreadable(mut s, 408u16),
+        .Connect => if s.up.is_open() { s.due = NEVER } else { g.connect(mut s) }
+        .Flush | .Drain => { s.stage = .Gone }
+        _ => if s.away {
+            say("gateway dropped stream not retried in time: tag=${s.tag}")
+            g.abandon(mut s)
+        } else { s.due = NEVER }
+    }
+}

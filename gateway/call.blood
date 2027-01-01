@@ -1,0 +1,121 @@
+/// A short question to a program on this machine, asked while everything else goes on.
+namespace gateway.call
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Waiting, Done, Failed }
+
+pub linear struct Call {
+    priv pipe: gateway.pipe.Pipe,
+    pub progress: Progress,
+    /// Only whether anyone listens is asked.
+    priv knocks: bool,
+    /// The connection can be used again.
+    priv reusable: bool,
+    priv due: u64,
+    priv most: u64,
+    priv answered: bool,
+    priv intake: gateway.pipe.Body,
+    pub status: u16,
+    pub body: std.bytes.Bytes,
+}
+
+pub struct Question {
+    pub port: u16,
+    /// Where to ask, or empty to only find out whether anyone listens.
+    pub path: str = "",
+    pub headers: Vec<gateway.http1.Header> = Vec.new(),
+    /// Leave the connection open for another request.
+    pub keeps: bool = false,
+    /// The longest answer that is still read.
+    pub most: u64 = 1_048_576,
+    /// How long to wait for the whole answer.
+    pub wait: u64,
+}
+
+pub fn Call.start(mut poll: std.sys.Poller, q: Question, token: u64, now: u64) -> Call needs { gateway.Os } {
+    let c = Call {
+        pipe: gateway.pipe.Pipe.none(), progress: .Waiting, knocks: q.path.is_empty(), reusable: q.keeps, due: now + q.wait, most: q.most,
+        answered: false, intake: gateway.pipe.Body.of(.Empty), status: 0u16, body: std.bytes.Bytes.new(),
+    }
+    let step = c.pipe.dial(mut poll, q.port, token)
+    if step == .Refused || step == .Failed {
+        c.progress = .Failed
+        return c
+    }
+    if !c.knocks {
+        c.pipe.tx.push_str("GET ${q.path} HTTP/1.1\r\n")
+        gateway.http1.put_header(mut c.pipe.tx, "host", "127.0.0.1:${q.port}")
+        gateway.http1.put_header(mut c.pipe.tx, "connection", if q.keeps { "keep-alive" } else { "close" })
+        for h in q.headers { gateway.http1.put_header(mut c.pipe.tx, h.name, h.value) }
+        gateway.http1.end_line(mut c.pipe.tx)
+    }
+    if step == .Moved { c.connected() }
+    c.watch(mut poll)
+    c
+}
+
+pub fn Call.token(c: Call) -> u64 { c.pipe.token }
+pub fn Call.due(c: Call) -> u64 { c.due }
+
+priv fn Call.watch(mut c: Call, mut poll: std.sys.Poller) needs { gateway.Os } {
+    c.pipe.watch(mut poll, c.progress == .Waiting && !c.pipe.connecting, c.progress == .Waiting && (c.pipe.connecting || !c.pipe.tx.is_empty()))
+}
+
+priv fn Call.connected(mut c: Call) needs { gateway.Os } {
+    if c.knocks { c.progress = .Done } else { let _ = c.pipe.flush() }
+}
+
+/// Goes on with what the poller reported, and gives up when time is over.
+pub fn Call.step(mut c: Call, mut poll: std.sys.Poller, reads: bool, writes: bool, now: u64) needs { gateway.Os } {
+    if c.progress != .Waiting { return }
+    if c.pipe.connecting {
+        if writes { if c.pipe.settle() == .Moved { c.connected() } else { c.progress = .Failed } }
+    } else {
+        if writes { let _ = c.pipe.flush() }
+        if reads { c.read() }
+    }
+    if c.progress == .Waiting && now >= c.due { c.progress = .Failed }
+    c.watch(mut poll)
+    if c.pipe.lost && c.progress == .Waiting { c.progress = .Failed }
+}
+
+priv fn Call.read(mut c: Call) needs { gateway.Os } {
+    match c.pipe.read(65_536) {
+        .Moved => { c.take() catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { c.progress = .Failed } } }
+        .Blocked => (),
+        .Ended => {
+            c.reusable = false
+            c.progress = if c.answered && c.intake.end() { .Done } else { .Failed }
+        }
+        .Refused | .Failed => { c.progress = .Failed }
+    }
+}
+
+priv fn Call.take(mut c: Call) fails { gateway.http1.Error } {
+    while !c.answered {
+        let .Some(end) = gateway.http1.head_end(c.pipe.rx.view_of())? else { return }
+        let res = gateway.http1.read_response(c.pipe.rx.view_range(0, end))?
+        c.pipe.rx.consume(end)
+        if res.status < 200u16 { continue }
+        c.answered = true
+        c.status = res.status
+        c.intake = gateway.pipe.Body.of(res.framing)
+        if std.text.ascii_lower_str(gateway.http1.value(res.headers, "connection")) == "close" { c.reusable = false }
+    }
+    c.intake.take(mut c.pipe.rx, mut c.body)?
+    if c.body.len() > c.most { c.progress = .Failed }
+    else if c.intake.is_done() { c.progress = .Done }
+}
+
+/// The open connection, when another request can go over it.
+pub fn Call.into_pipe(move c: Call, mut poll: std.sys.Poller) -> gateway.pipe.Pipe needs { gateway.Os } {
+    let usable = c.progress == .Done && c.reusable && c.pipe.rx.is_empty() && c.pipe.tx.is_empty()
+    let Call { pipe, .. } = c
+    if !usable { pipe.drop(mut poll) }
+    pipe
+}
+
+pub fn Call.close(move c: Call, mut poll: std.sys.Poller) needs { gateway.Os } {
+    let Call { pipe, .. } = c
+    (move pipe).close(mut poll)
+}

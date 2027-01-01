@@ -1,0 +1,43 @@
+/// Raw C bindings. Everything here is `priv`: callers use the checked API in `sqlite.blood`.
+///
+/// A `sqlite3 *` or `sqlite3_stmt *` is held as a `u64`. Only [[Db]] holds them, and it never lends one.
+namespace sqlite
+
+priv const OK: i32 = 0i32
+priv const BUSY: i32 = 5i32
+priv const CONSTRAINT: i32 = 19i32
+priv const ROW: i32 = 100i32
+priv const DONE: i32 = 101i32
+
+priv const TYPE_INTEGER: i32 = 1i32
+priv const TYPE_FLOAT: i32 = 2i32
+priv const TYPE_NULL: i32 = 5i32
+
+/// The SQLite functions this package uses. Wire with `provide { sqlite.Native }`.
+pub extern service Native {
+    priv fn open(path: [u8], create: i32, mut db: u64) -> i32 = "antseed_sqlite_open"
+    priv fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn extended_result_codes(db: u64, on: i32) -> i32 = "sqlite3_extended_result_codes"
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    priv fn get_autocommit(db: u64) -> i32 = "sqlite3_get_autocommit"
+    priv fn changes(db: u64) -> i64 = "sqlite3_changes64"
+    priv fn message(db: u64, mut out: [u8]) -> i64 = "antseed_sqlite_message"
+
+    priv fn prepare(db: u64, sql: [u8], mut stmt: u64) -> i32 = "antseed_sqlite_prepare"
+    priv fn bind_parameter_count(stmt: u64) -> i32 = "sqlite3_bind_parameter_count"
+    priv fn bind_int64(stmt: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    priv fn bind_double(stmt: u64, index: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    priv fn bind_null(stmt: u64, index: i32) -> i32 = "sqlite3_bind_null"
+    priv fn bind_text(stmt: u64, index: i32, text: [u8]) -> i32 = "antseed_sqlite_bind_text"
+    priv fn step(stmt: u64) -> i32 = "sqlite3_step"
+    priv fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    priv fn clear_bindings(stmt: u64) -> i32 = "sqlite3_clear_bindings"
+    priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+
+    priv fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    priv fn column_type(stmt: u64, column: i32) -> i32 = "sqlite3_column_type"
+    priv fn column_int64(stmt: u64, column: i32) -> i64 = "sqlite3_column_int64"
+    priv fn column_double(stmt: u64, column: i32) -> f64 = "sqlite3_column_double"
+    priv fn column_len(stmt: u64, column: i32) -> i64 = "antseed_sqlite_column_len"
+    priv fn column_copy(stmt: u64, column: i32, mut out: [u8]) -> i32 = "antseed_sqlite_column_copy"
+}

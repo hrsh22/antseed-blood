@@ -1,0 +1,15 @@
+/// `gateway`: the front door of an Antseed gateway, in far less memory.
+///
+/// It serves the API itself and hands everything else to Antseed's own gateway, which it starts when
+/// needed. Antseed's own buyer does the buying.
+Package {
+    name: "gateway"
+    version: "0.1.0"
+    entry: "gateway.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    // Only for what the standard library's sockets don't offer: a client's address and sending at once.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "sqlite", allow_ffi: true, caps: [] },
+    ]
+}

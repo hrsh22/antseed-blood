@@ -1,0 +1,348 @@
+/// Routing policies: which sellers may serve a request, and in what order.
+///
+/// Matches the parts of Antseed's `apps/cli/src/routing-policy/policy.ts` that a request goes through.
+/// Policies are set for the whole gateway, a workspace, a member, a key and a preset. Each level can only
+/// take away from the one above it. The buyer applies the result, which it gets in a header.
+namespace gateway.policy
+
+/// The policy's JSON isn't a policy. The request is refused, since ignoring it would lift a restriction.
+@derive(Copy, Eq, Show)
+pub struct Broken {}
+
+/// The sellers to try first for a model. With `strict`, nobody else may serve it.
+@derive(Eq, Show)
+pub struct Route { pub model: str, pub peers: Vec<str>, pub strict: bool }
+
+@derive(Eq, Show)
+pub struct Policy {
+    /// Only these sellers may serve. `.None` is any seller, and an empty list is nobody.
+    pub allowed: Option<Vec<str>> = Option.None,
+    pub blocked: Option<Vec<str>> = Option.None,
+    pub min_trust: Option<f64> = Option.None,
+    pub min_reputation: Option<f64> = Option.None,
+    pub verified: bool = false,
+    pub tee: bool = false,
+    pub max_input: Option<f64> = Option.None,
+    pub max_output: Option<f64> = Option.None,
+    pub max_cached: Option<f64> = Option.None,
+    pub max_image: Option<f64> = Option.None,
+    pub prefer_free: Option<bool> = Option.None,
+    pub sort: Option<str> = Option.None,
+    pub models: Option<Vec<str>> = Option.None,
+    pub routes: Vec<Route> = Vec.new(),
+}
+
+/// Only free sellers may serve.
+pub fn Policy.free_only() -> Policy {
+    Policy { max_input: .Some(0.0), max_output: .Some(0.0), max_cached: .Some(0.0), max_image: .Some(0.0) }
+}
+
+pub fn Policy.requires_tee() -> Policy { Policy { tee: true } }
+
+priv fn is_zero(x: Option<f64>) -> bool { if x is .Some(v) { v == 0.0 } else { false } }
+
+/// Whether only free sellers may serve. Without a cap of its own, cached input is bounded by the input cap.
+pub fn Policy.is_free_only(p: Policy) -> bool {
+    is_zero(p.max_input) && is_zero(p.max_output) && is_zero(p.max_image) && (p.max_cached is .None || is_zero(p.max_cached))
+}
+
+// --- reading ---
+
+priv fn strings(v: std.json.Value) -> Vec<str> fails { Broken } {
+    if !v.is_array() { fail Broken {} }
+    let out: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { fail Broken {} }
+        let .Some(text) = item.as_str() else { fail Broken {} }
+        out.push(text)
+    }
+    out
+}
+
+priv fn list_of(v: std.json.Value, name: str) -> Option<Vec<str>> fails { Broken } {
+    if v.get_view(name) is .Some(x) { .Some(strings(x)?) } else { .None }
+}
+
+priv fn number_of(v: std.json.Value, name: str) -> Option<f64> fails { Broken } {
+    let .Some(x) = v.get_view(name) else { return .None }
+    let .Some(n) = x.as_f64() else { fail Broken {} }
+    if !(n >= 0.0) || n > std.f64.MAX { fail Broken {} }
+    .Some(n)
+}
+
+priv fn flag_of(v: std.json.Value, name: str) -> Option<bool> fails { Broken } {
+    let .Some(x) = v.get_view(name) else { return .None }
+    let .Some(b) = x.as_bool() else { fail Broken {} }
+    .Some(b)
+}
+
+/// A seller's id without the case and the `0x` it may be written with.
+priv fn peer_id(text: str) -> str {
+    let id = gateway.models.trim(text).lower()
+    if id.starts_with("0x") { id[2..id.len].clone() } else { id }
+}
+
+priv fn push_new(mut out: Vec<str>, text: str) {
+    if !text.is_empty() && !out.contains(text) { out.push(text.clone()) }
+}
+
+priv fn peer_ids(texts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for text in texts { push_new(mut out, peer_id(text)) }
+    out
+}
+
+/// The saved lists of sellers a policy names, by id.
+pub struct Lists { pub ids: Vec<str>, pub members: Vec<Vec<str>> }
+
+/// The ids of every saved list `json` names, so they can be read before [[read]].
+pub fn list_ids(json: str) -> Vec<str> fails { Broken } {
+    let v = std.json.Value.parse(json) catch { _ => fail Broken {} }
+    let out: Vec<str> = Vec.new()
+    for name in ["allowedPeerLists", "blockedPeerLists"] {
+        if list_of(v, name)? is .Some(ids) { for id in ids { push_new(mut out, id) } }
+    }
+    if v.get_view("allowedPeerGroups") is .Some(groups) {
+        for i in 0..groups.len() {
+            let .Some(group) = groups.at_view(i) else { fail Broken {} }
+            if list_of(group, "peerLists")? is .Some(ids) { for id in ids { push_new(mut out, id) } }
+        }
+    }
+    out
+}
+
+/// The sellers `ids` name directly and the ones on the saved `lists`. A list that's gone has nobody on it.
+priv fn sellers(ids: Option<Vec<str>>, lists: Option<Vec<str>>, saved: Lists) -> Vec<str> {
+    let out = if ids is .Some(direct) { peer_ids(direct) } else { Vec.new() }
+    let .Some(names) = lists else { return out }
+    for name in names {
+        let at = saved.ids.index_of(name) ?? saved.ids.len()
+        if at == saved.ids.len() { continue }
+        for member in saved.members[at] { push_new(mut out, peer_id(member)) }
+    }
+    out
+}
+
+/// Reads one level's policy, with its saved lists replaced by who is on them now.
+pub fn read(json: str, saved: Lists) -> Policy fails { Broken } {
+    let v = std.json.Value.parse(json) catch { _ => fail Broken {} }
+    if v.is_null() { return Policy {} }
+    if !v.is_object() { fail Broken {} }
+    let p = Policy {}
+    let allowed = list_of(v, "allowedPeerIds")?
+    let allowed_lists = list_of(v, "allowedPeerLists")?
+    if allowed is .Some(_) || allowed_lists is .Some(_) { p.allowed = .Some(sellers(allowed, allowed_lists, saved)) }
+    if v.get_view("allowedPeerGroups") is .Some(groups) {
+        if !groups.is_array() { fail Broken {} }
+        for i in 0..groups.len() {
+            let .Some(group) = groups.at_view(i) else { fail Broken {} }
+            if !group.is_object() { fail Broken {} }
+            let members = sellers(list_of(group, "peerIds")?, list_of(group, "peerLists")?, saved)
+            p.allowed = both(p.allowed, .Some(members))
+        }
+    }
+    let blocked = list_of(v, "blockedPeerIds")?
+    let blocked_lists = list_of(v, "blockedPeerLists")?
+    let blocks_lists = if blocked_lists is .Some(ids) { !ids.is_empty() } else { false }
+    if blocked is .Some(_) || blocks_lists { p.blocked = .Some(sellers(blocked, blocked_lists, saved)) }
+    p.min_trust = number_of(v, "minTrustScore")?
+    p.min_reputation = number_of(v, "minReputation")?
+    p.verified = flag_of(v, "requireVerified")? ?? false
+    p.tee = flag_of(v, "requireTee")? ?? false
+    p.max_input = number_of(v, "maxInputUsdPerMillion")?
+    p.max_output = number_of(v, "maxOutputUsdPerMillion")?
+    p.max_cached = number_of(v, "maxCachedInputUsdPerMillion")?
+    p.max_image = number_of(v, "maxImageUsdPerImage")?
+    p.prefer_free = flag_of(v, "preferFreePeers")?
+    if v.get_view("sort") is .Some(sort) {
+        let .Some(text) = sort.as_str() else { fail Broken {} }
+        if text != "balanced" && text != "price" && text != "latency" && text != "trust" { fail Broken {} }
+        p.sort = .Some(text)
+    }
+    if list_of(v, "allowedModels")? is .Some(models) { p.models = .Some(distinct_models(models)) }
+    if v.get_view("modelRoutes") is .Some(routes) { p.routes = read_routes(routes)? }
+    p
+}
+
+priv fn distinct_models(models: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    for raw in models {
+        let model = gateway.models.trim(raw)
+        let key = gateway.models.policy_key(model)
+        if model.is_empty() || keys.contains(key) { continue }
+        keys.push(key)
+        out.push(model)
+    }
+    out
+}
+
+priv fn read_routes(v: std.json.Value) -> Vec<Route> fails { Broken } {
+    let .Object { keys, .. } = v else { fail Broken {} }
+    let out: Vec<Route> = Vec.new()
+    for i in 0..keys.len() {
+        let model = gateway.models.trim(keys[i])
+        if model.is_empty() { continue }
+        let .Some(entry) = v.get_view(keys[i]) else { fail Broken {} }
+        let .Some(ids) = list_of(entry, "peerIds")? else { fail Broken {} }
+        let peers = peer_ids(ids)
+        add_route(mut out, Route { model, peers, strict: flag_of(entry, "strict")? ?? false })
+    }
+    out
+}
+
+// --- combining ---
+
+/// What both lists allow. `.None` allows everything.
+priv fn both(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some([id.clone() for id in x if y.contains(id)]),
+        (.Some(x), .None) => .Some(x.clone()),
+        (_, other) => other.clone(),
+    }
+}
+
+priv fn either(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            let out = x.clone()
+            for id in y { push_new(mut out, id) }
+            .Some(out)
+        }
+        (.Some(x), .None) => .Some(x.clone()),
+        (_, other) => other.clone(),
+    }
+}
+
+priv fn higher(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }), (.Some(_), .None) => a, _ => b }
+}
+
+priv fn lower(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }), (.Some(_), .None) => a, _ => b }
+}
+
+priv fn both_models(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => {
+            let keys = [gateway.models.policy_key(model) for model in y]
+            .Some([model.clone() for model in x if keys.contains(gateway.models.policy_key(model))])
+        }
+        (.Some(x), .None) => .Some(x.clone()),
+        (_, other) => other.clone(),
+    }
+}
+
+/// Adds a route under the ones above it. A strict route stays strict and can only lose sellers.
+priv fn add_route(mut routes: Vec<Route>, move route: Route) {
+    let key = gateway.models.policy_key(route.model)
+    for i in 0..routes.len() {
+        if gateway.models.policy_key(routes[i].model) != key { continue }
+        if !routes[i].strict {
+            routes[i].strict = route.strict
+            routes[i].peers = route.peers.clone()
+        } else if !route.peers.is_empty() {
+            routes[i].peers = [id.clone() for id in route.peers if routes[i].peers.contains(id)]
+        }
+        return
+    }
+    routes.push(route)
+}
+
+/// `p` with `below` applied under it. Limits add up. For preferences the lower level's choice wins.
+pub fn Policy.narrow(p: Policy, below: Policy) -> Policy {
+    let routes = p.routes.clone()
+    for route in below.routes { add_route(mut routes, route.clone()) }
+    let cached = if p.max_cached is .None && below.max_cached is .None { Option<f64>.None } else {
+        lower(if p.max_cached is .Some(_) { p.max_cached } else { p.max_input }, if below.max_cached is .Some(_) { below.max_cached } else { below.max_input })
+    }
+    Policy {
+        allowed: both(p.allowed, below.allowed),
+        blocked: either(p.blocked, below.blocked),
+        min_trust: higher(p.min_trust, below.min_trust),
+        min_reputation: higher(p.min_reputation, below.min_reputation),
+        verified: p.verified || below.verified,
+        tee: p.tee || below.tee,
+        max_input: lower(p.max_input, below.max_input),
+        max_output: lower(p.max_output, below.max_output),
+        max_cached: cached,
+        max_image: lower(p.max_image, below.max_image),
+        prefer_free: if below.prefer_free is .Some(_) { below.prefer_free } else { p.prefer_free },
+        sort: if below.sort is .Some(s) { .Some(s.clone()) } else { p.sort.clone() },
+        models: both_models(p.models, below.models),
+        routes,
+    }
+}
+
+// --- using ---
+
+/// Whether `model` may be used. With a list of models, a request that names none is refused.
+pub fn Policy.allows_model(p: Policy, model: Option<str>) -> bool {
+    let .Some(models) = p.models else { return true }
+    let .Some(name) = model else { return false }
+    let key = gateway.models.policy_key(name)
+    if key.is_empty() { return false }
+    for allowed in models { if gateway.models.policy_key(allowed) == key { return true } }
+    false
+}
+
+priv fn put_list(mut w: std.json.Writer, name: str, list: Option<Vec<str>>) {
+    let .Some(items) = list else { return }
+    w.key(name)
+    w.begin_array()
+    for item in items { w.str(item) }
+    w.end_array()
+}
+
+priv fn put_number(mut w: std.json.Writer, name: str, n: Option<f64>) {
+    let .Some(x) = n else { return }
+    // A whole number is written without `.0`, as JavaScript writes it.
+    if x < 1.0e15 && std.f64.floor(x) == x { w.field_u64(name, x.to_u64()) } else { w.field_f64(name, x) }
+}
+
+/// Whether the policy rules out some sellers, so a buyer that ignored it could pay the wrong one.
+pub fn Policy.restricts_sellers(p: Policy) -> bool {
+    p.allowed is .Some(_) || p.blocked is .Some(_) || p.min_trust is .Some(_) || p.min_reputation is .Some(_) || p.verified || p.tee
+        || p.max_input is .Some(_) || p.max_output is .Some(_) || p.max_cached is .Some(_) || p.max_image is .Some(_) || !p.routes.is_empty()
+}
+
+/// Whether the policy changes anything about a request. One that doesn't isn't sent.
+pub fn Policy.matters(p: Policy) -> bool {
+    let sorts = if p.sort is .Some(s) { s != "balanced" } else { false }
+    p.restricts_sellers() || p.models is .Some(_) || p.prefer_free == .Some(true) || sorts
+}
+
+pub fn Policy.json(p: Policy) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_list(mut w, "allowedPeerIds", p.allowed)
+    put_list(mut w, "blockedPeerIds", p.blocked)
+    put_number(mut w, "minTrustScore", p.min_trust)
+    put_number(mut w, "minReputation", p.min_reputation)
+    if p.verified { w.field_bool("requireVerified", true) }
+    if p.tee { w.field_bool("requireTee", true) }
+    put_number(mut w, "maxInputUsdPerMillion", p.max_input)
+    put_number(mut w, "maxOutputUsdPerMillion", p.max_output)
+    put_number(mut w, "maxCachedInputUsdPerMillion", p.max_cached)
+    put_number(mut w, "maxImageUsdPerImage", p.max_image)
+    if p.prefer_free == .Some(true) { w.field_bool("preferFreePeers", true) }
+    if p.sort is .Some(s) && s != "balanced" { w.field_str("sort", s) }
+    put_list(mut w, "allowedModels", p.models)
+    if !p.routes.is_empty() {
+        w.key("modelRoutes")
+        w.begin_object()
+        for route in p.routes {
+            w.key(route.model)
+            w.begin_object()
+            put_list(mut w, "peerIds", .Some(route.peers.clone()))
+            if route.strict { w.field_bool("strict", true) }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The policy as the buyer's `x-antseed-routing-policy` header carries it.
+pub fn Policy.header(p: Policy) -> str { std.enc.base64_str(std.bytes.of_str(p.json()).view_of(), .UrlNoPad) }

@@ -1,0 +1,79 @@
+/// Helpers for reading the official answers in `vectors_tests.blood`.
+namespace gateway.testkit
+
+/// Parses the official answers. Keep the result alive while reading rows from it.
+pub fn answers() -> std.json.Doc fails { std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(gateway.vectors.JSON)?
+    doc
+}
+
+pub fn node(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } {
+    let .Some(v) = n.get(key) else { assert false; return n }
+    v
+}
+
+pub fn row(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } {
+    let .Some(v) = n.at(i) else { assert false; return n }
+    v
+}
+
+pub fn text(n: std.json.DocNode, key: str) -> str {
+    let v = node(n, key)
+    assert v.is_str()
+    v.as_str() ?? ""
+}
+
+/// The text at `i`, or `.None` for `null`.
+pub fn text_at(n: std.json.DocNode, i: u64) -> Option<str> { row(n, i).as_str() }
+
+pub fn num(n: std.json.DocNode, key: str) -> u64 {
+    let v = node(n, key)
+    assert v.is_number()
+    v.as_u64() ?? 0
+}
+
+pub fn flag(n: std.json.DocNode, key: str) -> bool {
+    let v = node(n, key)
+    assert v.is_bool()
+    v.as_bool() ?? false
+}
+
+priv fn start_of(text: str) -> str { if text.len > 400 { text[0..std.text.char_start_before(text, 400)].clone() } else { text.clone() } }
+
+/// Counts answers that differ and prints the first few, so one run shows more than the first mistake.
+pub struct Tally { pub wrong: u64 = 0 }
+
+pub fn Tally.same(mut t: Tally, what: str, got: str, want: str) {
+    if got == want { return }
+    t.wrong = t.wrong + 1
+    if t.wrong <= 5 { let _ = dbg("$what | got ${start_of(got)} | want ${start_of(want)}") }
+}
+
+pub fn Tally.check(mut t: Tally, what: str, ok: bool) { t.same(what, if ok { "same" } else { "different" }, "same") }
+
+/// A JSON text with its fields in a fixed order, so two texts that mean the same compare equal.
+pub fn sorted(text: str) -> str {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "not JSON: $text" }
+    arranged(v)
+}
+
+priv fn arranged(v: std.json.Value) -> str {
+    if v.is_array() {
+        let parts: Vec<str> = Vec.new()
+        for i in 0..v.len() { if v.at_view(i) is .Some(item) { parts.push(arranged(item)) } }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    let .Object { keys, .. } = v else { return v.encode() }
+    let names: Vec<str> = Vec.new()
+    for i in 0..keys.len() { if !names.contains(keys[i]) { names.push(keys[i].clone()) } }
+    names.sort()
+    let parts: Vec<str> = Vec.new()
+    for name in names { if v.get_view(name) is .Some(item) { parts.push("${std.json.encode(name)}:${arranged(item)}") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// The header pairs of a row.
+pub fn headers(n: std.json.DocNode) -> Vec<gateway.http1.Header> {
+    [gateway.http1.Header { name: text_at(row(n, i), 0) ?? "", value: text_at(row(n, i), 1) ?? "" } for i in 0..n.len()]
+}

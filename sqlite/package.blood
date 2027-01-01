@@ -1,0 +1,56 @@
+/// `sqlite`: the real SQLite, for sharing a database file with other programs.
+///
+/// Blood's own `sql.sqlite` is a rewrite of SQLite. The gateway's database is open in Antseed's
+/// gateway at the same time, where file locks and triggers must behave exactly as SQLite's do.
+///
+/// Trust boundary: this links and runs native C from `vendor/sqlite3` (SQLite 3.51.2) and `glue.c`.
+Package {
+    name: "sqlite"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "antseed_sqlite_open",
+            "antseed_sqlite_prepare",
+            "antseed_sqlite_bind_text",
+            "antseed_sqlite_column_len",
+            "antseed_sqlite_column_copy",
+            "antseed_sqlite_message",
+            "sqlite3_close_v2",
+            "sqlite3_extended_result_codes",
+            "sqlite3_busy_timeout",
+            "sqlite3_get_autocommit",
+            "sqlite3_changes64",
+            "sqlite3_bind_int64",
+            "sqlite3_bind_double",
+            "sqlite3_bind_null",
+            "sqlite3_bind_parameter_count",
+            "sqlite3_step",
+            "sqlite3_reset",
+            "sqlite3_clear_bindings",
+            "sqlite3_finalize",
+            "sqlite3_column_count",
+            "sqlite3_column_type",
+            "sqlite3_column_int64",
+            "sqlite3_column_double",
+        ]
+        common: Link {
+            c_sources: ["vendor/sqlite3/sqlite3.c", "glue.c"]
+            include_dirs: ["vendor/sqlite3"]
+            c_flags: [
+                "-std=c99", "-D_GNU_SOURCE", "-O2",
+                "-DSQLITE_THREADSAFE=2",
+                "-DSQLITE_DEFAULT_MEMSTATUS=0",
+                "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_DQS=0",
+                "-DSQLITE_LIKE_DOESNT_MATCH_BLOBS",
+                "-DSQLITE_OMIT_LOAD_EXTENSION",
+                "-DSQLITE_OMIT_DEPRECATED",
+                "-DSQLITE_OMIT_SHARED_CACHE",
+                "-DSQLITE_USE_URI=0",
+            ]
+        }
+    }
+}

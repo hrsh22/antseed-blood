@@ -1,0 +1,282 @@
+/// Antseed's own programs, run as children: the buyer all the time, its gateway only when needed.
+namespace gateway.child
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[gateway] $text") }
+
+/// This program's environment with some variables set. An empty value removes one.
+priv fn environment(changes: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for (name, value) in std.sys.Env.vars() {
+        let changed = false
+        for (other, _) in changes { if other == name { changed = true } }
+        if !changed { out.push("$name=$value") }
+    }
+    for (name, value) in changes { if !value.is_empty() { out.push("$name=$value") } }
+    out
+}
+
+/// Node keeps up to 48 MiB for new objects that it could mostly do without. This asks it to clean up
+/// sooner, which costs a little speed and changes nothing else. A size that is already set stays.
+priv fn node_options() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("NODE_OPTIONS") ?? ""
+    if given.contains("semi-space") || given.contains("semi_space") { return given }
+    gateway.models.trim("$given --max-semi-space-size=2")
+}
+
+priv fn globals(c: gateway.config.Config) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--data-dir")
+    args.push(c.data_dir.clone())
+    args.push("--config")
+    args.push(c.file.clone())
+    if c.verbose { args.push("--verbose") }
+    args
+}
+
+priv fn ended(exit: std.sys.Exit) -> str {
+    match exit { .Code(code) => "code $code", .Signal(number) => "signal $number", .Unknown => "unknown" }
+}
+
+priv fn put(mut io: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut io, .Some(child))
+    if move old is .Some(left) { (move left).abort() }
+}
+
+/// Whether the child is gone, and how it went. Forgets it then.
+priv fn reap(mut io: Option<std.sys.IoChild>) -> Option<std.sys.Exit> needs { gateway.Os } {
+    let held = std.mem.replace(mut io, .None)
+    let .Some(child) = held else { return .None }
+    let found = child.try_wait() ?? .None
+    if found is .None {
+        put(mut io, move child)
+        return .None
+    }
+    let _ = (move child).close_exit() ?? std.sys.Exit.Unknown
+    found
+}
+
+priv fn signal(io: Option<std.sys.IoChild>, number: i32) needs { std.sys.Process } {
+    if io is .Some(child) { std.sys.Process.kill(child.pid().to_u64(), number) ?? () }
+}
+
+// --- the buyer ---
+
+/// What the buyer exits with when it wants to be started again.
+priv const RESTART: u8 = 75u8
+/// Exits this soon after starting, this many times in a row, won't get better by themselves.
+priv const QUICK: u64 = 30_000
+priv const MAX_QUICK: u64 = 3
+priv const RESTART_DELAY: u64 = 1_000
+/// Someone else's buyer is gone once this many checks in a row find nobody.
+priv const MAX_MISSED: u64 = 2
+/// A buyer that is stopping finishes its requests and closes its payment channels first.
+pub const BUYER_STOP: u64 = 90_000
+
+pub linear struct Buyer {
+    priv io: Option<std.sys.IoChild>,
+    priv started: u64,
+    priv quick: u64,
+    priv start_at: Option<u64>,
+    priv missed: u64,
+    /// Someone else runs the buyer, until it stops answering.
+    pub attached: bool,
+}
+
+/// `found` tells whether a buyer answers already. Times are in milliseconds, here and below.
+pub fn Buyer.new(c: gateway.config.Config, found: bool, now: u64) -> Buyer needs { std.sys.Stdio } {
+    let waits = c.runs_buyer && !found
+    if waits { say("starting a buyer on port ${c.buyer_port} (run your own with --no-buyer)") }
+    else if c.runs_buyer { say("using the buyer already running on port ${c.buyer_port}") }
+    Buyer { io: .None, started: 0, quick: 0, start_at: if waits { .Some(now) } else { .None }, missed: 0, attached: c.runs_buyer && found }
+}
+
+/// Starts the buyer when it's time, and again when it ended.
+pub fn Buyer.tick(mut b: Buyer, c: gateway.config.Config, now: u64) needs { gateway.Os } {
+    if reap(mut b.io) is .Some(exit) {
+        let asked = exit == std.sys.Exit.Code(RESTART)
+        b.quick = if !asked && now - b.started < QUICK { b.quick + 1 } else { 0 }
+        if b.quick >= MAX_QUICK { b.give_up(); return }
+        if !asked { say("the buyer exited (${ended(exit)}); restarting it") }
+        b.start_at = .Some(now + RESTART_DELAY)
+    }
+    if b.start_at is .Some(at) && now >= at {
+        b.start_at = .None
+        b.started = now
+        b.start(c) catch { e => {
+            say("could not start the buyer: $e. Is ${c.antseed} installed?")
+            b.quick = b.quick + 1
+            if b.quick < MAX_QUICK { b.start_at = .Some(now + RESTART_DELAY) } else { b.give_up() }
+        } }
+    }
+}
+
+priv fn Buyer.give_up(b: Buyer) needs { std.sys.Stdio } {
+    say("the buyer exited ${b.quick} times right after starting; not restarting it. Fix the cause shown above and restart the gateway.")
+}
+
+priv fn Buyer.start(mut b: Buyer, c: gateway.config.Config) needs { gateway.Os } fails { std.sys.IoError } {
+    let args = globals(c)
+    args.push("buyer")
+    args.push("start")
+    args.push("--port")
+    args.push("${c.buyer_port}")
+    // The wallet's passphrase goes through a pipe: an environment can be read for as long as the program runs.
+    let passphrase = std.sys.Env.var_non_empty("ANTSEED_PASSPHRASE")
+    let host = if (std.sys.Env.var("ANTSEED_TELEMETRY_HOST") ?? "") == "desktop" { "desktop" } else { "gateway" }
+    let env = environment([
+        ("ANTSEED_SUPERVISED", "1"), ("ANTSEED_TELEMETRY_HOST", host), ("ANTSEED_PASSPHRASE", ""),
+        ("ANTSEED_PASSPHRASE_STDIN", if passphrase is .Some(_) { "1" } else { "" }), ("NODE_OPTIONS", node_options()),
+    ])
+    let command = std.sys.Command { program: c.antseed.clone(), args, cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    // A group of its own, so that Ctrl+C stops the gateway first and the buyer after it.
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: if passphrase is .Some(_) { .Pipe } else { .Null }, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+    if passphrase is .Some(secret) {
+        // A buyer that ends before reading it is noticed by its exit.
+        child.write_all(std.bytes.of_str("$secret\n").view_of()) ?? ()
+        child.close_stdin()
+    }
+    put(mut b.io, move child)
+}
+
+/// Notes whether someone else's buyer still answers, and takes over when it's gone.
+pub fn Buyer.checked(mut b: Buyer, c: gateway.config.Config, answers: bool, now: u64) needs { std.sys.Stdio } {
+    b.missed = if answers { 0 } else { b.missed + 1 }
+    if b.missed < MAX_MISSED { return }
+    say("the buyer on port ${c.buyer_port} is gone; starting one")
+    b.attached = false
+    b.start_at = .Some(now)
+}
+
+/// Asks the buyer to stop.
+pub fn Buyer.stop(mut b: Buyer) needs { std.sys.Process } {
+    b.start_at = .None
+    b.attached = false
+    signal(b.io, std.os.SIGTERM)
+}
+
+pub fn Buyer.kill(b: Buyer) needs { std.sys.Process } { signal(b.io, std.sys.SIGKILL) }
+
+pub fn Buyer.is_gone(mut b: Buyer) -> bool needs { gateway.Os } {
+    let _ = reap(mut b.io)
+    b.io is .None
+}
+
+/// Forgets the buyer. One that still runs is killed.
+pub fn Buyer.close(move b: Buyer) needs { std.sys.Process } {
+    let Buyer { io, .. } = b
+    if move io is .Some(child) { (move child).abort() }
+}
+
+// --- Antseed's own gateway ---
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Off,
+    /// It was started and doesn't answer yet.
+    Starting,
+    Ready,
+    /// It was asked to stop and finishes what it has.
+    Stopping,
+}
+
+/// It loads a lot before it listens, which takes seconds.
+pub const START_WAIT: u64 = 60_000
+/// It may still be settling a top-up or downloading a video.
+priv const STOP_WAIT: u64 = 75_000
+priv const IDLE: u64 = 600_000
+
+pub linear struct Official {
+    priv io: Option<std.sys.IoChild>,
+    pub state: State,
+    pub port: u16,
+    priv since: u64,
+    priv used: u64,
+}
+
+pub fn Official.new() -> Official { Official { io: .None, state: .Off, port: 0u16, since: 0, used: 0 } }
+
+/// A port nobody uses right now.
+priv fn free_port() -> u16 needs { gateway.Os } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// Somebody needs it: starts it when it's off. Returns false when it can't be started.
+pub fn Official.want(mut o: Official, c: gateway.config.Config, now: u64) -> bool needs { gateway.Os } {
+    o.used = now
+    if o.state != .Off { return true }
+    o.start(c, now) catch { e => {
+        say("could not start Antseed's own gateway: $e. Is ${c.antseed} installed?")
+        return false
+    } }
+    true
+}
+
+priv fn Official.start(mut o: Official, c: gateway.config.Config, now: u64) needs { gateway.Os } fails { std.sys.IoError } {
+    let port = free_port()?
+    let args = globals(c)
+    for part in ["gateway", "start", "--no-buyer", "--host", "127.0.0.1", "--port"] { args.push(part.clone()) }
+    args.push("$port")
+    args.push("--buyer-port")
+    args.push("${c.buyer_port}")
+    args.push("--public-url")
+    args.push(c.public_url.clone())
+    for part in c.passed { args.push(part.clone()) }
+    // It stops when this program closes its standard input, and when this program is gone.
+    let env = environment([("ANTSEED_GATEWAY_STOP_ON_STDIN_CLOSE", "1"), ("ANTSEED_GATEWAY_PARENT_PID", "${std.sys.Process.pid()}"), ("NODE_OPTIONS", node_options())])
+    let command = std.sys.Command { program: c.antseed.clone(), args, cwd: "", env: .Some(env), stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    put(mut o.io, move child)
+    o.port = port
+    o.state = .Starting
+    o.since = now
+}
+
+/// It answers now.
+pub fn Official.answered(mut o: Official) { if o.state == .Starting { o.state = .Ready } }
+
+pub fn Official.stop(mut o: Official, now: u64) needs { gateway.Os } {
+    if o.state == .Off || o.state == .Stopping { return }
+    let held = std.mem.replace(mut o.io, .None)
+    if move held is .Some(child) {
+        child.close_stdin()
+        put(mut o.io, move child)
+    }
+    o.state = .Stopping
+    o.since = now
+}
+
+/// Keeps track of it. `busy` tells that somebody still uses it. Returns true when it just ended.
+pub fn Official.tick(mut o: Official, busy: bool, now: u64) -> bool needs { gateway.Os } {
+    if o.state == .Off { return false }
+    if busy { o.used = now }
+    if reap(mut o.io) is .Some(exit) {
+        if o.state != .Stopping { say("Antseed's own gateway exited (${ended(exit)})") }
+        o.state = .Off
+        return true
+    }
+    match o.state {
+        .Starting => if now - o.since > START_WAIT {
+            say("Antseed's own gateway didn't answer within a minute; stopping it")
+            o.stop(now)
+        }
+        .Ready => if now - o.used > IDLE { o.stop(now) }
+        .Stopping => if now - o.since > STOP_WAIT { signal(o.io, std.sys.SIGKILL) }
+        .Off => (),
+    }
+    false
+}
+
+/// Forgets it. One that still runs is killed.
+pub fn Official.close(move o: Official) needs { std.sys.Process } {
+    let Official { io, .. } = o
+    if move io is .Some(child) { (move child).abort() }
+}
+
+pub fn Official.is_gone(mut o: Official) -> bool needs { gateway.Os } {
+    let _ = reap(mut o.io)
+    o.io is .None
+}

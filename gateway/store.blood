@@ -1,0 +1,392 @@
+/// The gateway's database, which Antseed's own gateway reads and writes at the same time.
+///
+/// Matches the parts of `apps/cli/src/gateway/store.ts` that an API request goes through. The tables and
+/// their triggers belong to Antseed: this never creates or changes them, and refuses a version it doesn't know.
+namespace gateway.store
+
+/// The layout this was written for, counted by `MIGRATIONS` in Antseed's `store-migrations.ts`.
+pub const VERSION: u64 = 24
+
+/// The database has another layout than [[VERSION]].
+@derive(Copy, Eq, Show)
+pub struct OtherVersion { pub found: u64 }
+
+pub struct Key {
+    pub id: str,
+    /// Which of the buyer's wallets pays.
+    pub identity: str,
+    pub workspace: str,
+    pub owner: Option<str>,
+    pub active: bool,
+    pub expires_at: Option<u64>,
+    /// The stricter of the admins' caps and the owner's own.
+    pub caps: gateway.limits.Caps,
+    pub policy: Option<str>,
+    pub owner_policy: Option<str>,
+}
+
+pub struct Member { pub id: str, pub disabled: bool, pub caps: gateway.limits.Caps, pub policy: Option<str> }
+
+pub struct Workspace {
+    pub id: str,
+    pub name: str,
+    pub identity: str,
+    pub caps: gateway.limits.Caps,
+    pub org_policy: Option<str>,
+    pub policy: Option<str>,
+    pub wallet: Option<str>,
+}
+
+pub struct Preset { pub body: gateway.shape.Preset, pub policy: Option<str> }
+
+priv struct Setting { key: str, value: Option<str>, at: u64 }
+priv struct Touch { key: str, at: u64 }
+
+pub linear struct Store {
+    priv db: sqlite.Db,
+    priv settings: Vec<Setting>,
+    priv touched: Vec<Touch>,
+}
+
+pub fn Store.open(path: str) -> Store needs { sqlite.Native } fails { sqlite.Error, OtherVersion } {
+    let db = sqlite.Db.open(path, 5_000, false)?
+    let version = prepare(mut db) catch { e => { db.close(); fail e } }
+    if version != VERSION {
+        db.close()
+        fail OtherVersion { found: version }
+    }
+    Store { db, settings: Vec.new(), touched: Vec.new() }
+}
+
+priv fn prepare(mut db: sqlite.Db) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    let _ = db.rows("PRAGMA foreign_keys = ON", [])?
+    if db.first("PRAGMA user_version", [])? is .Some(row) { row.count(0) ?? 0 } else { 0 }
+}
+
+pub fn Store.close(move s: Store) needs { sqlite.Native } {
+    let Store { db, .. } = s
+    db.close()
+}
+
+// --- who is asking ---
+
+/// A cap. Nothing stored means no cap. Something unreadable counts as $0, so it can't let money through.
+priv fn cap(row: sqlite.Row, i: u64) -> Option<u64> {
+    if row.values[i] is .Null { .None } else { .Some(row.count(i) ?? 0) }
+}
+
+/// The caps in four columns from `i` on: daily, weekly, monthly and for good.
+priv fn caps(row: sqlite.Row, i: u64) -> gateway.limits.Caps {
+    gateway.limits.Caps { daily: cap(row, i), weekly: cap(row, i + 1), monthly: cap(row, i + 2), total: cap(row, i + 3) }
+}
+
+/// The key whose secret has this SHA-256. Secrets themselves are never stored.
+pub fn Store.key(mut s: Store, hash: str) -> Option<Key> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(row) = s.db.first("SELECT id, buyer_identity, workspace_id, owner_member_id, status, expires_at, routing_policy, owner_routing_policy, daily_limit_usdc, weekly_limit_usdc, monthly_limit_usdc, total_limit_usdc, owner_daily_limit_usdc, owner_weekly_limit_usdc, owner_monthly_limit_usdc, owner_total_limit_usdc FROM api_keys WHERE key_hash = ?", [sqlite.text(hash)])? else { return .None }
+    .Some(Key {
+        id: row.text(0) ?? "",
+        identity: row.text(1) ?? "",
+        workspace: row.text(2) ?? "ws_default",
+        owner: row.text(3),
+        active: (row.text(4) ?? "") == "active",
+        expires_at: row.count(5),
+        policy: row.text(6),
+        owner_policy: row.text(7),
+        caps: caps(row, 8).lower(caps(row, 12)),
+    })
+}
+
+pub fn Store.member(mut s: Store, id: str) -> Option<Member> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(row) = s.db.first("SELECT id, status, routing_policy, daily_limit_usdc, weekly_limit_usdc, monthly_limit_usdc, total_limit_usdc FROM members WHERE id = ?", [sqlite.text(id)])? else { return .None }
+    .Some(Member { id: row.text(0) ?? "", disabled: (row.text(1) ?? "") == "disabled", policy: row.text(2), caps: caps(row, 3) })
+}
+
+pub fn Store.workspace(mut s: Store, id: str) -> Option<Workspace> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(row) = s.db.first("SELECT id, name, buyer_identity, org_routing_policy, routing_policy, wallet_address, daily_limit_usdc, weekly_limit_usdc, monthly_limit_usdc, total_limit_usdc FROM workspaces WHERE id = ? AND deleted_at IS NULL", [sqlite.text(id)])? else { return .None }
+    .Some(Workspace {
+        id: row.text(0) ?? "", name: row.text(1) ?? "", identity: row.text(2) ?? "", org_policy: row.text(3), policy: row.text(4), wallet: row.text(5),
+        caps: caps(row, 6),
+    })
+}
+
+/// A preset by its name. One made for everyone wins over the workspace's own.
+pub fn Store.preset(mut s: Store, slug: str, workspace: str) -> Option<Preset> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(row) = s.db.first("SELECT model, params, system_prompt, routing_policy FROM presets WHERE slug = ? AND (workspace_id IS NULL OR workspace_id = ?) ORDER BY workspace_id IS NOT NULL LIMIT 1", [sqlite.text(slug), sqlite.text(workspace)])? else { return .None }
+    .Some(Preset { body: gateway.shape.Preset { model: row.text(0) ?? "", params: row.text(1) ?? "{}", prompt: row.text(2) }, policy: row.text(3) })
+}
+
+/// The sellers on a saved list, or `.None` when the list is gone.
+pub fn Store.peer_list(mut s: Store, id: str) -> Option<Vec<str>> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(row) = s.db.first("SELECT peer_ids FROM peer_lists WHERE id = ?", [sqlite.text(id)])? else { return .None }
+    let text = std.bytes.of_str(row.text(0) ?? "")
+    let src = text.view_of()
+    let peers: Vec<str> = Vec.new()
+    if gateway.json.items(src) is .Some(items) {
+        for (from, to) in items { if gateway.json.text(src[from..to]) is .Some(peer) { peers.push(peer) } }
+    }
+    .Some(peers)
+}
+
+priv const SETTING_AGE: u64 = 5_000
+
+/// A setting's JSON. Another program's change is seen within five seconds.
+pub fn Store.setting(mut s: Store, key: str, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    for known in s.settings { if known.key == key && now >= known.at && now - known.at < SETTING_AGE { return known.value.clone() } }
+    let row = s.db.first("SELECT value FROM settings WHERE key = ?", [sqlite.text(key)])?
+    let value = if row is .Some(r) { r.text(0) } else { Option<str>.None }
+    for i in 0..s.settings.len() {
+        if s.settings[i].key != key { continue }
+        s.settings[i].value = value.clone()
+        s.settings[i].at = now
+        return value
+    }
+    s.settings.push(Setting { key: key.clone(), value: value.clone(), at: now })
+    value
+}
+
+// --- spending ---
+
+/// What was spent in every period that has a cap.
+pub fn Store.spent(mut s: Store, level: gateway.limits.Level, id: str, caps: gateway.limits.Caps, now: u64) -> gateway.limits.Spent needs { sqlite.Native } fails { sqlite.Error } {
+    let spent = gateway.limits.Spent {}
+    if caps.total is .Some(_) {
+        let row = s.db.first("SELECT total_usdc FROM spend_totals WHERE scope_kind = ? AND scope_id = ?", [sqlite.text(level.name()), sqlite.text(id)])?
+        if row is .Some(r) { spent.total = r.count(0) ?? 0 }
+    }
+    if caps.daily is .Some(_) { spent.daily = s.spent_since(level, id, gateway.limits.period_start(.Daily, now))? }
+    if caps.weekly is .Some(_) { spent.weekly = s.spent_since(level, id, gateway.limits.period_start(.Weekly, now))? }
+    if caps.monthly is .Some(_) { spent.monthly = s.spent_since(level, id, gateway.limits.period_start(.Monthly, now))? }
+    spent
+}
+
+priv fn Store.spent_since(mut s: Store, level: gateway.limits.Level, id: str, start: u64) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT COALESCE(SUM(amount_usdc), 0) FROM spend_daily WHERE scope_kind = ? AND scope_id = ? AND day_start >= ?", [sqlite.text(level.name()), sqlite.text(id), sqlite.int(start)])?
+    if row is .Some(r) { r.count(0) ?? 0 } else { 0 }
+}
+
+/// What videos may still cost.
+@derive(Copy, Eq, Show)
+pub struct Videos {
+    pub all: u64 = 0,
+    /// The part that is held for videos whose price isn't known yet.
+    pub pricing: u64 = 0,
+}
+
+/// A delivered video is charged right after. When no charge came within this time, none will.
+priv const CHARGE_WAIT: u64 = 3_600_000
+
+/// What the videos of a key, member or workspace may still cost. Antseed's own gateway runs the video jobs.
+pub fn Store.videos(mut s: Store, level: gateway.limits.Level, id: str, now: u64) -> Videos needs { sqlite.Native } fails { sqlite.Error } {
+    let column = match level { .Key => "key_id", .Member => "member_id", .Workspace => "workspace_id" }
+    let rows = s.db.rows("SELECT job, amount_usdc, delivered_at, (SELECT status FROM api_keys WHERE id = video_commitments.key_id) FROM video_commitments WHERE $column = ? AND amount_usdc > 0 AND expires_at > ?", [sqlite.text(id), sqlite.int(now)])?
+    let videos = Videos {}
+    for row in rows {
+        let amount = row.count(1) ?? 0
+        if (row.text(0) ?? "").starts_with("create\n") {
+            videos.all = videos.all + amount
+            videos.pricing = videos.pricing + amount
+            continue
+        }
+        // A revoked key can't fetch its videos any more, so nobody will be charged for them.
+        if row.count(2) is .Some(at) { if now >= at + CHARGE_WAIT { continue } } else if (row.text(3) ?? "") == "revoked" { continue }
+        videos.all = videos.all + amount
+    }
+    videos
+}
+
+/// What sellers were paid for a request so far.
+pub fn Store.paid_for(mut s: Store, tag: str) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT COALESCE(-SUM(amount_usdc), 0) FROM ledger_entries WHERE request_tag = ? AND kind = 'spend'", [sqlite.text(tag)])?
+    if row is .Some(r) { r.count(0) ?? 0 } else { 0 }
+}
+
+/// One payment to a seller, as the buyer reports it.
+pub struct Payment {
+    /// Names the payment, so that reading it twice records it once.
+    pub reference: str,
+    pub tag: str,
+    pub identity: str,
+    pub seller: Option<str>,
+    pub amount: u64,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub at: u64,
+    /// A router was paid for picking the seller.
+    pub routing: bool,
+    /// The buyer knows exactly which request this paid for.
+    pub exact: bool,
+}
+
+/// The stored name of the video job a request was about.
+priv fn video_job(path: str, action: Option<str>, id: Option<str>) -> Option<str> {
+    let .Some(job) = id else { return .None }
+    if action is .None || job.is_empty() { return .None }
+    match path {
+        "/api/v1/video/queue" | "/api/v1/video/retrieve" => .Some("venice-video\n$job"),
+        "/fal/v1/video/queue" | "/fal/v1/video/retrieve" => .Some("fal-video\n$job"),
+        _ => .None,
+    }
+}
+
+/// Records a payment. False when it was known already, or isn't for a request of this gateway.
+pub fn Store.record(mut s: Store, p: Payment) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(r) = s.db.first("SELECT key_id, buyer_identity, workspace_id, member_id, model, end_user, path, video_action, video_job_id, router_peer_id, served_model FROM gateway_requests WHERE tag = ?", [sqlite.text(p.tag)])? else { return false }
+    if (r.text(1) ?? "") != p.identity { return false }
+    let router = r.text(9)
+    // The fee can arrive before the answer that names the router it was paid to.
+    if router is .None && p.routing && p.seller is .Some(peer) { router = .Some(std.text.ascii_lower_str(peer)) }
+    let model = r.text(4)
+    if model is .Some(name) && gateway.models.pinned(name) is .Some(pin) { model = .Some(pin.model) }
+    let added = s.db.run("INSERT OR IGNORE INTO ledger_entries (kind, key_id, buyer_identity, amount_usdc, external_ref, request_tag, seller_peer_id, input_tokens, cached_input_tokens, output_tokens, note, created_at, workspace_id, member_id, model, end_user, routing_fee, router_peer_id, served_model) VALUES ('spend', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        sqlite.maybe_text(r.text(0)), sqlite.text(p.identity), .Int(-p.amount.to_i64()), sqlite.text(p.reference), sqlite.text(p.tag), sqlite.maybe_text(p.seller),
+        sqlite.int(p.input), sqlite.int(p.cached), sqlite.int(p.output), sqlite.int(p.at), sqlite.maybe_text(r.text(2)), sqlite.maybe_text(r.text(3)),
+        sqlite.maybe_text(model), sqlite.maybe_text(r.text(5)), sqlite.int(if p.routing { 1 } else { 0 }), sqlite.maybe_text(router),
+        if p.routing { .Null } else { sqlite.maybe_text(r.text(10)) },
+    ])?
+    if added == 0 { return false }
+    if p.exact && video_job(r.text(6) ?? "", r.text(7), r.text(8)) is .Some(job) {
+        // That much of what the video may cost is spent now.
+        let _ = s.db.run("UPDATE video_commitments SET amount_usdc = MAX(0, amount_usdc - ?) WHERE job = ?", [sqlite.int(p.amount), sqlite.text(job)])?
+    }
+    true
+}
+
+/// Records a page of payments, all or none of them. Returns how many were new.
+pub fn Store.record_all(mut s: Store, payments: Vec<Payment>) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    if payments.is_empty() { return 0 }
+    s.db.begin()?
+    let added: u64 = 0
+    for p in payments { if s.record(p) catch { e => { s.db.rollback(); fail e } } { added = added + 1 } }
+    s.db.commit() catch { e => { s.db.rollback(); fail e } }
+    added
+}
+
+// --- the request log ---
+
+pub struct Started {
+    pub tag: str,
+    pub method: str,
+    pub path: str,
+    pub model: Option<str>,
+    pub user: Option<str>,
+    pub at: u64,
+}
+
+pub fn Store.start(mut s: Store, key: Key, r: Started) needs { sqlite.Native } fails { sqlite.Error } {
+    let model = r.model.clone()
+    let seller: Option<str> = .None
+    if model is .Some(name) && gateway.models.pinned(name) is .Some(pin) {
+        model = .Some(pin.model.clone())
+        seller = .Some(pin.peer.clone())
+    }
+    let _ = s.db.run("INSERT INTO gateway_requests (tag, key_id, buyer_identity, method, path, model, seller_peer_id, started_at, workspace_id, member_id, end_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        sqlite.text(r.tag), sqlite.text(key.id), sqlite.text(key.identity), sqlite.text(r.method), sqlite.text(r.path), sqlite.maybe_text(model), sqlite.maybe_text(seller),
+        sqlite.int(r.at), sqlite.text(key.workspace), sqlite.maybe_text(key.owner), sqlite.maybe_text(r.user),
+    ])?
+}
+
+priv const TOUCH_EVERY: u64 = 60_000
+
+/// Notes that a key was used, at most once a minute.
+pub fn Store.touch(mut s: Store, key: str, now: u64) needs { sqlite.Native } fails { sqlite.Error } {
+    for i in 0..s.touched.len() {
+        if s.touched[i].key != key { continue }
+        if now >= s.touched[i].at && now - s.touched[i].at < TOUCH_EVERY { return }
+        s.touched.swap_remove(i) catch { std.NotFound => return }
+        break
+    }
+    if s.touched.len() >= 1_000 { s.touched.clear() }
+    s.touched.push(Touch { key: key.clone(), at: now })
+    let _ = s.db.run("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [sqlite.int(now), sqlite.text(key)])?
+}
+
+/// Everything an answer said about itself.
+pub struct Outcome {
+    pub seller: Option<str> = Option.None,
+    pub latency_ms: Option<u64> = Option.None,
+    pub first_token_ms: Option<u64> = Option.None,
+    pub tokens_per_second: Option<f64> = Option.None,
+    pub free: bool = false,
+    pub router: Option<str> = Option.None,
+    pub router_service: Option<str> = Option.None,
+    pub router_rank: Option<u64> = Option.None,
+    pub served_model: Option<str> = Option.None,
+    pub selection: Option<str> = Option.None,
+}
+
+pub struct Ended {
+    pub tag: str,
+    pub status: u16,
+    pub buyer_request: Option<str> = Option.None,
+    pub at: u64,
+    pub problem: Option<gateway.shape.Problem> = Option.None,
+    pub outcome: Option<Outcome> = Option.None,
+    pub tokens: Option<gateway.usage.Tokens> = Option.None,
+    /// Only while the operator has turned on keeping what was said.
+    pub request_text: Option<str> = Option.None,
+    pub answer_text: Option<str> = Option.None,
+}
+
+/// Closes a request in the log.
+pub fn Store.end(mut s: Store, e: Ended) needs { sqlite.Native } fails { sqlite.Error } {
+    s.db.begin()?
+    s.write_end(e) catch { why => { s.db.rollback(); fail why } }
+    s.db.commit() catch { why => { s.db.rollback(); fail why } }
+}
+
+priv fn Store.write_end(mut s: Store, e: Ended) needs { sqlite.Native } fails { sqlite.Error } {
+    let tag = sqlite.text(e.tag)
+    if e.outcome is .Some(o) { s.write_outcome(e.tag, o)? }
+    let (code, message): (sqlite.Value, sqlite.Value) = if e.problem is .Some(p) {
+        (sqlite.text(gateway.shape.clip(p.code, 100)), if p.message is .Some(m) { sqlite.text(gateway.shape.clip(m, 500)) } else { .Null })
+    } else { (.Null, .Null) }
+    let _ = s.db.run("UPDATE gateway_requests SET status = ?, buyer_request_id = ?, finished_at = ?, error_code = ?, error_message = ? WHERE tag = ?", [
+        sqlite.int(e.status.to_u64()), sqlite.maybe_text(e.buyer_request), sqlite.int(e.at), code, message, tag.clone(),
+    ])?
+    if e.tokens is .Some(t) {
+        let _ = s.db.run("UPDATE gateway_requests SET usage_input_tokens = ?, usage_cached_input_tokens = ?, usage_output_tokens = ? WHERE tag = ?", [
+            sqlite.int(t.input), sqlite.int(t.cached), sqlite.int(t.output), tag.clone(),
+        ])?
+    }
+    if e.request_text is .Some(_) || e.answer_text is .Some(_) {
+        let _ = s.db.run("UPDATE gateway_requests SET request_body = COALESCE(?, request_body), response_body = COALESCE(?, response_body) WHERE tag = ?", [
+            sqlite.maybe_text(e.request_text), sqlite.maybe_text(e.answer_text), tag,
+        ])?
+    }
+}
+
+priv fn Store.write_outcome(mut s: Store, tag: str, o: Outcome) needs { sqlite.Native } fails { sqlite.Error } {
+    let speed: sqlite.Value = if o.tokens_per_second is .Some(x) { .Real(x) } else { .Null }
+    // A model pinned to a router starts out with the router as its seller. When no seller served, that was wrong.
+    let _ = s.db.run("UPDATE gateway_requests SET seller_peer_id = CASE WHEN ?1 IS NOT NULL THEN ?1 WHEN ?2 IS NOT NULL AND seller_peer_id = ?2 THEN NULL ELSE seller_peer_id END, latency_ms = COALESCE(?3, latency_ms), first_token_ms = COALESCE(?4, first_token_ms), tokens_per_second = COALESCE(?5, tokens_per_second), served_free = MAX(served_free, ?6), router_peer_id = COALESCE(?2, router_peer_id), router_service = COALESCE(?7, router_service), router_rank = COALESCE(?8, router_rank), served_model = COALESCE(?9, served_model), route_selection = COALESCE(?10, route_selection) WHERE tag = ?11", [
+        sqlite.maybe_text(o.seller), sqlite.maybe_text(o.router), sqlite.maybe_int(o.latency_ms), sqlite.maybe_int(o.first_token_ms), speed, sqlite.int(if o.free { 1 } else { 0 }),
+        sqlite.maybe_text(o.router_service), sqlite.maybe_int(o.router_rank), sqlite.maybe_text(o.served_model), sqlite.maybe_text(o.selection), sqlite.text(tag),
+    ])?
+    // The payment can be recorded before the answer says who picked and who served.
+    if o.router is .Some(router) {
+        let _ = s.db.run("UPDATE ledger_entries SET router_peer_id = ? WHERE request_tag = ? AND router_peer_id IS NULL", [sqlite.text(router), sqlite.text(tag)])?
+    }
+    if o.served_model is .Some(model) {
+        let _ = s.db.run("UPDATE ledger_entries SET served_model = ? WHERE request_tag = ? AND routing_fee = 0 AND served_model IS NULL", [sqlite.text(model), sqlite.text(tag)])?
+    }
+}
+
+/// Closes what an earlier run left open. Returns how many requests that were.
+pub fn Store.end_abandoned(mut s: Store, before: u64, now: u64) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    s.db.run("UPDATE gateway_requests INDEXED BY gateway_requests_unfinished SET status = 499, finished_at = ?, error_code = 'gateway_restarted', error_message = 'The gateway stopped before this request finished.' WHERE finished_at IS NULL AND started_at < ?", [sqlite.int(now), sqlite.int(before)])?
+}
+
+// --- work for Antseed's own gateway ---
+
+/// Whether Antseed's own gateway has to keep running: someone wants alerts, or a top-up hasn't settled.
+pub fn Store.needs_official(mut s: Store) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT EXISTS (SELECT 1 FROM alert_destinations WHERE enabled = 1) OR EXISTS (SELECT 1 FROM topup_payments WHERE status = 'pending')", [])?
+    if row is .Some(r) { (r.count(0) ?? 0) != 0 } else { false }
+}
+
+/// Whether some active key exists, so the gateway has anyone to serve.
+pub fn Store.has_keys(mut s: Store) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT EXISTS (SELECT 1 FROM api_keys WHERE status = 'active')", [])?
+    if row is .Some(r) { (r.count(0) ?? 0) != 0 } else { false }
+}

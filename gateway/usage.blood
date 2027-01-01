@@ -1,0 +1,194 @@
+/// Reads the token counts an answer reports about itself while it streams past.
+///
+/// Matches Antseed's `apps/cli/src/gateway/response-usage.ts` and `extractUsage` in
+/// `packages/api-adapter/src/utils.ts`. Memory stays bounded however long the answer is.
+namespace gateway.usage
+
+@derive(Copy, Eq, Show)
+pub struct Tokens {
+    /// All of the input, the cached part included.
+    pub input: u64 = 0,
+    pub cached: u64 = 0,
+    pub output: u64 = 0,
+}
+
+/// A JSON answer is read whole up to this size. Past it only its end is kept.
+priv const MAX_JSON: u64 = 1_048_576
+priv const JSON_TAIL: u64 = 65_536
+/// A longer line, such as one with an image in it, is skipped.
+priv const MAX_LINE: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum Mode { Unknown, Json, Events }
+
+pub struct Reader {
+    priv mode: Mode,
+    /// The JSON so far, or the start of the line that is still arriving.
+    priv held: std.bytes.Bytes,
+    /// Only the end of the JSON is kept.
+    priv cut: bool,
+    priv skipping: bool,
+    priv seen: Option<Tokens>,
+}
+
+pub fn Reader.new(content_type: str) -> Reader {
+    let kind = std.text.ascii_lower_str(content_type)
+    let mode: Mode = if kind.contains("text/event-stream") { .Events } else if kind.contains("json") { .Json } else { .Unknown }
+    Reader { mode, held: std.bytes.Bytes.new(), cut: false, skipping: false, seen: .None }
+}
+
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    if r.mode == .Unknown {
+        // No telling content type, so the first bytes decide.
+        let start = std.bytes.trim_ascii_start(chunk[0..std.num.min(chunk.len, 64)])
+        if start.len == 0 { return }
+        r.mode = if start[0] == '{' { .Json } else { .Events }
+    }
+    if r.mode == .Json { r.push_json(chunk) } else { r.push_events(chunk) }
+}
+
+priv fn Reader.push_json(mut r: Reader, chunk: [u8]) {
+    r.held.push_bytes(chunk)
+    if !r.cut && r.held.len() > MAX_JSON { r.cut = true }
+    // Trimming on every chunk would copy the tail each time.
+    if r.cut && r.held.len() > 2 * JSON_TAIL { r.held.consume(r.held.len() - JSON_TAIL) }
+}
+
+priv fn Reader.push_events(mut r: Reader, chunk: [u8]) {
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(chunk, at, chunk.len, '\n')
+        if end == chunk.len { break }
+        if !r.skipping {
+            if r.held.is_empty() { r.line(chunk[at..end]) } else {
+                let whole = std.mem.replace(mut r.held, std.bytes.Bytes.new())
+                whole.push_bytes(chunk[at..end])
+                r.line(whole.view_of())
+            }
+        }
+        r.skipping = false
+        at = end + 1
+    }
+    if r.skipping { return }
+    r.held.push_bytes(chunk[at..chunk.len])
+    if r.held.len() > MAX_LINE {
+        r.held = std.bytes.Bytes.new()
+        r.skipping = true
+    }
+}
+
+priv fn Reader.line(mut r: Reader, raw: [u8]) {
+    let line = std.bytes.trim_ascii(raw)
+    if !std.bytes.starts_with(line, std.bytes.of_str("data:").view_of()) { return }
+    let .Some(now) = tokens_of(line[5..line.len]) else { return }
+    // Anthropic's format reports the input first and the output later. The counts only grow.
+    let before = r.seen ?? Tokens {}
+    r.seen = .Some(Tokens {
+        input: std.num.max(before.input, now.input),
+        cached: std.num.max(before.cached, now.cached),
+        output: std.num.max(before.output, now.output),
+    })
+}
+
+/// The counts seen, or `.None` when the answer had none. Call it once the answer has ended.
+pub fn Reader.finish(mut r: Reader) -> Option<Tokens> {
+    match r.mode {
+        .Unknown => .None,
+        .Events => {
+            let last = std.mem.replace(mut r.held, std.bytes.Bytes.new())
+            r.line(last.view_of())
+            r.seen
+        }
+        .Json => {
+            let held = r.held.view_of()
+            if !r.cut { tokens_of(held) } else { last_usage(held[held.len - std.num.min(held.len, JSON_TAIL)..held.len]) }
+        }
+    }
+}
+
+// --- one body or event ---
+
+/// A count as JavaScript's `Number` would read it, rounded down. Anything odd is 0.
+priv fn count(raw: Option<[u8]>) -> u64 {
+    let .Some(value) = raw else { return 0 }
+    let n = if gateway.json.text(value) is .Some(text) { std.num.parse_f64(gateway.models.trim(text)) ?? 0.0 }
+        else if gateway.json.is_true(value) { 1.0 }
+        else { gateway.json.number(value) ?? 0.0 }
+    if n >= 1.0 && n < 9.0e15 { n.to_u64() } else { 0 }
+}
+
+/// Reads the usage of a body or an event: its own, or the one of the `response` or `message` inside it.
+priv fn tokens_of(src: [u8]) -> Option<Tokens> {
+    let word = std.bytes.of_str("\"usage\"")
+    if std.bytes.find(src, 0, src.len, word.view_of()) == src.len { return .None }
+    let .Some(root) = gateway.json.fields(src) else { return .None }
+    let own = root.span("usage")
+    let response = inner_usage(root, src, "response")
+    let message = inner_usage(root, src, "message")
+    if !is_object_at(src, own) && !is_object_at(src, response) && !is_object_at(src, message) { return .None }
+    // The first place that could hold the usage counts, even when it turns out to hold none.
+    for (outer, inner) in [(own, own), (root.span("response"), response), (root.span("message"), message)] {
+        if !is_composite_at(src, outer) { continue }
+        if inner is .Some((from, to)) && is_composite_at(src, inner) { return .Some(read(src[from..to])) }
+        break
+    }
+    .Some(Tokens {})
+}
+
+priv fn is_object_at(src: [u8], span: Option<(u64, u64)>) -> bool { if span is .Some((from, _)) { src[from] == '{' } else { false } }
+priv fn is_composite_at(src: [u8], span: Option<(u64, u64)>) -> bool { if span is .Some((from, _)) { src[from] == '{' || src[from] == '[' } else { false } }
+
+/// Where the usage inside the field `name` is.
+priv fn inner_usage(root: gateway.json.Fields, src: [u8], name: str) -> Option<(u64, u64)> {
+    let .Some((start, end)) = root.span(name) else { return .None }
+    let .Some(parts) = gateway.json.fields(src[start..end]) else { return .None }
+    if parts.span("usage") is .Some((from, to)) { .Some((start + from, start + to)) } else { .None }
+}
+
+priv fn first(f: gateway.json.Fields, src: [u8], names: [str]) -> Option<[u8]> from { src } {
+    for name in names { if f.given(src, name) is .Some(raw) { return .Some(raw) } }
+    .None
+}
+
+/// The `cached_tokens` of a details object, and whether it has one at all.
+priv fn details(f: gateway.json.Fields, src: [u8], name: str) -> (bool, Option<u64>) {
+    let .Some(raw) = f.get(src, name) else { return (false, .None) }
+    let .Some(inner) = gateway.json.fields(raw) else { return (false, .None) }
+    let .Some(value) = inner.get(raw, "cached_tokens") else { return (false, .None) }
+    (true, if gateway.json.is_null(value) { .None } else { .Some(count(.Some(value))) })
+}
+
+priv fn read(src: [u8]) -> Tokens {
+    let .Some(f) = gateway.json.fields(src) else { return Tokens {} }
+    let base = count(first(f, src, ["prompt_tokens", "input_tokens"]))
+    let output = count(first(f, src, ["completion_tokens", "output_tokens"]))
+    let (prompt_has, prompt_cached) = details(f, src, "prompt_tokens_details")
+    let (input_has, input_cached) = details(f, src, "input_tokens_details")
+    let beside = count(first(f, src, ["cache_read_input_tokens", "prompt_cache_hit_tokens"]))
+    let cached = std.num.max(prompt_cached ?? input_cached ?? 0, beside)
+    // OpenAI's input count holds the cached tokens already. Anthropic's leaves them out.
+    if f.given(src, "prompt_tokens") is .Some(_) || prompt_has || input_has {
+        return Tokens { input: base, cached: std.num.min(cached, base), output }
+    }
+    Tokens { input: base + count(f.get(src, "cache_creation_input_tokens")) + cached, cached, output }
+}
+
+/// The last `"usage": {…}` in the end of a body too long to keep.
+priv fn last_usage(tail: [u8]) -> Option<Tokens> {
+    let word = std.bytes.of_str("\"usage\"")
+    let found: Option<u64> = .None
+    let at: u64 = 0
+    while true {
+        let hit = std.bytes.find(tail, at, tail.len, word.view_of())
+        if hit == tail.len { break }
+        at = hit + word.len()
+        let colon = std.json.skip_ws(tail, at)
+        if colon >= tail.len || tail[colon] != ':' { continue }
+        let open = std.json.skip_ws(tail, colon + 1)
+        if open < tail.len && tail[open] == '{' { found = .Some(open) }
+    }
+    let .Some(from) = found else { return .None }
+    let to = from
+    std.json.skip_value(tail, mut to) catch { std.json.Bad { .. } => return .None }
+    .Some(read(tail[from..to]))
+}

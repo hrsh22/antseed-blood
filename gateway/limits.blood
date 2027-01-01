@@ -1,0 +1,232 @@
+/// Spend caps and the calendar they follow.
+///
+/// Matches Antseed's `apps/cli/src/gateway/limits.ts` and `money.ts`. Amounts are whole units of USDC,
+/// a millionth of a dollar each. Periods follow UTC, and weeks start on Monday.
+namespace gateway.limits
+
+@derive(Copy, Eq, Show)
+pub enum Period { Daily, Weekly, Monthly, Total }
+
+/// In the order a refusal names them.
+pub const PERIODS: [Period; 4] = [.Daily, .Weekly, .Monthly, .Total]
+
+@derive(Copy, Eq, Show)
+pub enum Level { Key, Member, Workspace }
+
+/// A cap for each period. `.None` is no cap.
+@derive(Copy, Eq, Show)
+pub struct Caps {
+    pub daily: Option<u64> = Option.None,
+    pub weekly: Option<u64> = Option.None,
+    pub monthly: Option<u64> = Option.None,
+    pub total: Option<u64> = Option.None,
+}
+
+pub fn Caps.of(c: Caps, p: Period) -> Option<u64> {
+    match p { .Daily => c.daily, .Weekly => c.weekly, .Monthly => c.monthly, .Total => c.total }
+}
+
+pub fn Caps.any(c: Caps) -> bool { c.daily is .Some(_) || c.weekly is .Some(_) || c.monthly is .Some(_) || c.total is .Some(_) }
+
+/// Whether some period is capped at exactly $0.
+pub fn Caps.has_zero(c: Caps) -> bool {
+    for p in PERIODS { if c.of(p) is .Some(cap) && cap == 0 { return true } }
+    false
+}
+
+priv fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(std.num.min(x, y)), (.Some(_), .None) => a, _ => b }
+}
+
+/// The stricter of two sets of caps, period by period.
+pub fn Caps.lower(a: Caps, b: Caps) -> Caps {
+    Caps { daily: lower(a.daily, b.daily), weekly: lower(a.weekly, b.weekly), monthly: lower(a.monthly, b.monthly), total: lower(a.total, b.total) }
+}
+
+/// What was spent in each period.
+@derive(Copy, Eq, Show)
+pub struct Spent { pub daily: u64 = 0, pub weekly: u64 = 0, pub monthly: u64 = 0, pub total: u64 = 0 }
+
+pub fn Spent.of(s: Spent, p: Period) -> u64 {
+    match p { .Daily => s.daily, .Weekly => s.weekly, .Monthly => s.monthly, .Total => s.total }
+}
+
+/// A cap with no room left.
+@derive(Copy, Eq, Show)
+pub struct Breach {
+    pub level: Level,
+    pub period: Period,
+    pub cap: u64,
+    pub spent: u64,
+    /// What running requests may still cost.
+    pub held_requests: u64,
+    /// What videos that aren't charged yet may still cost.
+    pub held_videos: u64,
+    pub resets_at: Option<u64>,
+}
+
+priv const DAY: u64 = 86_400_000
+
+/// The year, month and day that is `days` after 1970 began. Howard Hinnant's method.
+priv fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe + doe / 36_524 - doe / 1460 - doe / 146_096) / 365
+    let doy = doe + yoe / 100 - 365 * yoe - yoe / 4
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+/// How many days after 1970 began a date is.
+priv fn days_to(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y % 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// When the period `now` is in began, in milliseconds since 1970.
+pub fn period_start(p: Period, now: u64) -> u64 {
+    let days = now / DAY
+    match p {
+        .Total => 0,
+        .Daily => days * DAY,
+        .Weekly => {
+            // 1970 began on a Thursday.
+            let since_monday = (days + 3) % 7
+            if days < since_monday { 0 } else { (days - since_monday) * DAY }
+        }
+        .Monthly => {
+            let (year, month, _) = civil(days)
+            days_to(year, month, 1) * DAY
+        }
+    }
+}
+
+/// When the period `now` is in ends. `.None` for the lifetime cap, which never resets.
+pub fn period_end(p: Period, now: u64) -> Option<u64> {
+    match p {
+        .Total => .None,
+        .Daily => .Some(period_start(.Daily, now) + DAY),
+        .Weekly => .Some(period_start(.Weekly, now) + 7 * DAY),
+        .Monthly => {
+            let (year, month, _) = civil(now / DAY)
+            let next = if month == 12 { days_to(year + 1, 1, 1) } else { days_to(year, month + 1, 1) }
+            .Some(next * DAY)
+        }
+    }
+}
+
+/// The first period with no room for another request.
+pub fn find_breach(level: Level, caps: Caps, spent: Spent, held_requests: u64, held_videos: u64, now: u64) -> Option<Breach> {
+    for p in PERIODS {
+        let .Some(cap) = caps.of(p) else { continue }
+        let used = spent.of(p)
+        if used + held_requests + held_videos >= cap {
+            return .Some(Breach { level, period: p, cap, spent: used, held_requests, held_videos, resets_at: period_end(p, now) })
+        }
+    }
+    .None
+}
+
+// --- text ---
+
+priv fn pad(mut s: str, n: u64, width: u64) { std.text.push_u64_pad_start(mut s, n, width, std.text.Char('0')) }
+
+/// Exact dollars: 1500000 is `1.500000`.
+pub fn exact(amount: u64) -> str {
+    let s = "${amount / 1_000_000}."
+    pad(mut s, amount % 1_000_000, 6)
+    s
+}
+
+/// Dollars for people: cents, or four places below one cent.
+pub fn dollars(amount: u64) -> str {
+    let (places, unit): (u64, u64) = if amount > 0 && amount < 10_000 { (4, 100) } else { (2, 10_000) }
+    let scale = 1_000_000 / unit
+    let n = rounded(amount, unit)
+    let s = "$$${n / scale}."
+    pad(mut s, n % scale, places)
+    s
+}
+
+/// Rounds as JavaScript's `toFixed` does. It looks at the exact value of the nearest double, so a half
+/// can go either way.
+priv fn rounded(amount: u64, unit: u64) -> u64 {
+    let (whole, rest) = (amount / unit, amount % unit)
+    if rest * 2 != unit { return if rest * 2 > unit { whole + 1 } else { whole } }
+    let usd = amount.to_f64() / 1_000_000.0
+    // What is left of the exact product says on which side of the half the double lies.
+    let error = std.f64.fma(usd, (1_000_000 / unit).to_f64(), -(whole.to_f64() + 0.5))
+    if error >= 0.0 { whole + 1 } else { whole }
+}
+
+/// `2026-01-31T00:00:00.000Z`.
+pub fn iso(ms: u64) -> str {
+    let (year, month, day) = civil(ms / DAY)
+    let rest = ms % DAY
+    let s = ""
+    for (mark, n, width) in [
+        ("", year, 4u64), ("-", month, 2), ("-", day, 2), ("T", rest / 3_600_000, 2), (":", rest / 60_000 % 60, 2),
+        (":", rest / 1000 % 60, 2), (".", rest % 1000, 3),
+    ] {
+        s.push(mark)
+        pad(mut s, n, width)
+    }
+    s.push("Z")
+    s
+}
+
+pub fn Level.name(l: Level) -> str { match l { .Key => "key", .Member => "member", .Workspace => "workspace" } }
+pub fn Period.name(p: Period) -> str { match p { .Daily => "daily", .Weekly => "weekly", .Monthly => "monthly", .Total => "total" } }
+
+priv fn holder(l: Level) -> str {
+    match l { .Key => "This API key", .Member => "The member who owns this API key", .Workspace => "This API key's workspace" }
+}
+
+priv fn message(b: Breach) -> str {
+    let label = if b.period is .Total { "lifetime" } else { b.period.name() }
+    let who = holder(b.level)
+    let cap = dollars(b.cap)
+    if b.spent >= b.cap { return "$who reached its $label spend limit of $cap." }
+    let held = ""
+    if b.held_requests + b.held_videos > 0 {
+        let parts: Vec<str> = Vec.new()
+        if b.held_requests > 0 { parts.push("${dollars(b.held_requests)} for requests in flight") }
+        if b.held_videos > 0 { parts.push("${dollars(b.held_videos)} for video jobs not yet charged") }
+        held = ", and requests still running or not yet charged may use up to ${dollars(b.held_requests + b.held_videos)} of it (${std.text.join(parts, ", ")})"
+    }
+    "$who has ${dollars(b.cap - b.spent)} left of its $label spend limit of $cap (${dollars(b.spent)} spent)$held. The next request could cost more than what is left, so it was not sent. Try again once running requests are charged, or raise the limit."
+}
+
+/// The body of the 402 that a full cap answers with.
+pub fn Breach.body(b: Breach) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("type", "insufficient_quota")
+    w.field_str("code", "spend_limit_reached")
+    w.field_str("message", message(b))
+    w.key("limit")
+    w.begin_object()
+    w.field_str("level", b.level.name())
+    w.field_str("period", b.period.name())
+    w.field_str("limit_usd", exact(b.cap))
+    w.field_str("spent_usd", exact(b.spent))
+    w.field_str("remaining_usd", exact(if b.cap > b.spent { b.cap - b.spent } else { 0 }))
+    w.field_str("held_usd", exact(b.held_requests + b.held_videos))
+    w.field_str("held_requests_usd", exact(b.held_requests))
+    w.field_str("held_video_usd", exact(b.held_videos))
+    w.key("resets_at")
+    if b.resets_at is .Some(at) { w.str(iso(at)) } else { w.null() }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

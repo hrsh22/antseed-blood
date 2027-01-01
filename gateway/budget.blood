@@ -1,0 +1,110 @@
+/// Spending caps, checked before a request goes to the buyer.
+///
+/// A payment is only known after the answer, so every running request holds back what it may cost at most.
+/// Matches Antseed's `apps/cli/src/gateway/accounting.ts`.
+namespace gateway.budget
+
+/// What one request may still cost.
+pub struct Hold {
+    pub tag: str,
+    priv key: str,
+    priv member: str,
+    priv workspace: str,
+    priv most: u64,
+    priv left: u64,
+    priv done_at: Option<u64>,
+}
+
+pub struct Holds { priv list: Vec<Hold> }
+
+/// A seller can still charge for a request this long after it ended.
+priv const GRACE: u64 = 60_000
+
+pub fn Holds.new() -> Holds { Holds { list: Vec.new() } }
+
+pub fn Holds.add(mut h: Holds, tag: str, key: gateway.store.Key, most: u64) {
+    let member = if key.owner is .Some(id) { id.clone() } else { "" }
+    h.list.push(Hold { tag: tag.clone(), key: key.id.clone(), member, workspace: key.workspace.clone(), most, left: most, done_at: .None })
+}
+
+/// Nothing was asked of a seller, so nothing will be charged.
+pub fn Holds.release(mut h: Holds, tag: str) {
+    for i in 0..h.list.len() {
+        if h.list[i].tag != tag { continue }
+        h.list.swap_remove(i) catch { std.NotFound => return }
+        return
+    }
+}
+
+/// The request ended. What it may still cost stays held for a while.
+pub fn Holds.finish(mut h: Holds, tag: str, now: u64) {
+    for i in 0..h.list.len() { if h.list[i].tag == tag && h.list[i].done_at is .None { h.list[i].done_at = .Some(now) } }
+}
+
+pub fn Holds.expire(mut h: Holds, now: u64) {
+    let i: u64 = 0
+    while i < h.list.len() {
+        let over = if h.list[i].done_at is .Some(at) { now >= at + GRACE } else { false }
+        if over { h.list.swap_remove(i) catch { std.NotFound => return } } else { i = i + 1 }
+    }
+}
+
+/// Takes what was paid meanwhile out of every hold, since it counts as spent now.
+pub fn Holds.settle(mut h: Holds, mut store: gateway.store.Store) needs { sqlite.Native } fails { sqlite.Error } {
+    for i in 0..h.list.len() {
+        if h.list[i].left == 0 { continue }
+        let paid = store.paid_for(h.list[i].tag)?
+        h.list[i].left = if paid < h.list[i].most { h.list[i].most - paid } else { 0 }
+    }
+}
+
+pub fn Holds.held(h: Holds, level: gateway.limits.Level, id: str) -> u64 {
+    let sum: u64 = 0
+    for hold in h.list {
+        let owner = match level { .Key => hold.key == id, .Member => hold.member == id, .Workspace => hold.workspace == id }
+        if owner { sum = sum + hold.left }
+    }
+    sum
+}
+
+/// Whose caps a request counts against.
+pub struct Who { pub key: gateway.store.Key, pub member: Option<gateway.store.Member>, pub workspace: Option<gateway.store.Workspace> }
+
+pub fn Who.has_caps(w: Who) -> bool {
+    if w.key.caps.any() { return true }
+    if w.member is .Some(m) && m.caps.any() { return true }
+    if w.workspace is .Some(s) { s.caps.any() } else { false }
+}
+
+/// Someone set a cap of $0, so only free sellers will do.
+pub fn Who.has_zero_cap(w: Who) -> bool {
+    if w.key.caps.has_zero() { return true }
+    if w.member is .Some(m) && m.caps.has_zero() { return true }
+    if w.workspace is .Some(s) { s.caps.has_zero() } else { false }
+}
+
+@derive(Copy)
+pub enum Verdict {
+    Fine,
+    Reached { breach: gateway.limits.Breach },
+    /// Only the room held for videos that are being priced is missing. It comes back within seconds.
+    Pricing,
+}
+
+priv fn check(holds: Holds, mut store: gateway.store.Store, level: gateway.limits.Level, id: str, caps: gateway.limits.Caps, now: u64) -> Verdict needs { sqlite.Native } fails { sqlite.Error } {
+    if !caps.any() { return .Fine }
+    let spent = store.spent(level, id, caps, now)?
+    let held = holds.held(level, id)
+    let videos = store.videos(level, id, now)?
+    let .Some(breach) = gateway.limits.find_breach(level, caps, spent, held, videos.all, now) else { return .Fine }
+    if gateway.limits.find_breach(level, caps, spent, held, videos.all - videos.pricing, now) is .None { return .Pricing }
+    .Reached(breach)
+}
+
+/// Whether there's room for one more request under every cap.
+pub fn admit(holds: Holds, mut store: gateway.store.Store, w: Who, now: u64) -> Verdict needs { sqlite.Native } fails { sqlite.Error } {
+    let verdict = check(holds, mut store, .Key, w.key.id, w.key.caps, now)?
+    if verdict is .Fine && w.member is .Some(m) { verdict = check(holds, mut store, .Member, m.id, m.caps, now)? }
+    if verdict is .Fine && w.workspace is .Some(s) { verdict = check(holds, mut store, .Workspace, s.id, s.caps, now)? }
+    verdict
+}

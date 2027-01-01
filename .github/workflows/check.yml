@@ -20,7 +20,7 @@ jobs:
   check:
     name: ${{ matrix.host }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -55,9 +55,10 @@ jobs:
       - run: blood --frozen check
       - run: blood --frozen test
       - run: blood --frozen lint
-      - run: mkdir -p build && blood --frozen build antseed.main -o build/antseed
+      - run: mkdir -p build && blood --frozen build gateway.main -o build/gateway
+      - run: blood --frozen build antseed.main -o build/antseed
 
-      # The rest talks to a real official seller, which runs on this machine only.
+      # The rest runs official programs, on this machine only.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: Antseed/antseed
@@ -69,12 +70,21 @@ jobs:
         with:
           node-version-file: antseed-upstream/.nvmrc
 
-      - name: Build the official seller
+      - name: Build the official programs
         working-directory: antseed-upstream
         run: |
           corepack enable pnpm
-          pnpm install --frozen-lockfile --filter "@antseed/node..."
-          pnpm --filter "@antseed/node..." run build
+          pnpm install --frozen-lockfile --filter "@antseed/cli..."
+          pnpm --filter "@antseed/cli..." run build
+
+      - name: Compare with the official gateway
+        run: node --no-warnings tools/compare.mjs antseed-upstream
+
+      - name: Test starting and stopping the buyer
+        run: node --no-warnings tools/children.mjs antseed-upstream
+
+      - name: Test with the official buyer and seller
+        run: node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Test against the official seller
         run: node tools/live.mjs antseed-upstream --slow
@@ -82,4 +92,5 @@ jobs:
       - name: Check that the official answers in the tests are up to date
         run: |
           node tools/vectors.mjs antseed-upstream
-          git diff --exit-code antseed/vectors_tests.blood
+          node --no-warnings tools/gateway-vectors.mjs antseed-upstream
+          git diff --exit-code antseed/vectors_tests.blood gateway/vectors_tests.blood

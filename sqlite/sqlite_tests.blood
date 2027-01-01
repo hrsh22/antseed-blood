@@ -1,0 +1,80 @@
+namespace sqlite.tests
+
+priv fn fresh(dir: std.r#test.TempDir) -> sqlite.Db needs { sqlite.Native } fails { sqlite.Error } {
+    let db = sqlite.Db.open("${dir.path()}/t.db", 1000, true)?
+    errdefer db.close()
+    let _ = db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE, score REAL)", [])?
+    db
+}
+
+test "values come back as they went in" {
+    provide { sqlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite")?
+        defer dir.close_quiet()
+        let db = fresh(dir)?
+        defer db.close()
+        let add = "INSERT INTO t (id, name, score) VALUES (?, ?, ?)"
+        assert db.run(add, [.Int(-5i64), .Text("naïve ✓"), .Real(1.5)])? == 1
+        assert db.run(add, [sqlite.int(9_007_199_254_740_991), .Text(""), .Null])? == 1
+        let rows = db.rows("SELECT id, name, score FROM t ORDER BY id", [])?
+        assert rows.len() == 2
+        assert rows[0].values == [sqlite.Value.Int(-5i64), sqlite.Value.Text("naïve ✓"), sqlite.Value.Real(1.5)].to_vec()
+        assert rows[1].values == [sqlite.Value.Int(9_007_199_254_740_991i64), sqlite.Value.Text(""), sqlite.Value.Null].to_vec()
+        assert rows[0].count(0) is .None && rows[1].count(0) is .Some(n) && n == 9_007_199_254_740_991
+        // The cached statement keeps nothing from its last use.
+        assert db.first("SELECT name FROM t WHERE id = ?", [.Int(4i64)])? is .None
+    }
+}
+
+test "a refused change says why and leaves the connection usable" {
+    provide { sqlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite")?
+        defer dir.close_quiet()
+        let db = fresh(dir)?
+        defer db.close()
+        let add = "INSERT INTO t (name) VALUES (?)"
+        assert db.run(add, [.Text("a")])? == 1
+        let refused: Result<u64, sqlite.Error> = try db.run(add, [.Text("a")])
+        assert refused is .Err(.Constraint { what }) && what.contains("UNIQUE")
+        assert db.run(add, [.Text("b")])? == 1
+        let broken: Result<u64, sqlite.Error> = try db.run("SELEC 1", [])
+        assert broken is .Err(.Failed { .. })
+        let two: Result<u64, sqlite.Error> = try db.run("DELETE FROM t; DELETE FROM t", [])
+        assert two is .Err(.Failed { .. })
+        let short: Result<u64, sqlite.Error> = try db.run(add, [])
+        assert short is .Err(.Failed { .. })
+    }
+}
+
+test "a rolled back transaction leaves no trace, and a second connection waits its turn" {
+    provide { sqlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite")?
+        defer dir.close_quiet()
+        let a = fresh(dir)?
+        defer a.close()
+        let _ = a.rows("PRAGMA journal_mode = WAL", [])?
+        let b = sqlite.Db.open("${dir.path()}/t.db", 20, false)?
+        defer b.close()
+        a.begin()?
+        assert a.in_transaction()
+        let _ = a.run("INSERT INTO t (name) VALUES ('x')", [])?
+        // Readers see the last commit, and a second writer is told the file is busy.
+        assert b.rows("SELECT id FROM t", [])?.len() == 0
+        let busy: Result<u64, sqlite.Error> = try b.run("INSERT INTO t (name) VALUES ('y')", [])
+        assert busy is .Err(.Busy)
+        a.rollback()
+        a.rollback()
+        assert !a.in_transaction()
+        assert b.run("INSERT INTO t (name) VALUES ('y')", [])? == 1
+        assert a.rows("SELECT name FROM t", [])?.len() == 1
+    }
+}
+
+test "a missing file is not created unless asked" {
+    provide { sqlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite")?
+        defer dir.close_quiet()
+        let missing = try { let db = sqlite.Db.open("${dir.path()}/none.db", 10, false)?; db.close(); false } catch { sqlite.Error.Busy | sqlite.Error.Constraint { .. } | sqlite.Error.Failed { .. } => true }
+        assert missing && !std.sys.Fs.exists("${dir.path()}/none.db")?
+    }
+}
