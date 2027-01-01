@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// Runs one official Antseed seller on this machine, for live tests. Its model is fake: it streams
+// back what it was asked. It serves for free, with no wallet or funds, and only this machine can reach
+// it: it listens on 127.0.0.1, doesn't ask the router to open ports, and has its own empty DHT.
+//
+//   node tools/seller.mjs <antseed checkout>
+//
+// Prints one JSON line with its address and peer id, then runs until it is stopped.
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const upstream = process.argv[2];
+if (!upstream) {
+  console.error('usage: node tools/seller.mjs <antseed checkout>');
+  process.exit(2);
+}
+// A home of its own, so nothing here can read or write the user's ~/.antseed.
+const home = mkdtempSync(join(tmpdir(), 'antseed-blood-seller-'));
+process.env.HOME = home;
+process.on('exit', () => rmSync(home, { recursive: true, force: true }));
+
+const load = (path) => import(pathToFileURL(join(resolve(upstream), path)).href);
+const { AntseedNode, toPeerId } = await load('packages/node/dist/index.js');
+const { DHTNode } = await load('packages/node/dist/discovery/index.js');
+
+const MODEL = 'echo-1';
+const encode = (text) => new TextEncoder().encode(text);
+const provider = {
+  name: 'openai',
+  services: [MODEL],
+  serviceApiProtocols: { [MODEL]: ['openai-chat-completions'] },
+  pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  maxConcurrency: 50,
+  getCapacity: () => ({ current: 0, max: 50 }),
+  reply(req) {
+    const body = JSON.parse(new TextDecoder().decode(req.body));
+    const said = body.messages.at(-1).content;
+    // A long question is answered with its size, so an upload test can check every byte arrived.
+    const pause = Number(/^wait (\d+)$/.exec(said)?.[1] ?? 0) * 1000;
+    return { pause, stream: body.stream === true, words: said.length > 1000 ? [`${said.length} characters`] : `You said: ${said}`.split(/(?<= )/) };
+  },
+  async handleRequest(req) {
+    const { words } = this.reply(req);
+    const answer = {
+      id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: MODEL,
+      choices: [{ index: 0, message: { role: 'assistant', content: words.join('') }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length },
+    };
+    return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(JSON.stringify(answer)) };
+  },
+  async handleRequestStream(req, callbacks) {
+    const { pause, stream, words } = this.reply(req);
+    if (!stream) return this.handleRequest(req);
+    const headers = { 'content-type': 'text/event-stream' };
+    // The provider marks a streamed answer, as the official ones do. Without it a buyer stops at the start.
+    callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { ...headers, 'x-antseed-streaming': '1' }, body: new Uint8Array(0) });
+    const base = { id: 'chatcmpl-echo', object: 'chat.completion.chunk', created: 1, model: MODEL };
+    const lines = [
+      ...words.map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },
+    ].map((event) => `data: ${JSON.stringify(event)}\n\n`).concat('data: [DONE]\n\n');
+    for (const line of lines) {
+      await callbacks.onResponseChunk({ requestId: req.requestId, data: encode(line), done: false });
+      await new Promise((r) => setTimeout(r, line === lines[0] ? pause + 5 : 5));
+    }
+    await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+    return { requestId: req.requestId, statusCode: 200, headers, body: encode(lines.join('')) };
+  },
+};
+
+const dht = new DHTNode({ peerId: toPeerId('0'.repeat(40)), port: 0, bootstrapNodes: [], reannounceIntervalMs: 60_000, operationTimeoutMs: 5_000 });
+await dht.start();
+const seller = new AntseedNode({
+  role: 'seller', dataDir: join(home, 'seller'), dhtPort: 0, signalingPort: 0,
+  bootstrapNodes: [{ host: '127.0.0.1', port: dht.getPort() }], allowPrivateIPs: true, noOfficialBootstrap: true,
+  bindHost: '127.0.0.1', natTraversal: false,
+});
+seller.registerProvider(provider);
+await seller.start();
+console.log(JSON.stringify({ address: `127.0.0.1:${seller.signalingPort}`, peerId: seller.peerId, model: MODEL, dhtPort: dht.getPort() }));
+
+const stop = async () => {
+  await seller.stop().catch(() => {});
+  await dht.stop().catch(() => {});
+  process.exit(0);
+};
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);

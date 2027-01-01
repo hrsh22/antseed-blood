@@ -1,0 +1,104 @@
+/// EIP-712 digests for everything a buyer signs, and channel ids.
+///
+/// Matches Antseed's `packages/protocol/src/signatures.ts`. Each digest is checked on-chain, so a
+/// single wrong byte makes a payment unusable.
+namespace antseed.typed
+
+priv const DOMAIN_TYPE: str = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+
+/// Which contract, on which chain, a signature is for.
+@derive(Copy)
+pub struct Domain { separator: [u8; 32] }
+
+pub fn Domain.new(name: str, version: str, chain_id: u64, contract: antseed.eth.Address) -> Domain {
+    let b = std.bytes.Bytes.with_capacity(5 * antseed.abi.WORD)
+    antseed.abi.put_bytes32(mut b, antseed.abi.text_hash(DOMAIN_TYPE))
+    antseed.abi.put_bytes32(mut b, antseed.abi.text_hash(name))
+    antseed.abi.put_bytes32(mut b, antseed.abi.text_hash(version))
+    antseed.abi.put_u64(mut b, chain_id)
+    antseed.abi.put_address(mut b, contract)
+    Domain { separator: std.crypto.keccak256(b.view_of()) }
+}
+
+/// The payment channel contract. Its version is `1` in the contract and the official code. The
+/// written spec says `7`, which is wrong.
+pub fn Domain.channels(chain_id: u64, contract: antseed.eth.Address) -> Domain { Domain.new("AntseedChannels", "1", chain_id, contract) }
+pub fn Domain.deposits(chain_id: u64, contract: antseed.eth.Address) -> Domain { Domain.new("AntseedDeposits", "1", chain_id, contract) }
+pub fn Domain.free_usage(chain_id: u64, contract: antseed.eth.Address) -> Domain { Domain.new("AntseedFreeUsage", "1", chain_id, contract) }
+pub fn Domain.usdc(chain_id: u64, contract: antseed.eth.Address) -> Domain { Domain.new("USD Coin", "2", chain_id, contract) }
+
+priv fn digest(d: Domain, fields: std.bytes.Bytes) -> [u8; 32] {
+    let hash = std.crypto.keccak256(fields.view_of())
+    let b = std.bytes.Bytes.with_capacity(66)
+    b.push_byte(0x19u8)
+    b.push_byte(0x01u8)
+    b.push_bytes(d.separator[0..32])
+    b.push_bytes(hash[0..32])
+    std.crypto.keccak256(b.view_of())
+}
+
+priv fn fields_of(type_text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(7 * antseed.abi.WORD)
+    antseed.abi.put_bytes32(mut b, antseed.abi.text_hash(type_text))
+    b
+}
+
+/// Authorises the seller to collect up to `cumulative` in total from the channel.
+pub fn Domain.spending_auth(d: Domain, channel: [u8; 32], cumulative: u64, metadata_hash: [u8; 32]) -> [u8; 32] {
+    let b = fields_of("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)")
+    antseed.abi.put_bytes32(mut b, channel)
+    antseed.abi.put_u64(mut b, cumulative)
+    antseed.abi.put_bytes32(mut b, metadata_hash)
+    digest(d, b)
+}
+
+/// Authorises the seller to lock `max_amount` of the buyer's deposit for the channel.
+pub fn Domain.reserve_auth(d: Domain, channel: [u8; 32], max_amount: u64, deadline: u64) -> [u8; 32] {
+    let b = fields_of("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)")
+    antseed.abi.put_bytes32(mut b, channel)
+    antseed.abi.put_u64(mut b, max_amount)
+    antseed.abi.put_u64(mut b, deadline)
+    digest(d, b)
+}
+
+pub fn Domain.set_operator(d: Domain, operator: antseed.eth.Address, nonce: u64) -> [u8; 32] {
+    let b = fields_of("SetOperator(address operator,uint256 nonce)")
+    antseed.abi.put_address(mut b, operator)
+    antseed.abi.put_u64(mut b, nonce)
+    digest(d, b)
+}
+
+pub fn Domain.free_usage_open(d: Domain, channel: [u8; 32], deadline: u64) -> [u8; 32] {
+    let b = fields_of("FreeUsageOpen(bytes32 channelId,uint256 deadline)")
+    antseed.abi.put_bytes32(mut b, channel)
+    antseed.abi.put_u64(mut b, deadline)
+    digest(d, b)
+}
+
+pub fn Domain.free_usage_auth(d: Domain, channel: [u8; 32], sequence: u64, metadata_hash: [u8; 32], deadline: u64) -> [u8; 32] {
+    let b = fields_of("FreeUsageAuth(bytes32 channelId,uint256 sequence,bytes32 metadataHash,uint256 deadline)")
+    antseed.abi.put_bytes32(mut b, channel)
+    antseed.abi.put_u64(mut b, sequence)
+    antseed.abi.put_bytes32(mut b, metadata_hash)
+    antseed.abi.put_u64(mut b, deadline)
+    digest(d, b)
+}
+
+/// `keccak256(abi.encode(buyer, seller, salt))`, as the channel contract computes it.
+pub fn channel_id(buyer: antseed.eth.Address, seller: antseed.eth.Address, salt: [u8; 32]) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(3 * antseed.abi.WORD)
+    antseed.abi.put_address(mut b, buyer)
+    antseed.abi.put_address(mut b, seller)
+    antseed.abi.put_bytes32(mut b, salt)
+    std.crypto.keccak256(b.view_of())
+}
+
+/// The id of a free-usage channel. Its prefix keeps it different from every paid channel.
+pub fn free_usage_channel_id(buyer: antseed.eth.Address, seller: antseed.eth.Address, salt: [u8; 32]) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(4 * antseed.abi.WORD)
+    antseed.abi.put_bytes32(mut b, antseed.abi.text_hash("ANTSEED_FREE_USAGE_CHANNEL"))
+    antseed.abi.put_address(mut b, buyer)
+    antseed.abi.put_address(mut b, seller)
+    antseed.abi.put_bytes32(mut b, salt)
+    std.crypto.keccak256(b.view_of())
+}

@@ -1,0 +1,11 @@
+# build output
+/build/
+.blood/
+/dist/
+.DS_Store
+# Node packages the vector generator and live tests borrow from upstream
+node_modules/
+# never commit keys or local state
+*.key
+.env
+/state/

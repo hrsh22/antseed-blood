@@ -1,0 +1,145 @@
+/// Compares the encrypted handshake with the official Antseed code, and tries to break it.
+namespace antseed.handshake_tests
+
+priv struct Case {
+    now: u64,
+    seller: antseed.eth.Address,
+    ack: str,
+}
+
+priv fn case_of(row: std.json.DocNode) -> Case fails { antseed.eth.Error } {
+    Case {
+        now: antseed.testkit.num(row, "ackTs") + 5,
+        seller: antseed.eth.Address.parse(antseed.testkit.text(row, "seller"))?,
+        ack: antseed.testkit.text(row, "ack"),
+    }
+}
+
+priv fn intro_of(row: std.json.DocNode, id: antseed.eth.Identity) -> antseed.handshake.Intro needs { secp.Native } fails { antseed.eth.Error, secp.Error } {
+    let list = antseed.testkit.node(row, "capabilities")
+    let caps: Vec<str> = Vec.new()
+    for k in 0..list.len() { caps.push(antseed.testkit.row(list, k).as_str() ?? "") }
+    let secret = antseed.testkit.hex32(row, "ephemeral")?
+    antseed.handshake.Intro.build(id, caps, antseed.testkit.num(row, "ts"), antseed.testkit.text(row, "nonce"), mut secret)?
+}
+
+test "the intro line, the keys, and every encrypted message match" {
+    provide { secp.Native, std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "handshakes")
+        assert rows.len() == 4
+        for i in 0..rows.len() {
+            let row = antseed.testkit.row(rows, i)
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            let c = case_of(row)?
+            let intro = intro_of(row, id)?
+            assert intro.line == antseed.testkit.text(row, "intro")
+            let keys = intro.accept(id, c.seller, c.ack, c.now)?
+            assert std.enc.hex_32(keys.binding) == antseed.testkit.text(row, "binding")
+
+            let (sealer, opener) = keys.split()?
+            defer sealer.close()
+            defer opener.close()
+            let messages = antseed.testkit.node(row, "messages")
+            let wire = std.bytes.Bytes.new()
+            for k in 0..messages.len() {
+                let plain = antseed.eth.hex_bytes(antseed.testkit.row(messages, k).as_str() ?? "")?
+                let out: Vec<u8> = Vec.new()
+                sealer.seal_into(plain.view_of(), mut out)?
+                assert std.enc.hex_str(out.view_of()) == (antseed.testkit.row(antseed.testkit.node(row, "sent"), k).as_str() ?? "")
+                wire.push_bytes(antseed.eth.hex_bytes(antseed.testkit.row(antseed.testkit.node(row, "received"), k).as_str() ?? "")?.view_of())
+            }
+            // The seller's messages, arriving 37 bytes at a time.
+            let plain: Vec<u8> = Vec.new()
+            let seen: u64 = 0
+            let at: u64 = 0
+            while at < wire.len() {
+                let end = std.num.min(at + 37, wire.len())
+                opener.feed(wire.view_range(at, end))
+                at = end
+                while opener.next_into(mut plain)? {
+                    assert std.enc.hex_str(plain.view_of()) == (antseed.testkit.row(messages, seen).as_str() ?? "")
+                    seen = seen + 1
+                }
+            }
+            assert seen == messages.len()
+        }
+    }
+}
+
+test "a changed, replayed or reordered message is refused" {
+    provide { secp.Native, std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let doc = antseed.testkit.answers()?
+        let row = antseed.testkit.row(antseed.testkit.node(doc.root(), "handshakes"), 1)
+        let received = antseed.testkit.node(row, "received")
+        let first = antseed.eth.hex_bytes(antseed.testkit.row(received, 1).as_str() ?? "")?
+        let good = antseed.eth.hex_bytes(antseed.testkit.row(received, 0).as_str() ?? "")?
+        let flipped = good.clone()
+        let last = flipped.len() - 1
+        flipped[last] = flipped[last] ^ 1u8
+        let twice = good.clone()
+        for b in good { twice.push(b) }
+        for (bytes, accepted) in [(flipped, 0u64), (first, 0u64), (twice, 1u64)] {
+            let id = antseed.testkit.identity(row)?
+            defer id.close()
+            let c = case_of(row)?
+            let keys = intro_of(row, id)?.accept(id, c.seller, c.ack, c.now)?
+            let (sealer, opener) = keys.split()?
+            defer sealer.close()
+            defer opener.close()
+            opener.feed(bytes.view_of())
+            let plain: Vec<u8> = Vec.new()
+            let count: u64 = 0
+            let refused = false
+            while !refused {
+                let got: Result<bool, antseed.secure.Error> = try { opener.next_into(mut plain)? }
+                match got {
+                    .Ok(true) => { count = count + 1 }
+                    .Ok(false) => { break }
+                    .Err(e) => { assert e == .BadTag; refused = true }
+                }
+            }
+            assert refused && count == accepted
+        }
+    }
+}
+
+priv fn outcome(row: std.json.DocNode, seller: antseed.eth.Address, ack: str, now: u64) -> str needs { secp.Native, std.sys.Random } fails { antseed.eth.Error, secp.Error, std.os.Errno } {
+    let id = antseed.testkit.identity(row)?
+    defer id.close()
+    let intro = intro_of(row, id)?
+    try {
+        let keys = intro.accept(id, seller, ack, now)?
+        keys.close()
+        "accepted"
+    } catch {
+        antseed.handshake.Error.Refused { reason } => "refused: $reason",
+        antseed.handshake.Error.Invalid { why } => why.clone(),
+    }
+}
+
+test "answers that are late, forged, refused or from someone else are not accepted" {
+    provide { secp.Native, std.sys.Random.Live } {
+        let doc = antseed.testkit.answers()?
+        let rows = antseed.testkit.node(doc.root(), "handshakes")
+        let row = antseed.testkit.row(rows, 1)
+        let c = case_of(row)?
+        let other = case_of(antseed.testkit.row(rows, 2))?
+        assert outcome(row, c.seller, c.ack, c.now)? == "accepted"
+        assert outcome(row, c.seller, c.ack, c.now + 30_000)? == "the clocks are more than 30 seconds apart"
+        assert outcome(row, c.seller, c.ack, c.now - 30_010)? == "the clocks are more than 30 seconds apart"
+        assert outcome(row, other.seller, c.ack, c.now)? == "answered by a different peer"
+        // A valid answer, but made for another connection: its signature covers another nonce.
+        let (reused, _) = (other.ack, ())
+        assert outcome(row, other.seller, reused, other.now)? == "bad signature"
+        // The attacker swaps in their own key.
+        let key = antseed.testkit.text(antseed.testkit.row(rows, 0), "ephemeral")
+        let doc_ack = std.json.Doc.parse(c.ack)?
+        let theirs = antseed.testkit.text(doc_ack.root(), "pub")
+        assert outcome(row, c.seller, std.text.replace(c.ack, theirs, key), c.now)? == "bad signature"
+        assert outcome(row, c.seller, "{\"type\":\"refused\",\"reason\":\"full\"}", c.now)? == "refused: full"
+        assert outcome(row, c.seller, "{\"type\":\"hello\"}", c.now)? == "the seller did not agree to encrypt"
+        assert outcome(row, c.seller, "HTTP/1.1 400 Bad Request", c.now)? == "the answer is not a JSON object"
+    }
+}

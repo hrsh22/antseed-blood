@@ -1,0 +1,14 @@
+/// Both ends of an encrypted connection, for tests. It shares a namespace with the code it tests
+/// because only that namespace may build [[Keys]].
+namespace antseed.secure
+
+/// Keys for the dialing side, and the matching ones for the other side.
+pub fn test_pair() -> (Keys, Keys) {
+    let a: [u8; 32] = [1u8; 32]
+    let b: [u8; 32] = [2u8; 32]
+    let (a2, b2) = (a, b)
+    let binding: [u8; 32] = [3u8; 32]
+    let ours = Keys { send: std.crypto.Secret.from_mut<[u8; 32]>(mut a), recv: std.crypto.Secret.from_mut<[u8; 32]>(mut b), binding }
+    let theirs = Keys { send: std.crypto.Secret.from_mut<[u8; 32]>(mut b2), recv: std.crypto.Secret.from_mut<[u8; 32]>(mut a2), binding }
+    (ours, theirs)
+}

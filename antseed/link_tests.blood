@@ -1,0 +1,145 @@
+/// Runs both ends of a connection in memory.
+namespace antseed.link_tests
+
+/// A buyer's and a seller's end of the same connection.
+priv fn links() -> (antseed.link.Link, antseed.link.Link) fails { crypto.Error } {
+    let (ours, theirs) = antseed.secure.test_pair()
+    let buyer = {
+        errdefer theirs.close()
+        antseed.link.Link.new(ours)?
+    }
+    errdefer buyer.close()
+    let seller = antseed.link.Link.new(theirs)?
+    (buyer, seller)
+}
+
+/// Moves everything one side has queued to the other.
+priv fn deliver(mut from: antseed.link.Link, mut to: antseed.link.Link) {
+    to.feed(from.out.view_of())
+    from.out.clear()
+}
+
+/// Every event that is ready, as short text.
+priv fn events(mut l: antseed.link.Link) -> Vec<str> needs { crypto.Crypto } fails { antseed.link.Error } {
+    let seen: Vec<str> = Vec.new()
+    while l.next()? is .Some(event) {
+        seen.push(match event {
+            .Response { response, streaming } => "response ${response.status} $streaming",
+            .Chunk { chunk } => "chunk ${chunk.data.len()} ${chunk.done}",
+            .Failed { response } => "failed ${response.status}",
+            .Payment { kind, payload } => "payment $kind ${payload.len()}",
+            .Bye => "bye",
+        })
+    }
+    seen
+}
+
+priv fn problem(mut l: antseed.link.Link) -> Option<antseed.link.Error> needs { crypto.Crypto } {
+    let got: Result<Vec<str>, antseed.link.Error> = try { events(mut l)? }
+    match move got { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn late(mut l: antseed.link.Link, now: u64) -> bool needs { crypto.Crypto } {
+    let got: Result<(), antseed.link.Error> = try { l.tick(now)? }
+    got is .Err(.Dead)
+}
+
+test "answers, chunks, errors, payments and unknown types arrive in order" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let (buyer, seller) = links()?
+        defer buyer.close()
+        defer seller.close()
+        let start = antseed.httpmsg.Response {
+            id: "r", status: 200u16, body: Vec.new(),
+            headers: [antseed.httpmsg.Header { name: "X-Antseed-Streaming", value: "1" }].to_vec(),
+        }
+        let broken = antseed.httpmsg.Response { id: "r", status: 502u16, headers: Vec.new(), body: Vec.new() }
+        seller.send(antseed.frame.HTTP_RESPONSE, start.encode()?.view_of())?
+        seller.send(antseed.frame.HTTP_RESPONSE_CHUNK, antseed.httpmsg.encode_chunk("r", false, b"abc")?.view_of())?
+        seller.send(0x77u8, b"from a newer version")?
+        seller.send(antseed.frame.PAYMENT_REQUIRED, b"{}")?
+        seller.send(antseed.frame.HTTP_RESPONSE_END, antseed.httpmsg.encode_chunk("r", true, b"")?.view_of())?
+        seller.send(antseed.frame.HTTP_RESPONSE_ERROR, broken.encode()?.view_of())?
+        seller.send(antseed.frame.DISCONNECT, b"")?
+        deliver(mut seller, mut buyer)
+        assert events(mut buyer)? == ["response 200 true", "chunk 3 false", "payment 86 2", "chunk 0 true", "failed 502", "bye"].map { s => s.clone() }
+    }
+}
+
+test "pings are answered, and a silent seller is given up on" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let (buyer, seller) = links()?
+        defer buyer.close()
+        defer seller.close()
+        // A seller that answers keeps the connection open for as long as it likes.
+        for second in 0..200 {
+            assert !late(mut buyer, 1_000_000 + second * 1_000)
+            deliver(mut buyer, mut seller)
+            assert events(mut seller)?.is_empty()
+            deliver(mut seller, mut buyer)
+            assert events(mut buyer)?.is_empty()
+        }
+        // Then it goes quiet. Three pings in a row get no answer: 15 + 15 + 5 seconds, at most one
+        // ping interval after its last one.
+        let gave_up: u64 = 0
+        for second in 200..300 {
+            if late(mut buyer, 1_000_000 + second * 1_000) { gave_up = second; break }
+            buyer.out.clear()
+        }
+        assert gave_up >= 230 && gave_up <= 250
+    }
+}
+
+test "a large request is split into chunks the seller can join" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let (a, b) = antseed.secure.test_pair()
+        let buyer = {
+            errdefer b.close()
+            antseed.link.Link.new(a)?
+        }
+        defer buyer.close()
+        let (sealer, opener) = b.split()?
+        defer sealer.close()
+        defer opener.close()
+        let body: Vec<u8> = Vec.new()
+        for i in 0..250_000 { body.push((i % 251).to_u8()) }
+        buyer.request(antseed.httpmsg.Request { id: "big", method: "POST", path: "/", headers: Vec.new(), body: body.clone() })?
+        opener.feed(buyer.out.view_of())
+        let frames = antseed.frame.Decoder.new()
+        let plain: Vec<u8> = Vec.new()
+        while opener.next_into(mut plain)? { frames.feed(plain.view_of()) }
+
+        let .Some(first) = frames.next()? else { assert false; return }
+        let head = antseed.httpmsg.Request.decode(first.payload.view_of())?
+        assert first.kind == antseed.frame.HTTP_REQUEST && head.body.is_empty()
+        assert antseed.httpmsg.header(head.headers, antseed.httpmsg.UPLOAD_HEADER) == .Some("chunked")
+        let joined: Vec<u8> = Vec.new()
+        let ended = false
+        while frames.next()? is .Some(f) {
+            assert !ended
+            ended = f.kind == antseed.frame.HTTP_REQUEST_END
+            let piece = antseed.httpmsg.Chunk.decode(f.payload.view_of())?
+            assert piece.done == ended && piece.data.len() <= antseed.httpmsg.UPLOAD_CHUNK
+            joined.append_copy(piece.data)
+        }
+        assert ended && joined == body
+    }
+}
+
+test "garbage and broken messages end the connection" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let (buyer, seller) = links()?
+        defer buyer.close()
+        defer seller.close()
+        // Correctly encrypted, but not a valid response inside.
+        seller.send(antseed.frame.HTTP_RESPONSE, b"\x00\x09short")?
+        deliver(mut seller, mut buyer)
+        assert problem(mut buyer) is .Some(.Broken { .. })
+        // Not encrypted at all.
+        let (other, unused) = links()?
+        defer other.close()
+        defer unused.close()
+        other.feed(b"HTTP/1.1 200 OK\r\n\r\n")
+        assert problem(mut other) is .Some(.Broken { .. })
+    }
+}

@@ -1,0 +1,51 @@
+/// Value types that Antseed writes as JSON strings: amounts as decimal digits, and 32-byte values
+/// as `0x` hex.
+namespace antseed.wire
+
+priv fn refused(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, expected: expected.clone(), found: std.json.Token.Str }
+}
+
+/// A whole number sent as decimal digits in a string: USDC base units, or a token count.
+///
+/// A value above `u64` is refused. That is more USDC than exists.
+@derive(Copy, Eq, Ord)
+pub struct Amount { pub units: u64 }
+
+impl std.Show for Amount {
+    fn show(a: Amount, mut s: str) { s.push("${a.units}") }
+}
+
+impl std.Json for Amount {
+    fn to_json(x: Amount, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, "${x.units}") }
+    fn from_json(bytes: [u8], mut at: u64) -> Amount fails { std.json.Bad } { Amount.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Amount fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        if text.is_empty() { fail refused(start, "digits") }
+        for b in std.bytes.of_str(text) {
+            if !std.text.is_ascii_digit(b) { fail refused(start, "digits") }
+        }
+        Amount { units: std.num.parse_u64(text) catch { _ => fail refused(start, "an amount below 2^64") } }
+    }
+    fn absent() -> Amount fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "digits", found: std.json.Token.Missing } }
+}
+
+/// 32 bytes, such as a channel id or a hash.
+@derive(Copy, Eq)
+pub struct Word { pub bytes: [u8; 32] }
+
+impl std.Show for Word {
+    fn show(w: Word, mut s: str) { s.push(antseed.eth.hex_0x(w.bytes[0..32])) }
+}
+
+impl std.Json for Word {
+    fn to_json(x: Word, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, antseed.eth.hex_0x(x.bytes[0..32])) }
+    fn from_json(bytes: [u8], mut at: u64) -> Word fails { std.json.Bad } { Word.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Word fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Word { bytes: antseed.eth.hex_32(text) catch { _ => fail refused(start, "32 bytes of hex") } }
+    }
+    fn absent() -> Word fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "32 bytes of hex", found: std.json.Token.Missing } }
+}

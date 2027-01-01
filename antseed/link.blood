@@ -1,0 +1,165 @@
+/// An open, encrypted connection to one seller. It does no I/O: bytes go in with [[Link.feed]], and
+/// what has to be sent collects in `out`. That keeps it testable without a network.
+namespace antseed.link
+
+priv const PING_EVERY_MS: u64 = 15_000
+priv const PONG_WITHIN_MS: u64 = 5_000
+priv const MAX_MISSED_PONGS: u64 = 3
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The seller broke the protocol, or someone changed the bytes. Close the connection.
+    Broken { why: str },
+    /// The seller stopped answering.
+    Dead,
+}
+
+/// What a seller sent.
+pub enum Event {
+    /// The whole answer, or the start of one that streams.
+    Response { response: antseed.httpmsg.Response, streaming: bool },
+    /// More of a streamed answer. `done` marks the last piece.
+    Chunk { chunk: antseed.httpmsg.Chunk },
+    /// The seller could not serve this request.
+    Failed { response: antseed.httpmsg.Response },
+    /// A payment message, still encoded. `kind` is its frame type.
+    Payment { kind: u8, payload: Vec<u8> },
+    /// The seller is closing the connection.
+    Bye,
+}
+
+pub linear struct Link {
+    priv sealer: antseed.secure.Sealer,
+    priv opener: antseed.secure.Opener,
+    priv frames: antseed.frame.Decoder,
+    priv plain: Vec<u8>,
+    priv last_id: u32,
+    priv received: u64,
+    priv received_at_check: u64,
+    priv pinged_at: Option<u64>,
+    priv awaiting_pong: bool,
+    priv missed: u64,
+    /// Encrypted bytes to send. Remove what was sent.
+    pub out: std.bytes.Bytes,
+}
+
+pub fn Link.new(move keys: antseed.secure.Keys) -> Link fails { crypto.Error } {
+    let (sealer, opener) = keys.split()?
+    Link {
+        sealer, opener,
+        frames: antseed.frame.Decoder.new(), plain: Vec.new(),
+        last_id: 0u32, received: 0, received_at_check: 0, pinged_at: .None, awaiting_pong: false, missed: 0,
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Link.close(move l: Link) {
+    let Link { sealer, opener, .. } = l
+    sealer.close()
+    opener.close()
+}
+
+/// Queues one message.
+pub fn Link.send(mut l: Link, kind: u8, payload: [u8]) needs { crypto.Crypto } fails { Error } {
+    l.last_id = if l.last_id == std.u32.MAX { 1u32 } else { l.last_id + 1u32 }
+    let frame = std.bytes.Bytes.new()
+    antseed.frame.encode_into(mut frame, kind, l.last_id, payload) catch { e => fail Error.Broken { why: "$e" } }
+    let sealed: Vec<u8> = Vec.new()
+    l.sealer.seal_into(frame.view_of(), mut sealed) catch { _ => fail Error.Broken { why: "could not encrypt" } }
+    l.out.push_bytes(sealed.view_of())
+}
+
+/// Queues a request. A large body is split into chunks, as sellers expect.
+pub fn Link.request(mut l: Link, r: antseed.httpmsg.Request) needs { crypto.Crypto } fails { Error, antseed.httpmsg.Error } {
+    if r.body.len() <= antseed.httpmsg.UPLOAD_THRESHOLD {
+        let whole = r.encode()?
+        l.send(antseed.frame.HTTP_REQUEST, whole.view_of())?
+        return
+    }
+    let headers = r.headers.clone()
+    headers.push(antseed.httpmsg.Header { name: antseed.httpmsg.UPLOAD_HEADER, value: "chunked" })
+    let head = antseed.httpmsg.Request { id: r.id.clone(), method: r.method.clone(), path: r.path.clone(), headers, body: Vec.new() }.encode()?
+    l.send(antseed.frame.HTTP_REQUEST, head.view_of())?
+    let at: u64 = 0
+    while at < r.body.len() {
+        let end = std.num.min(at + antseed.httpmsg.UPLOAD_CHUNK, r.body.len())
+        let last = end == r.body.len()
+        let piece = antseed.httpmsg.encode_chunk(r.id, last, r.body.view_of()[at..end])?
+        l.send(if last { antseed.frame.HTTP_REQUEST_END } else { antseed.frame.HTTP_REQUEST_CHUNK }, piece.view_of())?
+        at = end
+    }
+}
+
+/// Adds bytes read from the connection.
+pub fn Link.feed(mut l: Link, bytes: [u8]) {
+    l.received = l.received + bytes.len
+    l.opener.feed(bytes)
+}
+
+/// The next thing the seller sent, or `.None` until more bytes arrive. Answers pings on its own.
+pub fn Link.next(mut l: Link) -> Option<Event> needs { crypto.Crypto } fails { Error } {
+    while true {
+        let next = l.frames.next() catch { e => fail Error.Broken { why: "$e" } }
+        if next is .Some(frame) {
+            let event = l.read(frame)?
+            if event.is_some() { return event }
+            continue
+        }
+        let more = l.opener.next_into(mut l.plain) catch { e => fail Error.Broken { why: "$e" } }
+        if !more { return .None }
+        l.frames.feed(l.plain.view_of())
+    }
+    .None
+}
+
+priv fn bad(e: antseed.httpmsg.Error) -> Error { Error.Broken { why: "$e" } }
+
+priv fn Link.read(mut l: Link, f: antseed.frame.Frame) -> Option<Event> needs { crypto.Crypto } fails { Error } {
+    let kind = f.kind
+    if kind == antseed.frame.PING {
+        l.send(antseed.frame.PONG, f.payload.view_of())?
+        return .None
+    }
+    if kind == antseed.frame.PONG {
+        l.awaiting_pong = false
+        l.missed = 0
+        l.received_at_check = l.received
+        return .None
+    }
+    if kind == antseed.frame.HTTP_RESPONSE || kind == antseed.frame.HTTP_RESPONSE_ERROR {
+        let response = antseed.httpmsg.Response.decode(f.payload.view_of()) catch { e => fail bad(e) }
+        if kind == antseed.frame.HTTP_RESPONSE_ERROR { return .Some(.Failed { response }) }
+        let streaming = antseed.httpmsg.header(response.headers, antseed.httpmsg.STREAMING_HEADER) is .Some(v) && v == "1"
+        return .Some(.Response { response, streaming })
+    }
+    if kind == antseed.frame.HTTP_RESPONSE_CHUNK || kind == antseed.frame.HTTP_RESPONSE_END {
+        let chunk = antseed.httpmsg.Chunk.decode(f.payload.view_of()) catch { e => fail bad(e) }
+        chunk.done = kind == antseed.frame.HTTP_RESPONSE_END
+        return .Some(.Chunk { chunk })
+    }
+    if kind >= 0x50u8 && kind <= 0x5Fu8 { return .Some(.Payment { kind, payload: f.payload.clone() }) }
+    if kind == antseed.frame.DISCONNECT { return .Some(.Bye) }
+    // Types added by newer versions are skipped, as the official code does.
+    .None
+}
+
+/// Keeps the connection alive. Call it about once a second.
+///
+/// A late pong doesn't count as missed while the seller is still sending, because the pong waits
+/// behind everything sent before it.
+pub fn Link.tick(mut l: Link, now_ms: u64) needs { crypto.Crypto } fails { Error } {
+    let last = l.pinged_at ?? 0
+    if l.awaiting_pong && now_ms >= last + PONG_WITHIN_MS {
+        l.awaiting_pong = false
+        if l.received == l.received_at_check { l.missed = l.missed + 1 }
+        l.received_at_check = l.received
+        if l.missed >= MAX_MISSED_PONGS { fail .Dead }
+    }
+    if l.pinged_at is .None || now_ms >= last + PING_EVERY_MS {
+        let stamp = std.bytes.Bytes.new()
+        stamp.push_u64_be(now_ms)
+        l.send(antseed.frame.PING, stamp.view_of())?
+        l.pinged_at = .Some(now_ms)
+        l.awaiting_pong = true
+    }
+}

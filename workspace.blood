@@ -1,0 +1,5 @@
+/// antseed-blood: an unofficial Antseed buyer written in Blood.
+Workspace {
+    members: ["antseed", "secp"]
+    toolchain: "0.0.30"
+}

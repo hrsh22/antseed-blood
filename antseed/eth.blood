@@ -1,0 +1,175 @@
+/// Ethereum identity: addresses, keys, and EIP-191 "personal" signatures.
+///
+/// Matches Antseed's `packages/protocol/src/signing.ts`.
+namespace antseed.eth
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Text that should be hex is not, or has the wrong length.
+    BadHex,
+    /// The signature is malformed, or its `s` is not in the low half of the curve order.
+    BadSignature,
+}
+
+// --- hex ---
+
+/// Decodes hex of exactly `out.len` bytes. A leading `0x` is accepted.
+pub fn hex_into(text: str, mut out: [u8]) fails { Error } {
+    let from: u64 = if text.starts_with("0x") { 2 } else { 0 }
+    if text.len - from != out.len * 2 { fail .BadHex }
+    let n = std.enc.hex_decode(text[from..text.len], mut out) catch { _ => fail Error.BadHex }
+    if n != out.len { fail .BadHex }
+}
+
+/// Decodes hex of any even length. A leading `0x` is accepted.
+pub fn hex_bytes(text: str) -> Vec<u8> fails { Error } {
+    let from: u64 = if text.starts_with("0x") { 2 } else { 0 }
+    std.enc.hex_decode_vec(text[from..text.len]) catch { _ => fail Error.BadHex }
+}
+
+pub fn hex_32(text: str) -> [u8; 32] fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    hex_into(text, mut out[0..32])?
+    out
+}
+
+/// Lowercase hex with a leading `0x`.
+pub fn hex_0x(bytes: [u8]) -> str { "0x${std.enc.hex_str(bytes)}" }
+
+// --- addresses ---
+
+@derive(Copy, Eq)
+pub struct Address { pub bytes: [u8; 20] }
+
+/// Reads an address, or a peer id, which is an address without the `0x`. Case is ignored.
+pub fn Address.parse(text: str) -> Address fails { Error } {
+    let bytes: [u8; 20] = [0u8; 20]
+    hex_into(text, mut bytes[0..20])?
+    Address { bytes }
+}
+
+/// The address of a public key given as `X || Y`.
+pub fn Address.from_public_key(xy: [u8; 64]) -> Address {
+    let hash = std.crypto.keccak256(xy[0..64])
+    let bytes: [u8; 20] = [0u8; 20]
+    for i in 0..20 { bytes[i] = hash[i + 12] }
+    Address { bytes }
+}
+
+/// Lowercase, with `0x`.
+pub fn Address.to_hex(a: Address) -> str { hex_0x(a.bytes[0..20]) }
+
+/// Antseed's peer id: the address in lowercase hex, without `0x`.
+pub fn Address.peer_id(a: Address) -> str { std.enc.hex_str(a.bytes[0..20]) }
+
+// --- signatures ---
+
+/// The digest EIP-191 wallets sign for `message`.
+pub fn personal_digest(message: [u8]) -> [u8; 32] {
+    let h = std.crypto.Keccak256.new()
+    let prefix = std.bytes.of_str("\u{19}Ethereum Signed Message:\n${message.len}")
+    h.update(prefix.view_of())
+    h.update(message)
+    h.finish()
+}
+
+/// Prefix for signed text, so a signature made for one purpose can't be replayed for another.
+priv const TEXT_DOMAIN: str = "antseed-msg-v1:"
+/// Prefix for signed binary data.
+priv const DATA_DOMAIN: str = "antseed-data-v1:"
+
+priv fn tagged_digest(domain: str, body: [u8]) -> [u8; 32] {
+    let tagged = std.bytes.Bytes.with_capacity(domain.len + body.len)
+    tagged.push_str(domain)
+    tagged.push_bytes(body)
+    personal_digest(tagged.view_of())
+}
+
+/// The digest signed by [[Identity.sign_text]].
+pub fn text_digest(message: str) -> [u8; 32] {
+    let body = std.bytes.of_str(message)
+    tagged_digest(TEXT_DOMAIN, body.view_of())
+}
+
+/// The digest signed by [[Identity.sign_data]].
+pub fn data_digest(data: [u8]) -> [u8; 32] { tagged_digest(DATA_DOMAIN, data) }
+
+/// The address that made the 65-byte signature `r || s || v` over `digest`.
+///
+/// Accepts the same signatures as `ethers`: `s` must be in the low half (below 2^255), and `v` may
+/// be 0/1, 27/28, or an EIP-155 value.
+pub fn recover_address(ctx: secp.Context, digest: [u8; 32], sig: [u8]) -> Address needs { secp.Native } fails { Error } {
+    if sig.len != 65 { fail .BadSignature }
+    if sig[32] >= 0x80u8 { fail .BadSignature }
+    let v = sig[64]
+    let recid: u8 = match v {
+        0u8 | 27u8 => 0u8,
+        1u8 | 28u8 => 1u8,
+        _ => if v % 2u8 == 1u8 { 0u8 } else { 1u8 },
+    }
+    let xy = ctx.recover(digest[0..32], sig[0..64], recid) catch { _ => fail Error.BadSignature }
+    Address.from_public_key(xy)
+}
+
+/// A wallet key that can sign, and its address. Release with [[Identity.close]], which wipes the key.
+pub linear struct Identity {
+    priv ctx: secp.Context,
+    priv secret: std.crypto.Secret<[u8; 32]>,
+    pub address: Address,
+}
+
+/// Takes a 32-byte secret key. The caller should wipe its own copy.
+pub fn Identity.open(mut secret: [u8; 32]) -> Identity needs { secp.Native, std.sys.Random } fails { secp.Error, std.os.Errno } {
+    let held = std.crypto.Secret.from_mut<[u8; 32]>(mut secret)
+    errdefer held.wipe()
+    let seed = std.sys.Random.bytes(32)?
+    let ctx = secp.Context.open(seed.view_of())?
+    errdefer ctx.close()
+    let xy = ctx.public_key(held.expose_bytes())?
+    Identity { ctx, secret: held, address: Address.from_public_key(xy) }
+}
+
+pub fn Identity.close(move id: Identity) needs { secp.Native } {
+    let Identity { ctx, secret, address } = id
+    let _ = address
+    ctx.close()
+    secret.wipe()
+}
+
+pub fn Identity.peer_id(id: Identity) -> str { id.address.peer_id() }
+
+/// Signs a digest. The result is `r || s || v`, with `v` 27 or 28.
+pub fn Identity.sign_digest(id: Identity, digest: [u8; 32]) -> [u8; 65] needs { secp.Native } fails { secp.Error } {
+    let sig = id.ctx.sign(id.secret.expose_bytes(), digest[0..32])?
+    let out: [u8; 65] = [0u8; 65]
+    for i in 0..64 { out[i] = sig.rs[i] }
+    out[64] = 27u8 + sig.recid
+    out
+}
+
+/// Signs text as Antseed peers do, giving 130 hex characters without `0x`.
+pub fn Identity.sign_text(id: Identity, message: str) -> str needs { secp.Native } fails { secp.Error } {
+    let sig = id.sign_digest(text_digest(message))?
+    std.enc.hex_str(sig[0..65])
+}
+
+/// Signs binary data as Antseed peers do.
+pub fn Identity.sign_data(id: Identity, data: [u8]) -> [u8; 65] needs { secp.Native } fails { secp.Error } {
+    id.sign_digest(data_digest(data))?
+}
+
+/// True when `sig_hex` is `signer`'s signature over the text `message`.
+pub fn Identity.verify_text(id: Identity, signer: Address, message: str, sig_hex: str) -> bool needs { secp.Native } {
+    let sig: [u8; 65] = [0u8; 65]
+    let got: Option<Address> = try {
+        hex_into(sig_hex, mut sig[0..65])?
+        recover_address(id.ctx, text_digest(message), sig[0..65])?
+    }
+    got is .Some(a) && a == signer
+}
+
+/// True when `sig` is `signer`'s signature over `data`.
+pub fn Identity.verify_data(id: Identity, signer: Address, data: [u8], sig: [u8]) -> bool needs { secp.Native } {
+    let got: Option<Address> = try { recover_address(id.ctx, data_digest(data), sig)? }
+    got is .Some(a) && a == signer
+}

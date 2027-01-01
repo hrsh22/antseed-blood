@@ -1,0 +1,85 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_TOOLCHAIN: local # use the compiler installed below, and don't look for another
+
+jobs:
+  check:
+    name: ${{ matrix.host }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x86_64
+            os: ubuntu-24.04
+            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+          - host: macos-arm64
+            os: macos-15
+            sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          TARBALL: blood-${{ env.BLOOD_VERSION }}-${{ matrix.host }}.tar.gz
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$TARBALL"
+          echo "$SHA256  $TARBALL" | shasum -a 256 -c -
+          mkdir blood
+          tar -xzf "$TARBALL" -C blood
+          bin=$(find "$PWD/blood" -maxdepth 2 -type f -name blood)
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" --version
+
+      - run: blood pkg fetch
+      - run: blood --frozen check
+      - run: blood --frozen test
+      - run: blood --frozen lint
+      - run: mkdir -p build && blood --frozen build antseed.main -o build/antseed
+
+      # The rest talks to a real official seller, which runs on this machine only.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: Antseed/antseed
+          ref: d85f9a167c20032c6d54d30214944abf1959b508 # 0.1.294
+          path: antseed-upstream
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: antseed-upstream/.nvmrc
+
+      - name: Build the official seller
+        working-directory: antseed-upstream
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --filter "@antseed/node..."
+          pnpm --filter "@antseed/node..." run build
+
+      - name: Test against the official seller
+        run: node tools/live.mjs antseed-upstream --slow
+
+      - name: Check that the official answers in the tests are up to date
+        run: |
+          node tools/vectors.mjs antseed-upstream
+          git diff --exit-code antseed/vectors_tests.blood

@@ -1,0 +1,39 @@
+/// Helpers for reading the official answers in `vectors_tests.blood`.
+namespace antseed.testkit
+
+/// Parses the official answers. Keep the result alive while reading rows from it.
+pub fn answers() -> std.json.Doc fails { std.json.Bad } {
+    let doc = std.json.Doc.new()
+    doc.parse_into(antseed.vectors.JSON)?
+    doc
+}
+
+pub fn node(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } {
+    let .Some(v) = n.get(key) else { assert false; return n }
+    v
+}
+
+pub fn row(n: std.json.DocNode, i: u64) -> std.json.DocNode from { n } {
+    let .Some(v) = n.at(i) else { assert false; return n }
+    v
+}
+
+pub fn text(n: std.json.DocNode, key: str) -> str {
+    let v = node(n, key)
+    assert v.is_str()
+    v.as_str() ?? ""
+}
+
+pub fn num(n: std.json.DocNode, key: str) -> u64 {
+    let v = node(n, key)
+    assert v.is_number()
+    v.as_u64() ?? 0
+}
+
+pub fn hex(n: std.json.DocNode, key: str) -> Vec<u8> fails { antseed.eth.Error } { antseed.eth.hex_bytes(text(n, key))? }
+pub fn hex32(n: std.json.DocNode, key: str) -> [u8; 32] fails { antseed.eth.Error } { antseed.eth.hex_32(text(n, key))? }
+
+pub fn identity(n: std.json.DocNode) -> antseed.eth.Identity needs { secp.Native, std.sys.Random } fails { antseed.eth.Error, secp.Error, std.os.Errno } {
+    let secret = hex32(n, "secret")?
+    antseed.eth.Identity.open(mut secret)?
+}

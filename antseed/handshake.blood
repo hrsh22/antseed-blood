@@ -1,0 +1,163 @@
+/// Opening an encrypted connection to a seller.
+///
+/// The buyer sends one JSON line that proves who it is and offers a one-time key. The seller answers
+/// with one line of its own. Everything after that is encrypted. Matches Antseed's
+/// `packages/node/src/p2p/connection-auth.ts` and the dialing half of `connection-manager.ts`.
+///
+/// There is no unencrypted mode here: a seller that can't encrypt is refused.
+namespace antseed.handshake
+
+/// Longest line either side accepts.
+pub const MAX_LINE: u64 = 8_192
+/// How far the two clocks may be apart.
+pub const MAX_SKEW_MS: u64 = 30_000
+priv const MAX_REASON: u64 = 256
+
+pub const CAP_RESPONSE_AUTH: str = "verification.response-auth.v1"
+pub const CAP_COOPERATIVE_CLOSE: str = "payments.cooperative-close.v1"
+pub const CAP_TCP_ENC: str = "transport.tcp-enc.v1"
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The seller said no, with its reason.
+    Refused { reason: str },
+    /// The answer can't be trusted. `why` is for the log.
+    Invalid { why: str },
+}
+
+@derive(std.Json)
+priv struct AuthPart {
+    @std.Json(rename: "peerId") peer_id: str,
+    ts: u64,
+    nonce: str,
+    sig: str,
+    v: u64,
+}
+
+@derive(std.Json)
+priv struct EncPart {
+    @std.Json(rename: "pub") key: str,
+    sig: str,
+}
+
+@derive(std.Json)
+priv struct IntroLine {
+    @std.Json(rename: "type") kind: str,
+    auth: AuthPart,
+    capabilities: Vec<str>,
+    enc: EncPart,
+}
+
+@derive(std.Json)
+priv struct AnyLine {
+    @std.Json(rename: "type") kind: str,
+    reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AckLine {
+    @std.Json(rename: "peerId") peer_id: str,
+    ts: u64,
+    nonce: str,
+    @std.Json(rename: "pub") key: str,
+    sig: str,
+}
+
+/// A connection attempt that waits for the seller's answer. Use it up with [[Intro.accept]], or drop
+/// it with [[Intro.close]].
+pub linear struct Intro {
+    priv secret: std.crypto.Secret<[u8; 32]>,
+    priv key: str,
+    priv nonce: str,
+    priv peer_id: str,
+    /// Send this, then a newline.
+    pub line: str,
+}
+
+/// Starts a handshake with fresh random values.
+pub fn Intro.create(id: antseed.eth.Identity, capabilities: Vec<str>, now_ms: u64) -> Intro needs { secp.Native, std.sys.Random } fails { secp.Error, std.os.Errno } {
+    let random = std.bytes.Bytes.from_vec(std.sys.Random.bytes(48)?)
+    let secret: [u8; 32] = [0u8; 32]
+    for i in 0..32 { secret[i] = random.byte(i) }
+    let nonce = std.enc.hex_str(random.view_range(32, 48))
+    random.zeroize()
+    Intro.build(id, capabilities, now_ms, nonce, mut secret)?
+}
+
+/// Builds the line from given values. Only tests should pick them: a repeated nonce or key is unsafe.
+pub fn Intro.build(id: antseed.eth.Identity, capabilities: Vec<str>, ts: u64, nonce: str, mut secret: [u8; 32]) -> Intro needs { secp.Native } fails { secp.Error } {
+    let public = std.crypto.x25519_public(secret)
+    let held = std.crypto.Secret.from_mut<[u8; 32]>(mut secret)
+    errdefer held.wipe()
+    let key = std.enc.hex_32(public)
+    let peer_id = id.peer_id()
+    // The signature covers the capabilities and the key, so nobody can strip them on the way.
+    let caps = std.json.encode(capabilities)
+    let sig = id.sign_text("intro|$peer_id|$ts|$nonce|caps=$caps|enc=$key")?
+    let key_sig = id.sign_text("enc-init|$peer_id|$ts|$nonce|$key")?
+    let line = std.json.encode(IntroLine {
+        kind: "intro",
+        auth: AuthPart { peer_id: peer_id.clone(), ts, nonce: nonce.clone(), sig, v: 2 },
+        capabilities: capabilities.clone(),
+        enc: EncPart { key: key.clone(), sig: key_sig },
+    })
+    Intro { secret: held, key, nonce: nonce.clone(), peer_id, line }
+}
+
+pub fn Intro.close(move i: Intro) {
+    let Intro { secret, key, nonce, peer_id, line } = i
+    let _ = (key, nonce, peer_id, line)
+    secret.wipe()
+}
+
+priv fn is_lower_hex(s: str, len: u64) -> bool {
+    if s.len != len { return false }
+    for b in std.bytes.of_str(s) {
+        if !(std.text.is_ascii_digit(b) || (b >= 0x61u8 && b <= 0x66u8)) { return false }
+    }
+    true
+}
+
+priv fn invalid(why: str) -> Error { Error.Invalid { why: why.clone() } }
+
+/// Checks the seller's answer and derives the connection's keys.
+///
+/// `seller` is who was dialed. An answer signed by anyone else is refused, so an attacker in the
+/// middle can't take the connection over.
+pub fn Intro.accept(move i: Intro, id: antseed.eth.Identity, seller: antseed.eth.Address, line: str, now_ms: u64) -> antseed.secure.Keys needs { secp.Native } fails { Error } {
+    defer i.close()
+    if line.len > MAX_LINE { fail invalid("the answer is too long") }
+    let any = std.json.decode<AnyLine>(line) catch { _ => fail invalid("the answer is not a JSON object") }
+    if any.kind == "refused" {
+        let reason = any.reason ?? "no reason given"
+        fail .Refused { reason: reason[0..reason.floor_char_boundary(std.num.min(reason.len, MAX_REASON))].clone() }
+    }
+    if any.kind != "enc-ack" { fail invalid("the seller did not agree to encrypt") }
+    let ack = std.json.decode<AckLine>(line) catch { bad => fail Error.Invalid { why: bad.format() } }
+
+    let claimed = antseed.eth.Address.parse(ack.peer_id) catch { _ => fail invalid("bad peer id") }
+    if claimed != seller { fail invalid("answered by a different peer") }
+    let apart = if now_ms > ack.ts { now_ms - ack.ts } else { ack.ts - now_ms }
+    if apart > MAX_SKEW_MS { fail invalid("the clocks are more than 30 seconds apart") }
+    if !is_lower_hex(ack.nonce, 32) { fail invalid("bad nonce") }
+    if !is_lower_hex(ack.key, 64) { fail invalid("bad key") }
+    if !is_lower_hex(ack.sig, 130) { fail invalid("bad signature format") }
+    // Signing our nonce proves the answer was made for this connection, not replayed.
+    let seller_id = seller.peer_id()
+    let signed = "enc-ack|$seller_id|${ack.ts}|${ack.nonce}|${ack.key}|${i.nonce}"
+    if !id.verify_text(seller, signed, ack.sig) { fail invalid("bad signature") }
+
+    let peer_key = antseed.eth.hex_32(ack.key) catch { _ => fail invalid("bad key") }
+    let secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut secret[0..32])
+    let held = i.secret.expose_bytes()
+    for k in 0..32 { secret[k] = held[k] }
+    antseed.secure.derive(secret, peer_key, antseed.secure.Transcript {
+        initiator: i.peer_id.clone(),
+        responder: seller_id,
+        initiator_nonce: i.nonce.clone(),
+        responder_nonce: ack.nonce.clone(),
+        initiator_key: i.key.clone(),
+        responder_key: ack.key.clone(),
+    }) catch { _ => fail invalid("the seller's key is unsafe") }
+}

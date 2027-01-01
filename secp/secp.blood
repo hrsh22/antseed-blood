@@ -1,0 +1,94 @@
+/// Recoverable ECDSA on secp256k1, as Ethereum uses it.
+///
+/// Signing is deterministic (RFC 6979, no extra entropy) and always gives the low-S form, which is
+/// what `ethers` produces, so signatures match byte for byte.
+namespace secp
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The library could not allocate a context.
+    ContextInit,
+    /// A key, digest, seed or signature had the wrong length.
+    InvalidLength,
+    /// The secret key is zero or not below the curve order.
+    InvalidSecretKey,
+    /// The signature does not parse, or its recovery id is not 0..=3.
+    InvalidSignature,
+    /// No public key matches the signature and digest.
+    RecoveryFailed,
+}
+
+/// A compact signature: `r || s`, and which of the possible public keys signed it.
+@derive(Eq)
+pub struct RecoverableSignature {
+    pub rs: [u8; 64],
+    pub recid: u8,
+}
+
+/// Opens a context. `seed32` is fresh randomness that blinds secret-key operations against side
+/// channels. It does not change any output.
+pub fn Context.open(seed32: [u8]) -> Context needs { Native } fails { Error } {
+    if seed32.len != 32 { fail .InvalidLength }
+    let .Some(ctx) = Native.context_create(CONTEXT_NONE) else { fail .ContextInit }
+    if Native.context_randomize(ctx, seed32) != 1i32 {
+        ctx.close()
+        fail .ContextInit
+    }
+    ctx
+}
+
+pub fn Context.close(move ctx: Context) needs { Native } {
+    Native.context_destroy(ctx)
+    let Context { raw } = ctx
+    let _ = raw
+}
+
+priv fn serialize_xy(ctx: Context, pubkey: [u8]) -> [u8; 64] needs { Native } {
+    let full: [u8; 65] = [0u8; 65]
+    let full_len: std.ffi.CSize = std.ffi.CSize.from_u64(65)
+    let rc = Native.ec_pubkey_serialize(ctx, mut full[0..65], mut full_len, pubkey, EC_UNCOMPRESSED)
+    assert rc == 1i32 && full_len.to_u64() == 65
+    let xy: [u8; 64] = [0u8; 64]
+    for i in 0..64 { xy[i] = full[i + 1] }
+    xy
+}
+
+/// The public key of `secret`, as `X || Y`.
+pub fn Context.public_key(ctx: Context, secret: [u8]) -> [u8; 64] needs { Native } fails { Error } {
+    if secret.len != 32 { fail .InvalidLength }
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ec_pubkey_create(ctx, mut raw[0..64], secret) != 1i32 { fail .InvalidSecretKey }
+    serialize_xy(ctx, raw[0..64])
+}
+
+/// True when `secret` is a usable key: 32 bytes, not zero, below the curve order.
+pub fn Context.is_valid_secret(ctx: Context, secret: [u8]) -> bool needs { Native } {
+    secret.len == 32 && Native.ec_seckey_verify(ctx, secret) == 1i32
+}
+
+/// Signs a 32-byte digest.
+pub fn Context.sign(ctx: Context, secret: [u8], digest: [u8]) -> RecoverableSignature needs { Native } fails { Error } {
+    if secret.len != 32 || digest.len != 32 { fail .InvalidLength }
+    let raw: [u8; 65] = [0u8; 65]
+    if Native.ecdsa_sign_recoverable(ctx, mut raw[0..65], digest, secret, .None, .None) != 1i32 {
+        fail .InvalidSecretKey
+    }
+    let rs: [u8; 64] = [0u8; 64]
+    let recid: i32 = 0i32
+    let rc = Native.ecdsa_recoverable_signature_serialize_compact(ctx, mut rs[0..64], mut recid, raw[0..65])
+    assert rc == 1i32 && recid >= 0i32 && recid <= 3i32
+    RecoverableSignature { rs, recid: recid.to_u8() }
+}
+
+/// The public key (`X || Y`) that made this signature over `digest`.
+pub fn Context.recover(ctx: Context, digest: [u8], rs: [u8], recid: u8) -> [u8; 64] needs { Native } fails { Error } {
+    if digest.len != 32 || rs.len != 64 { fail .InvalidLength }
+    if recid > 3u8 { fail .InvalidSignature }
+    let sig: [u8; 65] = [0u8; 65]
+    if Native.ecdsa_recoverable_signature_parse_compact(ctx, mut sig[0..65], rs, recid.to_i32()) != 1i32 {
+        fail .InvalidSignature
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    if Native.ecdsa_recover(ctx, mut raw[0..64], sig[0..65], digest) != 1i32 { fail .RecoveryFailed }
+    serialize_xy(ctx, raw[0..64])
+}

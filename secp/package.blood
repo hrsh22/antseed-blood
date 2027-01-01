@@ -1,0 +1,34 @@
+/// `secp`: signing and public key recovery on secp256k1, for Ethereum-style signatures.
+///
+/// Blood's own `secp256k1` package only verifies and recovers, and needs a system library. This one
+/// also signs, and compiles the vendored bitcoin-core sources, so nothing has to be installed.
+///
+/// Trust boundary: this links and runs native C from `vendor/secp256k1` (bitcoin-core v0.7.1).
+Package {
+    name: "secp"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "secp256k1_context_create",
+            "secp256k1_context_destroy",
+            "secp256k1_context_randomize",
+            "secp256k1_ec_seckey_verify",
+            "secp256k1_ec_pubkey_create",
+            "secp256k1_ec_pubkey_serialize",
+            "secp256k1_ecdsa_sign_recoverable",
+            "secp256k1_ecdsa_recoverable_signature_serialize_compact",
+            "secp256k1_ecdsa_recoverable_signature_parse_compact",
+            "secp256k1_ecdsa_recover",
+        ]
+        common: Link {
+            c_sources: [
+                "vendor/secp256k1/src/secp256k1.c",
+                "vendor/secp256k1/src/precomputed_ecmult.c",
+                "vendor/secp256k1/src/precomputed_ecmult_gen.c",
+            ]
+            include_dirs: ["vendor/secp256k1/include", "vendor/secp256k1/src"]
+            c_flags: ["-std=c99", "-O2", "-DENABLE_MODULE_RECOVERY=1", "-DSECP256K1_STATIC=1"]
+        }
+    }
+}
