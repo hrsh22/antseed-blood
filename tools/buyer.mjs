@@ -54,6 +54,10 @@ function checkBody(raw) {
   ];
   assert.deepEqual(read(migrated), read(original));
 }
+assert.equal(native.noRouting(json({ messages: [{ routing: 'nested' }] })), true);
+assert.equal(native.noRouting(json({ routing: null })), false);
+assert.equal(native.noRouting(Buffer.from('{"rout\\u0069ng":1}')), false);
+assert.equal(native.noRouting(Buffer.from('{"x":1} {}')), false);
 const first = { role: 'user', content: 'How does this work?\n"😀\\ok' };
 for (const field of ['messages', 'input']) {
   const messages = [{ role: 'system', content: 'text' }, first, { role: 'assistant', content: 'more' }];

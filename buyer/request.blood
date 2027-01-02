@@ -204,3 +204,20 @@ pub fn service(src: [u8], mut span: [u64]) -> u64 {
     span[1] = len
     1
 }
+
+/// The stock CLI parses the entire request just to check for a top-level
+/// routing object. Only skip that parse on a complete, unambiguous negative.
+priv fn absent(src: [u8]) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "routing") { return false }
+        p.skip_value()?
+    }
+    p.at_end()
+}
+
+@export("antseed_no_routing")
+pub fn no_routing(src: [u8]) -> bool {
+    absent(src) ?? false
+}

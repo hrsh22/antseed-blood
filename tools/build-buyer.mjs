@@ -18,6 +18,8 @@ function requests(source) {
   if (source.includes('function encodeRewrittenJsonBody(obj, headers)')) {
     source = replace(source, 'encodeRewrittenJsonBody(obj, headers)', 'encodeRewrittenJsonBody(original, obj, headers)', 5);
     source = replace(source, '= encodeRewrittenJsonBody(original, obj, headers)', '= encodeRewrittenJsonBody(body, obj, headers)', 4);
+    const parse = 'const obj = parseJsonObject(request.body);';
+    source = replace(source, parse, `if (request.body instanceof Uint8Array && noRouting(request.body)) return { kind: 'none' };\n    ${parse}`);
     source = replace(source, 'encodeRewrittenJsonBody(obj, request.headers)', 'encodeRewrittenJsonBody(request.body, obj, request.headers, true)');
   } else {
     // The local CLI already retains a parsed body. Transfer that exact value
@@ -36,7 +38,7 @@ function requests(source) {
         if (name !== null) return name.trim() || null;
     }
     ${parsed}`);
-  return "import { rewrite, serviceName } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
+  return "import { rewrite, serviceName, noRouting } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
     'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
 }
 

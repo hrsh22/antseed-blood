@@ -82,6 +82,18 @@ static napi_value rewrite(napi_env env, napi_callback_info info) {
     return n ? byte_view(env, buffer, n, capacity) : miss(env);
 }
 
+static napi_value noRouting(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg, result;
+    bytes src;
+    CHECK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    if (argc != 1 || !read_bytes(env, arg, &src)) return invalid(env);
+    bool absent = antseed_no_routing(src.data, src.len);
+    if (!absent && blood_last_trap_code()) return miss(env);
+    CHECK(napi_get_boolean(env, absent, &result));
+    return result;
+}
+
 static napi_value service(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value arg, result;
@@ -210,7 +222,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(delta), METHOD(event), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

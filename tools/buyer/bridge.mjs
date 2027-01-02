@@ -16,6 +16,7 @@ export function session(src, input, last) {
 }
 
 export const serviceName = native.service;
+export const noRouting = native.noRouting;
 
 // Node's UTF-8 conversion replaces unpaired surrogates. JSON.stringify
 // preserves them as escapes, so leave those particular strings to the CLI.
