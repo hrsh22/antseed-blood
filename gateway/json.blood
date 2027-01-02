@@ -7,18 +7,6 @@ namespace gateway.json
 /// The fields of an object: each name, and where its value is in the text.
 pub struct Fields { pub names: Vec<str>, priv from: Vec<u64>, priv to: Vec<u64> }
 
-priv fn skip(src: [u8], mut at: u64) -> bool {
-    let end = at
-    std.json.skip_value(src, mut end) catch { std.json.Bad { .. } => return false }
-    at = end
-    true
-}
-
-priv fn is_document(src: [u8]) -> bool {
-    let at = std.json.skip_ws(src, 0)
-    at < src.len && skip(src, mut at) && std.json.skip_ws(src, at) == src.len
-}
-
 /// A string's text. Broken UTF-8 turns into replacement characters, as in JavaScript.
 pub fn text(raw: [u8]) -> Option<str> {
     if raw.len == 0 || raw[0] != '"' { return .None }
@@ -41,20 +29,27 @@ pub fn number(raw: [u8]) -> Option<f64> {
 
 /// The fields of the object `src` is. `.None` when it's anything else, or not JSON.
 pub fn fields(src: [u8]) -> Option<Fields> {
-    if !is_document(src) { return .None }
+    // Validate each value once as we record its span. Count the outer
+    // object toward the same nesting limit as a full document scan.
     let at = std.json.skip_ws(src, 0)
-    if src[at] != '{' { return .None }
+    if at >= src.len || src[at] != '{' { return .None }
     let found = Fields { names: Vec.new(), from: Vec.new(), to: Vec.new() }
     at = std.json.skip_ws(src, at + 1)
-    while src[at] != '}' {
-        if src[at] == ',' { at = std.json.skip_ws(src, at + 1) }
-        let name = (std.json.get_str_bytes(src, mut at) catch { std.json.Bad { .. } => return .None }).into_str_lossy()
-        at = std.json.skip_ws(src, std.json.skip_ws(src, at) + 1)
-        let from = at
-        if !skip(src, mut at) { return .None }
-        found.put(name, from, at)
+    while at < src.len && src[at] != '}' {
+        if !found.names.is_empty() {
+            if src[at] != ',' { return .None }
+            at = std.json.skip_ws(src, at + 1)
+        }
+        let name = std.json.get_str(src, mut at) ?? return .None
+        at = std.json.skip_ws(src, at)
+        if at >= src.len || src[at] != ':' { return .None }
+        at = std.json.skip_ws(src, at + 1)
+        let start = at
+        std.json.skip_value_at(src, mut at, 1) ?? return .None
+        found.put(name, start, at)
         at = std.json.skip_ws(src, at)
     }
+    if at >= src.len || std.json.skip_ws(src, at + 1) != src.len { return .None }
     .Some(found)
 }
 
@@ -102,19 +97,16 @@ pub fn Fields.number(f: Fields, src: [u8], name: str) -> Option<f64> {
 
 /// Where each item of the array `src` starts and ends. `.None` when it's anything else.
 pub fn items(src: [u8]) -> Option<Vec<(u64, u64)>> {
-    if !is_document(src) { return .None }
-    let at = std.json.skip_ws(src, 0)
-    if src[at] != '[' { return .None }
+    let cursor = std.json.Cursor.new(src)
     let found: Vec<(u64, u64)> = Vec.new()
-    at = std.json.skip_ws(src, at + 1)
-    while src[at] != ']' {
-        if src[at] == ',' { at = std.json.skip_ws(src, at + 1) }
-        let from = at
-        if !skip(src, mut at) { return .None }
-        found.push((from, at))
-        at = std.json.skip_ws(src, at)
+    while true {
+        let next = cursor.next_elem() ?? return .None
+        let .Some(item) = next else { break }
+        let raw = item.raw() ?? return .None
+        let end = cursor.offset()
+        found.push((end - raw.len, end))
     }
-    .Some(found)
+    if cursor.at_end() { .Some(found) } else { .None }
 }
 
 // --- writing ---

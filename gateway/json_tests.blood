@@ -1,0 +1,37 @@
+namespace gateway.json_tests
+
+test "a partial or malformed envelope never supplies a model" {
+    let valid = std.bytes.of_str(r#" {"model":"old","nested":[{"a":true}],"m\u006fdel":"new"}"#)
+    for end in 0..valid.len() {
+        assert gateway.json.fields(valid.view_of()[0..end]) is .None
+    }
+    let src = valid.view_of()
+    let fields = gateway.json.fields(src)
+    assert fields is .Some(_)
+    if fields is .Some(f) { assert f.text(src, "model") == .Some("new") }
+    for text in ["{,}", "{\"x\":1,}", "{\"x\"}", "{\"x\":1 \"y\":2}", "{\"x\":}", "{}{}", "{\"x\": [1,]}", "{\"x\":01}", "{\"x\":1e}"] {
+        assert gateway.json.fields(std.bytes.of_str(text).view_of()) is .None
+    }
+}
+
+test "spans exclude whitespace and punctuation, even for nested arrays" {
+    let bytes = std.bytes.of_str(" \n [ true , 22 , [3,4] ] \t")
+    let src = bytes.view_of()
+    let spans = gateway.json.items(src)
+    assert spans is .Some(_)
+    if spans is .Some(values) {
+        assert values.len() == 3
+        let (start, end) = values[2]
+        assert std.text.from_utf8_lossy(src[start..end]) == "[3,4]"
+    }
+    for text in ["", "[]{}", "[1,]", "[[1]", "[,]", "[1 2]", "[{]"] {
+        assert gateway.json.items(std.bytes.of_str(text).view_of()) is .None
+    }
+}
+
+test "the outer object counts toward the JSON nesting limit" {
+    let text = "0"
+    for _ in 0..127 { text = "[$text]" }
+    assert gateway.json.fields(std.bytes.of_str("{\"a\":$text}").view_of()) is .Some(_)
+    assert gateway.json.fields(std.bytes.of_str("{\"a\":[$text]}").view_of()) is .None
+}
