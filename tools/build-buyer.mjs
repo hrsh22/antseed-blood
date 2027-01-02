@@ -171,28 +171,50 @@ function streams() {
   source = replace(source, 'outcome: () => ending,', 'outcome,');
   source = replace(source, 'return [...emitted];', 'return emitted;');
   source = replace(source, 'render(events, chunk) {\n            const chunks = [];', `textRun(data, normalizer) {
-            return textRun(data, normalizer, 0, createdTimestamp, 0, '', responseId || fallbackId, responseModel);
+            return deltaRun(data, normalizer, 0, createdTimestamp, 0, '', responseId || fallbackId, responseModel);
+        },
+        toolRun(data, normalizer, slot, raw) {
+            return deltaRun(data, normalizer, 0, createdTimestamp, slot, '', responseId || fallbackId, responseModel, raw);
         },
         render(events, chunk) {
             const chunks = [];`);
   source = replace(source, 'render(events, chunk) {\n            const emitted = [];', `textRun(data, normalizer) {
             if (openTextIndex === null || openToolIndex !== null || heldTools.size) return null;
-            return textRun(data, normalizer, 1, 0, openTextIndex);
+            return deltaRun(data, normalizer, 1, 0, openTextIndex);
+        },
+        toolRun(data, normalizer, slot, raw) {
+            if (slot !== openToolIndex || heldTools.size) return null;
+            const run = deltaRun(data, normalizer, 1, 0, toolBlockIndexes.get(slot), '', '', '', raw);
+            if (run) openToolArguments.push(run[1]);
+            return run;
         },
         render(events, chunk) {
             const emitted = [];`);
   source = replace(source, 'render(events, chunk, outcome) {', `textRun(data, normalizer) {
             if (!outputStarted || messageOutputIndex === null) return null;
-            const run = textRun(data, normalizer, 2, sequenceNumber, messageOutputIndex, getMessageId());
+            const run = deltaRun(data, normalizer, 2, sequenceNumber, messageOutputIndex, getMessageId());
             if (!run) return null;
             textBuffer += run[1];
             sequenceNumber += run[2];
             lastWritten = 'text';
             return run[0];
         },
+        toolRun(data, normalizer, slot, raw) {
+            const call = toolCalls.get(slot);
+            if (!call || !toolOutputIndexes.has(slot) || closedToolCalls.has(slot)) return null;
+            const run = deltaRun(data, normalizer, 2, sequenceNumber, toolOutputIndexes.get(slot),
+                openAIResponsesFunctionCallId(call.id), '', '', raw, call.id);
+            if (run) {
+                call.arguments += run[1];
+                sequenceNumber += run[2];
+                lastWritten = slot;
+            }
+            return run;
+        },
         render(events, chunk, outcome) {`);
   source = replace(source, 'feed(chunk) {\n            emitted.length = 0;', `source: 0, parser, scanner: parser.scanner,
-        readyForText() { return responseStarted && parser.readyForText(); },
+        readyForRun() { return responseStarted && parser.readyForRun(); },
+        currentTool: parser.currentTool,
         feed(chunk) {
             emitted.length = 0;`);
   const utils = join(modules, 'blood-utils');
@@ -204,8 +226,14 @@ function streams() {
     symlinkSync(path, local, 'dir');
   }
   let scanner = read(join(adapter, 'dist/utils.js'));
+  scanner = replace(scanner, 'let lastSlot = null;', 'let lastSlot = null, lastRaw = null;');
+  scanner = replace(scanner, 'lastSlot = idx;', 'lastSlot = idx; lastRaw = rawIdx;');
   scanner = replace(scanner, 'getModel: () => model,', `getModel: () => model, scanner: sseBlocks,
-        readyForText() {
+        currentTool(index) {
+            if (lastSlot !== index || slotByIndex.get(lastRaw) !== index) return null;
+            return { raw: lastRaw, call: toolCalls.get(index) };
+        },
+        readyForRun() {
             return !sawDoneMarker && finishReason === null && !heldReasoning && sseBlocks.aligned &&
                 !sseBlocks._partial && !sseBlocks._block.length;
         },`);
@@ -234,9 +262,17 @@ function streams() {
   if (parts.length !== 2) throw new Error('Unexpected stream normalizer layout');
   source = parts.map((part, i) => {
     const feed = 'feed(chunk) {\n            const emitted = [];';
-    const ready = i === 0 ? 'finishReason === null' : 'streamedText';
+    const ready = i === 0 ? 'finishReason === null' : '(tool !== null || streamedText)';
+    const mapping = i === 0 ? 'toolBlockIndexes' : 'toolOutputIndexes';
+    const param = i === 0 ? 'blockIndex' : 'outputIndex';
+    const lookup = `const toolIndexFor${i === 0 ? 'Block' : 'Output'} = (${param}) => {`;
+    part = replace(part, lookup, `let lastRaw = null;\n    ${lookup}\n        lastRaw = ${param};`);
     part = replace(part, feed, `source: ${i + 1}, scanner: sseBlocks,
-        readyForText() {
+        currentTool(index) {
+            if (${mapping}.get(lastRaw) !== index || !toolCalls.has(index)) return null;
+            return { raw: lastRaw, call: toolCalls.get(index) };
+        },
+        readyForRun(tool) {
             return responseStarted && ${ready} && sseBlocks.aligned &&
                 !sseBlocks._partial && !sseBlocks._block.length;
         },
@@ -247,7 +283,7 @@ function streams() {
     return replace(part, 'const parsed = parseJsonSafe(event.data);', 'const parsed = token ?? parseJsonSafe(event.data);');
   }).join(boundary);
   const file = join(modules, 'blood-stream.js');
-  writeFileSync(file, "import { chatDelta, streamDelta, readEvents, openArguments, streamFlow, textRun } from './blood.mjs';\n" + source);
+  writeFileSync(file, "import { chatDelta, streamDelta, readEvents, openArguments, streamFlow, deltaRun } from './blood.mjs';\n" + source);
   run(process.execPath, ['--check', file]);
 }
 

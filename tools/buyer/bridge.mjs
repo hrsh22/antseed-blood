@@ -440,11 +440,11 @@ export const catalog = native.catalog;
 // A steady run with no new observation needs no transition or array copy.
 const endings = [null, null, null, null, 'error', 'incomplete', 'no_answer', 'completed', 'cut_off'];
 export function streamFlow(normalizer, renderer, cutOff) {
-  let state = 0;
+  let state = 0, activeTool = null;
   const outcome = () => endings[state];
   const adaptChunk = chunk => {
     if (state >= 4) return renderer.render([], chunk, outcome());
-    if ((state & 1) && !chunk.done && completeBlock(chunk.data) && normalizer.readyForText()) {
+    if ((activeTool !== null || (state & 1)) && !chunk.done && completeBlock(chunk.data) && normalizer.readyForRun(activeTool)) {
       const scanner = normalizer.scanner;
       let input = chunk.data;
       if (scanner.pendingSize) {
@@ -452,7 +452,21 @@ export function streamFlow(normalizer, renderer, cutOff) {
         scanner.pendingSize = 0;
         scanner.pendingBytes = null;
       }
-      const data = renderer.textRun(input, normalizer);
+      let data;
+      if (activeTool === null) {
+        data = renderer.textRun(input, normalizer);
+      } else {
+        // The parser owns slot assignment. A change of id, slot or field
+        // shape rejects the entire run before either side advances.
+        const tool = normalizer.currentTool(activeTool);
+        if (tool?.call && Number.isSafeInteger(tool.raw) && tool.raw >= 0) {
+          const run = renderer.toolRun(input, normalizer, activeTool, tool.raw);
+          if (run) {
+            tool.call.arguments += run[1];
+            data = run[0];
+          }
+        }
+      }
       if (data) return [{ requestId: chunk.requestId, data, done: chunk.done }];
       if (input !== chunk.data) chunk = { ...chunk, data: input };
     }
@@ -461,9 +475,11 @@ export function streamFlow(normalizer, renderer, cutOff) {
     let reason = '';
     for (let i = 0; i < events.length; i++) {
       const event = events[i];
+      activeTool = null;
       if (event.type === 'text_delta') {
         if (!((flags | state) & 1) && event.delta.trim()) flags |= 1;
       } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
+        activeTool = event.index;
         if (!(state & 2)) flags |= 2;
       } else if (event.type === 'response_done' || event.type === 'response_error') {
         if (event.type === 'response_error') flags |= 4;
@@ -490,13 +506,15 @@ export function streamFlow(normalizer, renderer, cutOff) {
   return { adaptChunk, failStream, outcome };
 }
 
-export function textRun(data, normalizer, target, number, index, item = '', id = '', model = '') {
+export function deltaRun(data, normalizer, target, number, index, item = '', id = '', model = '', raw, call = '') {
   if (normalizer.source === 0) {
     id = normalizer.parser.getId();
     model = normalizer.parser.getModel();
   }
   if (!id.isWellFormed() || !model.isWellFormed() || !item.isWellFormed()) return null;
-  return native.textRun(data, normalizer.source, target, id, model, item, number, index);
+  if (raw === undefined) return native.deltaRun(data, normalizer.source, target, id, model, item, number, index);
+  if (!call.isWellFormed()) return null;
+  return native.deltaRun(data, normalizer.source, target, id, model, item, number, index, raw, call);
 }
 
 export const gather = native.gather;

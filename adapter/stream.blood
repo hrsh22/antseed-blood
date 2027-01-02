@@ -41,18 +41,27 @@ fn messages(mut b: std.bytes.Bytes, kind: u32, index: u64, delta: [u8]) {
     b.push_str("}}\n\n")
 }
 
-pub fn responses_prefix(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64) {
-    b.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":")
+pub fn response_sequence(mut b: std.bytes.Bytes, seq: u64, tool: bool) {
+    if tool { b.push_str("event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":") }
+    else { b.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":") }
     b.push_u64(seq)
+}
+
+pub fn response_delta_fields(mut b: std.bytes.Bytes, id: [u8], index: u64, call: Option<[u8]>) {
     b.push_str(",\"output_index\":")
     b.push_u64(index)
     b.push_str(",\"item_id\":")
     std.json.push_str_bytes(mut b, id)
-    b.push_str(",\"content_index\":0,\"delta\":")
+    if call is .Some(value) {
+        b.push_str(",\"call_id\":")
+        std.json.push_str_bytes(mut b, value)
+        b.push_str(",\"delta\":")
+    } else { b.push_str(",\"content_index\":0,\"delta\":") }
 }
 
 fn responses(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64, delta: [u8]) {
-    responses_prefix(mut b, id, seq, index)
+    response_sequence(mut b, seq, false)
+    response_delta_fields(mut b, id, index, .None)
     std.json.push_str_bytes(mut b, delta)
     b.push_str(",\"logprobs\":[]}\n\n")
 }

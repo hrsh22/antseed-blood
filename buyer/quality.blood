@@ -81,7 +81,7 @@ priv fn inspect(data: [u8], name: [u8]) -> u32 fails { std.json.Bad, UseJS } {
                 if !visible(p.read_str_raw()?)? { fail UseJS {} }
                 delta = 2u32
             } else {
-                let (at, n) = text_delta(mut p)?
+                let (at, n) = message_delta(mut p, false)?
                 if at == 0 { fail UseJS {} }
                 delta = if visible(data[at..at + n])? { 1u32 } else { 3u32 }
             }

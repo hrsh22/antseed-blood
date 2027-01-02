@@ -353,7 +353,10 @@ routing cases use the original Antseed implementation.
   for all six conversions. Once text is flowing, Blood translates complete runs of plain
   or escaped text in either direction between all three formats, including split reads.
   It returns the decoded text and event count for the Responses renderer's final message
-  and sequence numbers. Mixed events, reasoning, tool state and endings stay with Antseed.
+  and sequence numbers. For an open tool call, Blood can also translate a run of argument
+  fragments from the same slot. Antseed assigns the slots, orders parallel calls and
+  handles mixed events, reasoning and endings. A change of slot or metadata that affects
+  state sends the whole batch through Antseed before any of its events are delivered.
 - The buyer collects uploads into one owned allocation. Blood reads routing estimates and
   stream flags, writes HTTP frames and scans split or combined incoming HTTP frames. The CLI
   owns each partial payload and grows it only as data arrives. Antseed handles mixed control

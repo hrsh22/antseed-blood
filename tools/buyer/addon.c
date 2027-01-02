@@ -307,8 +307,8 @@ static napi_value advance(napi_env env, napi_callback_info info) {
     return result;
 }
 
-// The Responses renderer also needs the decoded text for its completed
-// item and the count of sequence numbers consumed by this run.
+// Tool calls and completed Responses items also need the decoded text.
+// The Responses renderer advances one sequence number per emitted event.
 bool antseed_run_output(uint64_t address, const uint8_t *data, size_t len,
                         const uint8_t *text, size_t size, uint64_t count) {
     destination *dest = (destination *)(uintptr_t)address;
@@ -325,29 +325,32 @@ bool antseed_run_output(uint64_t address, const uint8_t *data, size_t len,
     return true;
 }
 
-static napi_value textRun(napi_env env, napi_callback_info info) {
-    size_t argc = 8;
-    napi_value args[8];
+static napi_value deltaRun(napi_env env, napi_callback_info info) {
+    size_t argc = 10;
+    napi_value args[10];
     bytes src;
     uint32_t source, target;
-    int64_t number, index;
+    int64_t number, index, raw = -1;
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-    if (argc != 8 || !read_bytes(env, args[0], &src)) return miss(env);
+    if ((argc != 8 && argc != 10) || !read_bytes(env, args[0], &src)) return miss(env);
     CHECK(napi_get_value_uint32(env, args[1], &source));
     CHECK(napi_get_value_uint32(env, args[2], &target));
     CHECK(napi_get_value_int64(env, args[6], &number));
     CHECK(napi_get_value_int64(env, args[7], &index));
-    text id = {0}, model = {0}, item = {0};
+    if (argc == 10) CHECK(napi_get_value_int64(env, args[8], &raw));
+    text id = {0}, model = {0}, item = {0}, call = {0};
     destination dest = { env, NULL };
     bool ok = number >= 0 && index >= 0 &&
         ((source && target) || (read_text(env, args[3], &id) && read_text(env, args[4], &model))) &&
         (target != 2 || read_text(env, args[5], &item)) &&
-        antseed_text_run(src.data, src.len, source, target, id.data ? id.data : id.small, id.len,
+        (raw < 0 || target != 2 || read_text(env, args[9], &call)) &&
+        antseed_delta_run(src.data, src.len, source, target, id.data ? id.data : id.small, id.len,
             model.data ? model.data : model.small, model.len, item.data ? item.data : item.small, item.len,
-            number, index, (uintptr_t)&dest);
+            number, index, raw, call.data ? call.data : call.small, call.len, (uintptr_t)&dest);
     release(&id);
     release(&model);
     release(&item);
+    release(&call);
     return ok ? dest.value : miss(env);
 }
 
@@ -740,7 +743,7 @@ static napi_value init(napi_env env, napi_value exports) {
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
         METHOD(record),
-        METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(textRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(deltaRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

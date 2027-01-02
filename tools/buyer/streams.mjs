@@ -37,6 +37,53 @@ const tools = {
 };
 const chunk = (data, done = false) => ({ requestId: 'fixture', data, done });
 
+function callStart(from, index, id) {
+  if (from === chat) return choice({ tool_calls: [{ index, id, type: 'function', function: { name: 'lookup', arguments: '' } }] });
+  if (from === messages) return block('content_block_start', { index, content_block: { type: 'tool_use', name: 'lookup', id } });
+  return block('response.output_item.added', { output_index: index, item: { type: 'function_call', call_id: id, name: 'lookup' } });
+}
+
+function callPart(from, index, part) {
+  if (from === chat) return choice({ tool_calls: [{ index, function: { arguments: part } }] });
+  if (from === messages) return block('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: part } });
+  return block('response.function_call_arguments.delta', { output_index: index, delta: part });
+}
+
+function toolBatches(from, to, check, native) {
+  const kinds = [chat, messages, responses];
+  const normalizer = { source: kinds.indexOf(from), parser: { getId: () => info.id, getModel: () => info.model } };
+  const convert = data => native.deltaRun(data, normalizer, kinds.indexOf(to), 4, 1, 'fc_call', info.id, info.model, 7, 'call');
+  const first = callStart(from, 7, 'id"😀'), second = callStart(from, 3, 'fc_other');
+  const part = value => callPart(from, 7, value);
+  const fragments = ['{"q":"', 'a', 'Ω', '😀', '\\"', '}', '","n":', '2', '}'];
+  const group = Buffer.concat(fragments.map(part));
+  const result = convert(group);
+  assert.ok(result);
+  assert.equal(result[1], fragments.join(''));
+  assert.equal(result[2], fragments.length);
+  const prefix = [start[from], text[from]('answer'), first];
+  check([...prefix, group, ...end[from]]);
+  check([...prefix, group, part(' '), second, callPart(from, 3, '{}'), ...end[from]]);
+  check([...prefix, part('{"a":'), second, callPart(from, 3, '{'), callPart(from, 3, '}'),
+    Buffer.concat([part('1'), part('}')]), text[from]('after tools'), ...end[from]]);
+  const split = group.indexOf('😀');
+  for (const pos of [1, 5, split + 1, split + 3, group.length - 1]) {
+    check([...prefix, group.subarray(0, pos), group.subarray(pos), ...end[from]]);
+  }
+  const other = callPart(from, 3, '{}');
+  const error = block('error', { error: { message: 'limited', type: 'rate_limit_error' } });
+  for (const tail of [other, second, error, part(''), part('\ud800'), text[from]('answer'), ...end[from]]) {
+    const mixed = Buffer.concat([group, tail]);
+    assert.equal(convert(mixed), null);
+    check([...prefix, mixed, ...end[from]]);
+  }
+  if (from === chat) {
+    const changed = choice({ tool_calls: [{ index: 7, id: 'different', function: { name: 'read', arguments: '{}' } }] });
+    assert.equal(convert(changed), null);
+    check([...prefix, group, changed, part(' '), ...end[from]]);
+  }
+}
+
 function collect(create, options, frames, fail = false) {
   const adapter = create(options);
   const result = [adapter.adaptStart({ requestId: 'fixture', status: 200, headers: {}, body: frames[0] })];
@@ -147,7 +194,7 @@ export function streams(original, migrated, native, compare) {
         const mixed = Buffer.concat([run, ...end[from]]);
         const protocols = [chat, messages, responses];
         const normalizer = { source: protocols.indexOf(from), parser: { getId: () => info.id, getModel: () => info.model } };
-        const convert = data => native.textRun(data, normalizer, protocols.indexOf(to), 17, 3, 'msg', info.id, info.model);
+        const convert = data => native.deltaRun(data, normalizer, protocols.indexOf(to), 17, 3, 'msg', info.id, info.model);
         for (const bad of [mixed, malformed, tokens[3], run.subarray(0, -1),
           Buffer.from(tokens[0].toString().replace('{', '{"err\\u006fr":true,')),
           Buffer.concat([run, block('error', { error: { message: 'stop' } })])]) {
@@ -169,6 +216,22 @@ export function streams(original, migrated, native, compare) {
         const unicode = Buffer.from(tokens[0].toString().replace('hello', '\\ud83d\\ude80\\/\\u0022\\u0000'));
         assert.ok(convert(unicode));
         check([start[from], tokens[0], unicode, ...end[from]]);
+        // An identical envelope alone is insufficient. A second field in
+        // the variable span must not be treated as part of the string.
+        const key = from === chat ? 'content' : from === messages ? 'text' : 'delta';
+        const duplicate = Buffer.from(tokens[0].toString().replace('hello', 'a","' + key + '":"changed'));
+        const changed = Buffer.concat([tokens[0], duplicate]);
+        assert.equal(convert(changed), null);
+        check([start[from], tokens[0], changed, ...end[from]]);
+        const varying = Buffer.concat(Array.from({ length: 64 }, (_, i) =>
+          Buffer.from(text[from]('Δ' + i).toString().replace('{', '{"sequence_number":' + i + ','))));
+        assert.ok(convert(varying));
+        check([start[from], tokens[0], varying, ...end[from]]);
+        for (const bad of ['01', '', '1e', '2,"error":true']) {
+          const invalid = Buffer.from(varying.toString().replace('"sequence_number":11,', '"sequence_number":' + bad + ','));
+          assert.equal(convert(invalid), null);
+          check([start[from], tokens[0], invalid, ...end[from]]);
+        }
         check([start[from], tokens[0], run, mixed]);
         check([start[from], tokens[0], run.subarray(0, 12), run.subarray(12), ...end[from]]);
         const batch = (create, frames) => {
@@ -178,29 +241,31 @@ export function streams(original, migrated, native, compare) {
           return () => adapter.adaptChunk(chunk(frames));
         };
         const special = Buffer.from(text[from]('line\n"\\😀').toString().replaceAll('\n', '\r\n').repeat(64));
-        for (const [name, frames] of [['plain', run], ['escaped CRLF', special]]) {
+        for (const [name, frames] of [['plain', run], ['escaped CRLF', special], ['varying sequence', varying]]) {
           const result = convert(frames);
           assert.ok(result);
           if (to === responses) {
-            assert.equal(result[1], name === 'plain' ? 'a世界'.repeat(32) : 'line\n"\\😀'.repeat(64));
+            const expected = name === 'plain' ? 'a世界'.repeat(32) : name === 'escaped CRLF'
+              ? 'line\n"\\😀'.repeat(64) : Array.from({ length: 64 }, (_, i) => 'Δ' + i).join('');
+            assert.equal(result[1], expected);
             assert.equal(result[2], 64);
           }
           check([start[from], tokens[0], frames, tokens[1], frames, ...end[from]]);
           compare('64 ' + name + ' ' + from + ' → ' + to, batch(original, frames), batch(migrated, frames));
         }
       }
-      const calls = from === responses ? [
-        block('response.output_item.added', { output_index: 1, item: { type: 'function_call', call_id: 'id', name: 'f' } }),
-        block('response.function_call_arguments.delta', { output_index: 1, delta: 'a' }),
-      ] : tools[from].slice(from === chat ? 2 : 1, from === chat ? 4 : 3);
-      const manyCalls = Buffer.concat(Array(64).fill(calls[1]));
+      toolBatches(from, to, check, native);
+      const calls = [callStart(from, 1, 'id'), callPart(from, 1, '{"query":"')];
+      const single = callPart(from, 1, 'a');
+      const manyCalls = Buffer.concat(Array.from({ length: 64 }, (_, i) => callPart(from, 1, i % 2 ? 'Δ' : '\\"')));
       check([start[from], ...calls, manyCalls, ...end[from]]);
-      const args = create => {
+      const args = (create, frames) => {
         const adapter = create(options);
         for (const item of [start[from], ...calls]) adapter.adaptChunk(chunk(item));
-        return () => adapter.adaptChunk(chunk(manyCalls));
+        return () => adapter.adaptChunk(chunk(frames));
       };
-      compare('64 arguments ' + from + ' → ' + to, args(original), args(migrated));
+      compare('64 arguments ' + from + ' → ' + to, args(original, manyCalls), args(migrated, manyCalls));
+      compare('one argument ' + from + ' → ' + to, args(original, single), args(migrated, single), 80);
       const token = chunk(text[from](' Δ'));
       function steady(create) {
         const adapter = create(options);

@@ -134,7 +134,7 @@ priv fn unquoted(src: [u8], start: u64, pos: u64) -> bool {
 }
 
 // JSON.stringify keeps lower-case control escapes that have no short
-// spelling. Only the route and history byte counts can use these spans.
+// spelling. Require a validated string before reusing these spans.
 priv fn changes(src: [u8], start: u64, pos: u64, end: u64, controls: bool) -> bool {
     if !unquoted(src, start, pos) { return false }
     if !controls || pos + 6 > end || src[pos+1] != 'u' || src[pos+2] != '0' || src[pos+3] != '0' { return true }
@@ -146,7 +146,7 @@ priv fn changes(src: [u8], start: u64, pos: u64, end: u64, controls: bool) -> bo
 
 /// JSON.stringify changes only Unicode and slash escapes. Test eight
 /// adjacent pairs together and examine quoting only for actual matches.
-fn stable_escapes(src: [u8], start: u64, end: u64, controls: bool) -> bool {
+pub fn stable_escapes(src: [u8], start: u64, end: u64, controls: bool) -> bool {
     let pos = std.bytes.find_byte(src, start, end, '\\')
     if pos == end { return true }
     // Most strings have neither pair. Let the library skip that span

@@ -11,15 +11,16 @@ fn token(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
     (p.offset() - 1 - n, n)
 }
 
-priv fn text_delta(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
+priv fn message_delta(mut p: std.json.Pull, tool: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
     p.enter_object()?
     let typed = false
     let span: (u64, u64) = (0, 0)
     while p.next_field_key()? is .Some(key) {
         if std.json.key_eq(key, "type") {
-            if typed || !std.bytes.eq(p.read_str_raw()?, "text_delta") { fail UseJS {} }
+            let expected = if tool { "input_json_delta" } else { "text_delta" }
+            if typed || !std.bytes.eq(p.read_str_raw()?, expected) { fail UseJS {} }
             typed = true
-        } else if std.json.key_eq(key, "text") {
+        } else if std.json.key_eq(key, if tool { "partial_json" } else { "text" }) {
             let (at, _) = span
             if at != 0 { fail UseJS {} }
             span = token(mut p)?
@@ -29,8 +30,10 @@ priv fn text_delta(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, Use
     span
 }
 
-fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
-    let event = if anthropic { "event: content_block_delta" } else { "event: response.output_text.delta" }
+fn event_span(src: [u8], anthropic: bool, slot: Option<u64>) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    let tool = slot is .Some(_)
+    let event = if anthropic { "event: content_block_delta" } else if tool { "event: response.function_call_arguments.delta" }
+        else { "event: response.output_text.delta" }
     let start: u64 = 0
     if std.bytes.starts_with(src, event) {
         start = event.len
@@ -44,22 +47,27 @@ fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Bad, Us
     let p = std.json.Pull.with_surrogates(src[base..src.len], .Reject)
     p.enter_object()?
     let typed = false
+    let indexed = false
     let span: (u64, u64) = (0, 0)
     while p.next_field_key()? is .Some(key) {
         if std.json.key_eq(key, "error") { fail UseJS {} }
         else if std.json.key_eq(key, "type") {
-            let expected = if anthropic { "content_block_delta" } else { "response.output_text.delta" }
+            let expected = if anthropic { "content_block_delta" } else if tool { "response.function_call_arguments.delta" }
+                else { "response.output_text.delta" }
             if typed || !std.bytes.eq(p.read_str_raw()?, expected) { fail UseJS {} }
             typed = true
+        } else if tool && std.json.key_eq(key, if anthropic { "index" } else { "output_index" }) {
+            if indexed || slot != .Some(p.read_u64()?) { fail UseJS {} }
+            indexed = true
         } else if std.json.key_eq(key, "delta") {
             let (at, _) = span
             if at != 0 { fail UseJS {} }
-            span = if anthropic { text_delta(mut p)? } else { token(mut p)? }
+            span = if anthropic { message_delta(mut p, tool)? } else { token(mut p)? }
             let (pos, _) = span
             if pos == 0 { fail UseJS {} }
         } else { p.skip_value()? }
     }
     let (at, n) = span
-    if !typed || at == 0 || !p.at_end() { fail UseJS {} }
+    if !typed || at == 0 || (tool && !indexed) || !p.at_end() { fail UseJS {} }
     (at + base, n)
 }

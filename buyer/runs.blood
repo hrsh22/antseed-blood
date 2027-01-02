@@ -1,9 +1,38 @@
 /// packages/api-adapter/src/{stream-transform,utils}.ts. Only steady text
-/// on an already open block. No state is published until the last event
+/// or arguments on an open block. No state is published until the last event
 /// has been validated, so a mixed chunk can still run through Antseed.
 namespace buyer
 
-priv fn content(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
+// A continuation for one known Chat call. Leave starts, id remapping,
+// names, parallel deltas and any change of slot with the official parser.
+priv fn chat_arguments(mut p: std.json.Pull, index: u64) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    p.enter_array()?
+    if p.next_elem_kind()? is .None { fail UseJS {} }
+    p.enter_object()?
+    let indexed = false
+    let span: (u64, u64) = (0, 0)
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "index") && !indexed {
+            if p.read_u64()? != index { fail UseJS {} }
+            indexed = true
+        } else if std.json.key_eq(k, "function") {
+            let (at, _) = span
+            if at != 0 { fail UseJS {} }
+            p.enter_object()?
+            while p.next_field_key()? is .Some(key) {
+                let (offset, _) = span
+                if offset != 0 || !std.json.key_eq(key, "arguments") { fail UseJS {} }
+                span = token(mut p)?
+            }
+            let (_, n) = span
+            if n == 0 { fail UseJS {} }
+        } else { fail UseJS {} }
+    }
+    if !indexed || p.next_elem_kind()? is .Some(_) { fail UseJS {} }
+    span
+}
+
+priv fn content(mut p: std.json.Pull, slot: Option<u64>) -> (u64, u64) fails { std.json.Bad, UseJS } {
     p.enter_array()?
     if p.next_elem_kind()? is .None { fail UseJS {} }
     p.enter_object()?
@@ -15,8 +44,14 @@ priv fn content(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS 
             p.enter_object()?
             while p.next_field_key()? is .Some(name) {
                 let (offset, _) = span
-                if offset != 0 || !std.json.key_eq(name, "content") { fail UseJS {} }
-                span = token(mut p)?
+                if offset != 0 { fail UseJS {} }
+                if slot is .Some(index) {
+                    if !std.json.key_eq(name, "tool_calls") { fail UseJS {} }
+                    span = chat_arguments(mut p, index)?
+                } else {
+                    if !std.json.key_eq(name, "content") { fail UseJS {} }
+                    span = token(mut p)?
+                }
             }
             let (_, len) = span
             if len == 0 { fail UseJS {} }
@@ -29,7 +64,7 @@ priv fn content(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS 
 
 // The Chat parser updates id/model even in the middle of an answer.
 // Only consume metadata that would leave its current values unchanged.
-priv fn chat_text(src: [u8], id: [u8], model: [u8]) -> (u64, u64) fails { std.json.Bad, UseJS } {
+priv fn chat_span(src: [u8], id: [u8], model: [u8], slot: Option<u64>) -> (u64, u64) fails { std.json.Bad, UseJS } {
     if !std.bytes.starts_with(src, "data:") { fail UseJS {} }
     let p = std.json.Pull.with_surrogates(src[5..src.len], .Reject)
     p.enter_object()?
@@ -39,7 +74,7 @@ priv fn chat_text(src: [u8], id: [u8], model: [u8]) -> (u64, u64) fails { std.js
         if std.json.key_eq(k, "choices") {
             let (at, _) = span
             if at != 0 { fail UseJS {} }
-            span = content(mut p)?
+            span = content(mut p, slot)?
             let (offset, _) = span
             if offset == 0 { fail UseJS {} }
         } else if std.json.key_eq(k, "id") {
@@ -67,43 +102,107 @@ priv fn block_end(src: [u8], pos: u64) -> (u64, u64) fails { UseJS } {
     (lf, next + 1)
 }
 
-@export("antseed_text_run")
-pub fn text_run(src: [u8], source: u32, target: u32, id: [u8], model: [u8], item: [u8], number: u64, index: u64, dest: u64) -> bool needs { Output } {
+// All three parsers ignore the upstream sequence number. Renderers
+// assign their own, including events they generate at block boundaries.
+priv fn sequence_end(src: [u8], at: u64) -> u64 {
+    let pos = at
+    while pos < src.len && src[pos] >= '0' && src[pos] <= '9' { pos += 1 }
+    if pos == at || pos == src.len || src[pos] != ',' || (src[at] == '0' && pos > at+1) { return 0 }
+    pos
+}
+
+// Compare the envelope with the fully parsed first event in this read.
+// Only a complete JSON string and the digits of a sequence number may
+// vary. Return zero for a full parse if any other byte changes.
+priv fn same_fields(block: [u8], prefix: [u8], suffix: [u8], seq: u64, stop: u64) -> u64 {
+    if prefix.len == 0 || suffix.len == 0 || !std.bytes.ends_with(block, suffix) { return 0 }
+    let at = prefix.len
+    if stop != 0 {
+        if seq >= stop || stop >= prefix.len { return 0 }
+        if !std.bytes.starts_with(block, prefix[0..seq]) { return 0 }
+        let end = sequence_end(block, seq)
+        if end == 0 || !std.bytes.starts_with(block[end..block.len], prefix[stop..prefix.len]) { return 0 }
+        at = end + (prefix.len - stop)
+    } else if !std.bytes.starts_with(block, prefix) { return 0 }
+    if block.len < at + suffix.len { return 0 }
+    let value = block[at-1..block.len-suffix.len+1]
+    let p = std.json.Pull.with_surrogates(value, .Reject)
+    let _ = p.read_str_raw() ?? return 0
+    if p.offset() == value.len { at } else { 0 }
+}
+
+@export("antseed_delta_run")
+pub fn delta_run(src: [u8], source: u32, target: u32, id: [u8], model: [u8], item: [u8],
+    number: u64, index: u64, raw: i64, call: [u8], dest: u64) -> bool needs { Output } {
     if src.len == 0 || src[src.len-1] != '\n' || source > 2u32 || target > 2u32 || source == target { return false }
-    let head = std.bytes.Bytes.with_capacity(if target == 2u32 { 0 } else { 160 + id.len + model.len })
+    let tool = raw >= 0
+    let slot: Option<u64> = if tool { .Some(raw.to_u64()) } else { .None }
+    let head = std.bytes.Bytes.with_capacity(160 + id.len + model.len + item.len + call.len)
     if target == 0u32 {
         adapter.chat_prefix(mut head, id, model, number)
-        head.push_str("\"content\":")
-    } else if target == 1u32 { adapter.messages_prefix(mut head, 3u32, index) }
+        if tool {
+            head.push_str("\"tool_calls\":[{\"index\":")
+            head.push_u64(index)
+            head.push_str(",\"function\":{\"arguments\":")
+        } else { head.push_str("\"content\":") }
+    } else if target == 1u32 { adapter.messages_prefix(mut head, if tool { 5u32 } else { 3u32 }, index) }
+    else { adapter.response_delta_fields(mut head, item, index, if tool { .Some(call) } else { .None }) }
     let b = std.bytes.Bytes.with_capacity(src.len + head.len() + 128)
     let text = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.new()
     let pos: u64 = 0
     let count: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let stop: u64 = 0
+    let seq: u64 = 0
+    let seq_end: u64 = 0
     while pos < src.len {
         let (end, next) = block_end(src, pos) ?? return false
         let block = src[pos..end]
-        let (at, n) = if source == 0u32 { chat_text(block, id, model) ?? return false }
-            else { event_text(block, source == 1u32) ?? return false }
-        if target == 2u32 {
-            if n == 0 { return false }
-            adapter.responses_prefix(mut b, item, number + count, index)
-        } else { b.push_bytes(head.view_of()) }
+        let offset = if pos == 0 { 0 } else { same_fields(block, src[0..first], src[last..stop], seq, seq_end) }
+        let (at, n) = if offset != 0 {
+            (offset, block.len - offset - (stop - last))
+        } else if source == 0u32 { chat_span(block, id, model, slot) ?? return false }
+            else { event_span(block, source == 1u32, slot) ?? return false }
+        if pos == 0 && next < src.len {
+            first = at
+            last = at + n
+            stop = end
+            let field = "\"sequence_number\":"
+            let start = std.bytes.find(block, 0, first, field)
+            if start < first {
+                seq = start + field.len
+                seq_end = sequence_end(block[0..first], seq)
+            }
+        }
+        if n == 0 && (tool || target == 2u32) { return false }
+        if target == 2u32 { adapter.response_sequence(mut b, number + count, tool) }
+        b.push_bytes(head.view_of())
+        let collect = tool || target == 2u32
         if std.bytes.find_byte(block, at, at + n, '\\') == at + n {
             b.push_bytes(block[at-1..at+n+1])
-            if target == 2u32 { text.push_bytes(block[at..at+n]) }
+            if collect { text.push_bytes(block[at..at+n]) }
         } else {
-            let p = std.json.Pull.with_surrogates(block[at-1..at+n+1], .Reject)
-            let decoded = p.read_str_bytes(mut scratch) ?? return false
-            std.json.push_str_bytes(mut b, decoded)
-            if target == 2u32 { text.push_bytes(decoded) }
+            let canonical = adapter.stable_escapes(block, at, at + n, true)
+            if canonical { b.push_bytes(block[at-1..at+n+1]) }
+            if collect || !canonical {
+                let p = std.json.Pull.with_surrogates(block[at-1..at+n+1], .Reject)
+                let decoded = p.read_str_bytes(mut scratch) ?? return false
+                if !canonical { std.json.push_str_bytes(mut b, decoded) }
+                if collect { text.push_bytes(decoded) }
+            }
         }
-        if target == 0u32 { b.push_str("},\"finish_reason\":null}]}\n\n") }
+        if target == 0u32 {
+            if tool { b.push_str("}}]") }
+            b.push_str("},\"finish_reason\":null}]}\n\n")
+        }
         else if target == 1u32 { b.push_str("}}\n\n") }
+        else if tool { b.push_str("}\n\n") }
         else { b.push_str(",\"logprobs\":[]}\n\n") }
         pos = next
         count += 1
     }
-    if target == 2u32 { return Output.run(dest, b.view_of(), text.view_of(), count) }
+    if tool || target == 2u32 { return Output.run(dest, b.view_of(), text.view_of(), count) }
     Output.send(dest, b.view_of())
 }
