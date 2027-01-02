@@ -28,7 +28,9 @@ if (!upstreamArg) {
 const upstream = resolve(upstreamArg);
 const nativeBuyer = process.env.BLOOD_NATIVE_BUYER && resolve(process.env.BLOOD_NATIVE_BUYER);
 const discovery = process.env.BLOOD_DISCOVERY && resolve(process.env.BLOOD_DISCOVERY);
-const freeRun = !!nativeBuyer || process.env.FREE_BENCH === '1';
+const dual = process.env.BLOOD_ACCOUNT_BUYER === '1';
+if (dual && !nativeBuyer) throw Error('BLOOD_ACCOUNT_BUYER requires the native buyer');
+const freeRun = !dual && (!!nativeBuyer || process.env.FREE_BENCH === '1');
 const cli = process.env.BLOOD_BUYER_CLI ? resolve(process.env.BLOOD_BUYER_CLI) : join(upstream, 'apps/cli/dist/cli/index.js');
 const root = mkdtempSync(join(tmpdir(), 'antseed-blood-whole-'));
 const home = join(root, 'home');
@@ -40,7 +42,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 /** Everything that runs on this test's data folder. */
 const running = () => execFileSync('/bin/ps', ['-axo', 'pid=,rss=,args=']).toString().split('\n').filter((line) => line.includes(data)).map((line) => {
   const [pid, rss, ...args] = line.trim().split(/\s+/);
-  return { pid: Number(pid), mib: Math.round(rss / 1024), what: args.includes('buyer') ? 'buyer' : args.includes('gateway') ? "Antseed's gateway" : 'this gateway' };
+  return { pid: Number(pid), mib: Math.round(rss / 1024), what: args.includes('buyer') ? (dual && args.includes(nativeBuyer) ? 'free buyer' : 'buyer') : args.includes('gateway') ? "Antseed's gateway" : 'this gateway' };
 });
 process.on('exit', () => {
   for (const child of children) child.kill('SIGKILL');
@@ -97,10 +99,11 @@ const retail = http.createServer((_req, res) => {
   res.end(JSON.stringify({ data: [{ id: model, pricing: { prompt: '0.00001', completion: '0.00002' } }] }));
 });
 await new Promise(done => retail.listen(0, '127.0.0.1', done));
-const [{ port, buyer }] = await portPairs(1);
+const [{ port, buyer }, account] = await portPairs(dual ? 2 : 1);
 const log = openSync(logFile, 'a');
 const binary = [...sandbox, resolve(program)];
 const gateway = spawn(binary[0], [...binary.slice(1), ...(nativeBuyer ? ['--native-buyer', nativeBuyer] : []),
+  ...(dual ? ['--with-account-buyer', String(account.buyer)] : []),
   ...(discovery ? ['--native-discovery', discovery] : []), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
   env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
     ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
@@ -191,11 +194,19 @@ if (freeRun) {
   console.log(`     memory after key reads: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
 }
 if (zero) {
-  const allowed = await ask({ key: zero, body: chat('free route') });
+  const allowed = await askPatiently({ key: zero, body: chat('free route') });
   check('a zero-spend key uses the same socket as its free-only capability check',
     allowed.status === 200 && allowed.answer.includes('You said: free route'), allowed);
   const visible = await ask({ key: zero, method: 'GET', path: '/v1/models' });
   check('a zero-spend key sees its free model', visible.status === 200 && JSON.parse(visible.answer).data.some(m => m.id === model), visible);
+  if (dual) {
+    const secret = readFileSync(join(data, 'gateway/buyer-control.secret'), 'utf8').trim();
+    const resp = await fetch('http://127.0.0.1:' + buyer + '/_antseed/status', { headers: { 'x-antseed-gateway-auth': secret } });
+    const metrics = await resp.json();
+    check('only the zero-spend chat reached Blood', metrics.completed === 1, metrics);
+    const missing = await ask({ key: zero, body: { ...chat('never retry on the account buyer'), model: 'not-in-catalog' } });
+    check('an absent free model fails on the native route', missing.status === 404 && missing.answer.includes('model_not_found'), missing);
+  }
 }
 const lists = await Promise.all(Array.from({ length: 20 }, () => ask({ method: 'GET', path: '/v1/models' })));
 check('concurrent model lists from the buyer', lists.every(r => r.status === 200 && Array.isArray(JSON.parse(r.answer).data)), lists[0]);
@@ -262,8 +273,25 @@ console.log(`     memory: ${running().map(({ what, mib }) => `${what} ${mib} MiB
 const before = running().find(({ what }) => what === 'buyer').pid;
 process.kill(before, 'SIGKILL');
 await sleep(100);
+if (dual) {
+  const independent = await ask({ key: zero, body: chat('free stays up') });
+  check('the free buyer is independent of account restarts', independent.status === 200 && independent.answer.includes('free stays up'), independent);
+}
 a = await askPatiently({ body: chat('after a crash') });
 check('a buyer that crashed is started again', a.status === 200 && running().find(({ what }) => what === 'buyer')?.pid !== before, a);
+
+if (dual) {
+  const free = running().find(({ what }) => what === 'free buyer');
+  if (!free) throw Error('free buyer missing');
+  process.kill(free.pid, 'SIGKILL');
+  await sleep(100);
+  a = await ask({ key: zero, body: chat('no fallback') });
+  check('free traffic stays closed during a native outage', a.status === 503 && a.answer.includes('buyer_upgrade_required'), a);
+  a = await ask({ body: chat('account stays up') });
+  check('the account buyer is independent of native restarts', a.status === 200 && a.answer.includes('account stays up'), a);
+  a = await askPatiently({ key: zero, body: chat('native restart') });
+  check('the native buyer also restarts', a.status === 200 && a.answer.includes('native restart'), a);
+}
 
 gateway.kill('SIGTERM');
 for (let i = 0; i < 1_200 && ended === null; i++) await sleep(50);

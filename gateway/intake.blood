@@ -230,7 +230,10 @@ fn Gateway.prepare(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) need
         return
     }
     if policy.matters() {
-        if paid && policy.restricts_sellers() && g.policies.support != .Yes {
+        // A separate free-only process proves its support on the socket
+        // below. The account buyer's health says nothing about that link.
+        let separate = g.config.free_port is .Some(_) && policy.is_free_only()
+        if paid && !separate && policy.restricts_sellers() && g.policies.support != .Yes {
             g.refuse(mut s, 503u16, "api_error", "buyer_policy_unsupported", "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
             return
         }
@@ -280,7 +283,7 @@ fn Gateway.go_on(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs 
     // Asked on the connection the request will take, so that it can't reach another buyer.
     s.stage = .Probe
     g.ask(mut asking, .FreeOnly(s.client.token), gateway.call.Question {
-        port: g.config.buyer_port, path: gateway.feed.ABILITIES, headers: [g.pass()], keeps: true, most: 65_536, wait: 3_000,
+        port: g.config.free_port ?? g.config.buyer_port, path: gateway.feed.ABILITIES, headers: [g.pass()], keeps: true, most: 65_536, wait: 3_000,
     })
 }
 
@@ -295,7 +298,7 @@ fn Gateway.probed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, bound
     s.bound = bound && s.up.is_open()
     if !s.bound { s.up.drop(mut g.poll) }
     if s.bound { g.begin(mut s, false) catch { e => g.trouble(mut s, "$e") } }
-    else if s.chosen_free || s.route.kind != .Paid { g.no_free_buyer(mut s) }
+    else if g.config.free_port is .Some(_) || s.chosen_free || s.route.kind != .Paid { g.no_free_buyer(mut s) }
     else { g.check_caps(mut s) catch { e => g.trouble(mut s, "$e") } }
     g.settle(mut s)
 }
@@ -365,10 +368,12 @@ fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os
         g.answer(mut s, 200u16, [header("x-antseed-gateway-tag", s.tag)], body.view_of())
         return
     }
-    if g.config.native_buyer is .Some(_) && shared.http1.find(s.orders, "x-antseed-gateway-auth") is .None {
+    let native = g.config.native_buyer is .Some(_) && (g.config.free_port is .None || s.needs_free)
+    if native && shared.http1.find(s.orders, "x-antseed-gateway-auth") is .None {
         s.orders.push(g.pass())
     }
-    s.head = s.buyer_head(g.config.buyer_port, g.secret)
+    let port = if native { g.config.free_port ?? g.config.buyer_port } else { g.config.buyer_port }
+    s.head = s.buyer_head(port, g.secret)
     s.since = 0
     if s.route.prefix == gateway.shape.MODELS && (s.route.path == "/v1/models" || s.route.path.starts_with("/v1/models?")) && s.body.is_empty() {
         s.stage = .List

@@ -64,7 +64,10 @@ priv fn run() needs { gateway.Os, sqlite.Native, std.os.Libc } fails { gateway.c
     let c = gateway.config.read(std.os.args())?
     std.sys.Process.ignore_sigpipe()
     if c.native_buyer is .Some(_) && answers(c.buyer_port) {
-        fail other("native buyer port is already in use")
+        fail other("buyer port is already in use")
+    }
+    if c.free_port is .Some(port) && answers(port) {
+        fail other("native free buyer port is already in use")
     }
     let secret = c.secret()?
     let store = database(c)?

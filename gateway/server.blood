@@ -15,6 +15,7 @@ pub linear struct Gateway {
     listens: bool,
     signals: std.sys.SignalWatcher,
     buyer: gateway.child.Buyer,
+    free: gateway.child.Buyer,
     official: gateway.child.Official,
     installation: Option<Installation>,
     manual_check: bool = false,
@@ -267,10 +268,11 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
     let poll = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move listener); store.close(); (move signals).close() ?? (); fail e } }
     let now = std.sys.Clock.now() / 1_000_000
     let buyer = gateway.child.Buyer.new(config, found_buyer, now)
+    let free = gateway.child.Buyer.free(config.free_port, now)
     let limit = std.os.nofile_soft_limit()
     let installation = installation(config)
     let g = Gateway {
-        installation, config, secret, store, poll, listener, listens: false, signals, buyer, official: gateway.child.Official.new(),
+        installation, config, secret, store, poll, listener, listens: false, signals, buyer, free, official: gateway.child.Official.new(),
         feed: gateway.feed.Feed.new(), policies: gateway.feed.Policies.new(), holds: gateway.budget.Holds.new(), shelf: gateway.keep.Shelf.new(),
         now, wall: 0, next_token: SIGNALS, room: std.num.max(16, (std.num.min(limit, 20_000) - std.num.min(limit, 64)) / 2), opens_at: now + 60_000,
         rounds: 0, hurry: false, spend_at: now, policy_at: now, knock_at: now + 5_000, ready_at: now, chores_at: now, daily_at: now, stopping_at: .None, last_round: .None,
@@ -452,20 +454,22 @@ fn Gateway.leave(move g: Gateway) needs { gateway.Os, sqlite.Native } {
     let from = g.now
     while !g.official.is_gone() && g.now - from < 20_000 { std.sys.Clock.sleep(std.time.millis(50)); g.look() }
     g.buyer.stop()
+    g.free.stop()
     from = g.now
-    while !g.buyer.is_gone() {
+    while !g.buyer.is_gone() || !g.free.is_gone() {
         std.sys.Clock.sleep(std.time.millis(50))
         g.look()
         let again = std.sys.Signals.try_recv(g.signals) ?? .None
-        if again is .Some(_) || g.now - from > gateway.child.BUYER_STOP { g.buyer.kill() }
+        if again is .Some(_) || g.now - from > gateway.child.BUYER_STOP { g.buyer.kill(); g.free.kill() }
     }
     g.config.forget_buyer_port()
-    let Gateway { store, poll, listener, signals, buyer, official, .. } = g
+    let Gateway { store, poll, listener, signals, buyer, free, official, .. } = g
     store.close()
     std.sys.Net.close_quiet(move listener)
     (move signals).close() ?? ()
     std.sys.Poll.close(mut poll) ?? ()
     (move buyer).close()
+    (move free).close()
     (move official).close()
     say("stopped")
 }
@@ -609,7 +613,10 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
     if hurry && !g.hurry { g.spend_at = g.now }
     g.hurry = hurry
     let port = g.config.buyer_port
-    if g.stopping_at is .None { g.buyer.tick(g.config, g.now) }
+    if g.stopping_at is .None {
+        g.buyer.tick(g.config, g.now)
+        if g.config.free_port is .Some(_) { g.free.tick(g.config, g.now) }
+    }
     if g.official.tick(handed, g.now) { g.manual_check = false; g.config.note_buyer_port() }
 
     if g.now >= g.spend_at && !is_asked(asking, is_spend) {

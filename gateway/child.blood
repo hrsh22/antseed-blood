@@ -73,6 +73,7 @@ priv const MAX_MISSED: u64 = 2
 pub const BUYER_STOP: u64 = 90_000
 
 pub linear struct Buyer {
+    priv free_port: Option<u16> = .None,
     priv io: Option<std.sys.IoChild>,
     priv started: u64,
     priv quick: u64,
@@ -88,6 +89,13 @@ pub fn Buyer.new(c: gateway.config.Config, found: bool, now: u64) -> Buyer needs
     if waits { say("starting a buyer on port ${c.buyer_port} (run your own with --no-buyer)") }
     else if c.runs_buyer { say("using the buyer already running on port ${c.buyer_port}") }
     Buyer { io: .None, started: 0, quick: 0, start_at: if waits { .Some(now) } else { .None }, missed: 0, attached: c.runs_buyer && found }
+}
+
+/// The additional process has no account access and never attaches to an
+/// existing listener. Disabled unless the operator requested both buyers.
+pub fn Buyer.free(port: Option<u16>, now: u64) -> Buyer needs { std.sys.Stdio } {
+    if port is .Some(n) { say("starting the free-only buyer on port $n") }
+    Buyer { io: .None, free_port: port, started: 0, quick: 0, start_at: if port is .Some(_) { .Some(now) } else { .None }, missed: 0, attached: false }
 }
 
 /// Starts the buyer when it's time, and again when it ended.
@@ -115,8 +123,8 @@ priv fn Buyer.give_up(b: Buyer) needs { std.sys.Stdio } {
 }
 
 priv fn Buyer.start(mut b: Buyer, c: gateway.config.Config) needs { gateway.Os } fails { std.sys.IoError } {
-    if c.native_buyer is .Some(executable) {
-        let port = c.buyer_port
+    if c.native_buyer is .Some(executable) && (c.free_port is .None || b.free_port is .Some(_)) {
+        let port = b.free_port ?? c.buyer_port
         let args = ["buyer", "start", "--port", "$port", "--config",
             c.file.clone(), "--data-dir", c.data_dir.clone()].to_vec()
         if c.native_discovery is .Some(resolver) {
