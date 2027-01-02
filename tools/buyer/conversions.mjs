@@ -42,3 +42,33 @@ export function conversions(stock, buyer, native, compare) {
   }
   console.log('ok   request conversion in six directions');
 }
+
+export function answers(stock, buyer, compare) {
+  for (const [i, from] of protocols.entries()) for (const [j, to] of protocols.entries()) {
+    if (i === j) continue;
+    const opts = { from, to, fallbackModel: 'fixture' };
+    function response(text) {
+      const usage = { input_tokens: 12, output_tokens: 19, cache_read_input_tokens: 2, prompt_tokens: 12, completion_tokens: 19 };
+      const body = [
+        { choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }] },
+        { content: [{ type: 'text', text }], stop_reason: 'end_turn' },
+        { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }] },
+      ][i];
+      return { requestId: 'fixture', headers, statusCode: 200, body: encode({ id: 'id😀"', model: 'a/b', ...body, usage }) };
+    }
+    const run = (api, r) => api.transformResponseWithOutcome(r, opts);
+    for (const text of ['', ' ', 'a\n\r"😀\\\t\u0000', '\ud800', '你好', 'x'.repeat(200)]) {
+      const r = response(text);
+      assert.deepEqual(run(buyer, r), run(stock, r));
+    }
+    for (const statusCode of [200, 400, 429]) {
+      const r = { ...response(''), statusCode, body: encode({ error: { type: 'rate_limit_error', message: 'limited' } }) };
+      assert.deepEqual(run(buyer, r), run(stock, r));
+    }
+    const short = response("short answer");
+    compare("reply " + i + "→" + j, () => run(stock, short), () => run(buyer, short), 100);
+    const large = response('answer'.repeat(16667));
+    compare('answer ' + i + '→' + j, () => run(stock, large), () => run(buyer, large));
+  }
+  console.log('ok   complete replies, usage, empty answers and provider errors');
+}

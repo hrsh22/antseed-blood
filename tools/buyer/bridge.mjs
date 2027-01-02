@@ -70,3 +70,16 @@ export function convertRequest(request, options, path, headersForTargetProtocol)
   if (to === 2) headers['x-antseed-client-stream-requested'] = String(streamRequested);
   return { request: { ...request, path, headers, body }, streamRequested, requestedModel, includeReasoning: false };
 }
+
+export function encodeAnswer(protocol, body, canonical) {
+  if (canonical.reasoning || canonical.output.length !== 1) return null;
+  const item = canonical.output[0];
+  if (item.type !== 'text' || !item.text || item.phase) return null;
+  const to = protocols.indexOf(protocol);
+  if (to === 2 && body.status !== 'completed') return null;
+  const finish = to === 0 ? body.choices[0].finish_reason : to === 1 ? body.stop_reason : body.output[0].id;
+  if (typeof finish !== 'string' || !finish.isWellFormed() || !item.text.isWellFormed() ||
+      !body.model.isWellFormed() || !body.id.isWellFormed()) return null;
+  return native.answer(to, body.id, body.model, item.text, finish, JSON.stringify(body.usage),
+    body.created ?? body.created_at ?? 0, body.end_turn === undefined ? 0 : body.end_turn ? 2 : 1);
+}

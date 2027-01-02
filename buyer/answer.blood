@@ -1,0 +1,48 @@
+/// packages/api-adapter/src/{response-transform,canonical}.ts. The official
+/// adapter owns failure classification, finish reasons and reported usage.
+/// Render a complete single-text answer in the destination wire format.
+namespace buyer
+
+@export("antseed_answer")
+pub fn answer(target: u32, id: [u8], model: [u8], text: [u8], finish: [u8], usage: [u8], created: u64, end_turn: u32, destination: u64) -> bool needs { Output } {
+    let strings = if target == 2u32 { 2 * text.len + finish.len } else { text.len + finish.len }
+    let out = std.bytes.Bytes.with_capacity(380 + id.len + model.len + strings + usage.len)
+    out.push_str("{\"id\":")
+    std.json.push_str_bytes(mut out, id)
+    if target == 0u32 {
+        out.push_str(",\"object\":\"chat.completion\",\"model\":")
+        std.json.push_str_bytes(mut out, model)
+        out.push_str(",\"created\":")
+        out.push_u64(created)
+        out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+        std.json.push_str_bytes(mut out, text)
+        out.push_str("},\"finish_reason\":")
+        std.json.push_str_bytes(mut out, finish)
+        out.push_str("}]")
+    } else if target == 1u32 {
+        out.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+        std.json.push_str_bytes(mut out, model)
+        out.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
+        std.json.push_str_bytes(mut out, text)
+        out.push_str("}],\"stop_reason\":")
+        std.json.push_str_bytes(mut out, finish)
+        out.push_str(",\"stop_sequence\":null")
+    } else if target == 2u32 {
+        out.push_str(",\"object\":\"response\",\"model\":")
+        std.json.push_str_bytes(mut out, model)
+        out.push_str(",\"status\":\"completed\",\"created_at\":")
+        out.push_u64(created)
+        out.push_str(",\"output\":[{\"type\":\"message\",\"id\":")
+        std.json.push_str_bytes(mut out, finish)
+        out.push_str(",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":")
+        std.json.push_str_bytes(mut out, text)
+        out.push_str(",\"annotations\":[]}]}],\"output_text\":")
+        std.json.push_str_bytes(mut out, text)
+        if end_turn == 1u32 { out.push_str(",\"end_turn\":false") }
+        if end_turn == 2u32 { out.push_str(",\"end_turn\":true") }
+    } else { return false }
+    out.push_str(",\"usage\":")
+    out.push_bytes(usage)
+    out.push_byte('}')
+    Output.send(destination, out.view_of())
+}

@@ -74,8 +74,12 @@ function conversions(adapter, entry) {
     if (fast) return fast;
     ${parse}`);
   });
-  const source = replace(read(entry), 'transformRequest, ', '');
-  writeFileSync(entry, "export { transformRequest } from './blood-request-transform.js';\n" + source);
+  adapterCopy(adapter, 'response-transform', 'encodeAnswer', source => {
+    const before = 'headers: jsonHeaders(response.headers),\n            body: encodeJson(body),';
+    return replace(source, before, before.replace('encodeJson(body)', 'encodeAnswer(options.to, body, canonical) ?? encodeJson(body)'));
+  });
+  const source = replace(read(entry), 'transformRequest, transformResponse, transformResponseWithOutcome, ', '');
+  writeFileSync(entry, "export { transformResponse, transformResponseWithOutcome } from './blood-response-transform.js';\nexport { transformRequest } from './blood-request-transform.js';\n" + source);
 }
 
 function streams() {

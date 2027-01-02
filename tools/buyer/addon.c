@@ -248,6 +248,30 @@ static napi_value convert(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value answer(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8];
+    uint32_t to, turn;
+    int64_t created;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 8) return invalid(env);
+    CHECK(napi_get_value_uint32(env, args[0], &to));
+    CHECK(napi_get_value_int64(env, args[6], &created));
+    CHECK(napi_get_value_uint32(env, args[7], &turn));
+    text fields[5] = {0};
+    destination dest = { env, NULL };
+    bool ok = false;
+    size_t i = 0;
+    for (; i < 5; i++) if (!read_text(env, args[i+1], &fields[i])) break;
+    if (i == 5) {
+        ok = antseed_answer(to, fields[0].data, fields[0].len, fields[1].data, fields[1].len,
+            fields[2].data, fields[2].len, fields[3].data, fields[3].len, fields[4].data, fields[4].len,
+            created, turn, (uintptr_t)&dest);
+    }
+    for (i = 0; i < 5; i++) release(&fields[i]);
+    return ok ? dest.value : miss(env);
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -260,7 +284,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(convert), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(convert), METHOD(answer), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }
