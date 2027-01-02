@@ -56,6 +56,28 @@ function identity(source) {
             ${before}`);
 }
 
+function adapterCopy(adapter, name, imports, patch) {
+  const base = join(adapter, 'dist');
+  const source = read(join(base, name + '.js')).replace(/from '\.\/([^']+)'/g,
+    (_, file) => 'from ' + JSON.stringify(pathToFileURL(join(base, file)).href));
+  const result = join(modules, 'blood-' + name + '.js');
+  writeFileSync(result, `import { ${imports} } from './blood.mjs';\n` + patch(source));
+  run(process.execPath, ['--check', result]);
+}
+
+function conversions(adapter, entry) {
+  adapterCopy(adapter, 'request-transform', 'convertRequest', source => {
+    const line = 'const normalized = normalize(body);';
+    const parse = 'const body = parseJsonObject(request.body);';
+    if (!source.includes(parse) || source.indexOf(parse) > source.indexOf(line)) throw new Error('Unexpected request adapter');
+    return source.replace(parse, `const fast = convertRequest(request, options, path, headersForTargetProtocol);
+    if (fast) return fast;
+    ${parse}`);
+  });
+  const source = replace(read(entry), 'transformRequest, ', '');
+  writeFileSync(entry, "export { transformRequest } from './blood-request-transform.js';\n" + source);
+}
+
 function streams() {
   const adapter = join(upstream, 'packages/api-adapter');
   if (JSON.parse(read(join(adapter, 'package.json'))).version !== '0.1.83') throw new Error('Expected api-adapter 0.1.83');
@@ -63,6 +85,7 @@ function streams() {
   const exports = replace(read(entry), 'export { createStreamingAdapter, ', 'export { ');
   writeFileSync(entry, "export { createStreamingAdapter } from './blood-stream.js';\n" + exports);
 
+  conversions(adapter, entry);
   let source = read(join(adapter, 'dist/stream-transform.js'));
   source = replace(source, "from './utils.js'", 'from ' + JSON.stringify(pathToFileURL(join(adapter, 'dist/utils.js')).href));
   source = replace(source, 'const chunks = [];', `if (events.length === 1) {

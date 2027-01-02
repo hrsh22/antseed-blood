@@ -1,3 +1,4 @@
+import { conversions } from './buyer/conversions.mjs';
 // Differential tests against a built Antseed checkout. Use BENCH=1 for times.
 import assert from 'node:assert/strict';
 import { ranking } from './buyer/ranking-tests.mjs';
@@ -109,6 +110,7 @@ const { random } = Math;
 try {
   Date.now = () => 1700000000000;
   Math.random = () => 0.125;
+  conversions(...adapters, native, compare);
   streams(adapters[0].createStreamingAdapter, adapters[1].createStreamingAdapter, native, compare);
 } finally {
   Date.now = now;

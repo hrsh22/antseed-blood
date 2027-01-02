@@ -58,3 +58,15 @@ export function textBlock(block, anthropic) {
 }
 
 export const score = native.score;
+
+const protocols = ['openai-chat-completions', 'anthropic-messages', 'openai-responses'];
+export function convertRequest(request, options, path, headersForTargetProtocol) {
+  const from = protocols.indexOf(options.from), to = protocols.indexOf(options.to);
+  if (from < 0 || to < 0 || from === to || !(request.body instanceof Uint8Array)) return null;
+  const tuple = native.convert(request.body, from, to, options.streamRequested == null ? 2 : Number(options.streamRequested));
+  if (!tuple) return null;
+  const [body, requestedModel, streamRequested] = tuple;
+  const headers = headersForTargetProtocol(request.headers, options.to);
+  if (to === 2) headers['x-antseed-client-stream-requested'] = String(streamRequested);
+  return { request: { ...request, path, headers, body }, streamRequested, requestedModel, includeReasoning: false };
+}

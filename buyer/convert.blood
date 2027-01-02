@@ -1,0 +1,210 @@
+/// packages/api-adapter/src/{canonical,request-transform}.ts.
+/// Text conversations can be emitted from validated, quoted spans. Leave
+/// other shapes to the canonical adapter, including cache control and tools.
+namespace buyer
+
+priv struct Turn { role: str, start: u64, end: u64 }
+
+priv fn quoted(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    let text = p.read_str_raw()?
+    if text.len == 0 { fail UseJS {} }
+    // Blank messages and instructions are treated differently by each
+    // protocol. Require a non-whitespace, unescaped ASCII character.
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] == '\\' { i = i + 2; continue }
+        if text[i] > 32 && text[i] < 127 { break }
+        i = i + 1
+    }
+    if i >= text.len { fail UseJS {} }
+    let pos = std.bytes.find_byte(text, 0, text.len, '\\')
+    while pos < text.len {
+        if pos + 1 >= text.len || text[pos + 1] == 'u' || text[pos + 1] == '/' { fail UseJS {} }
+        pos = std.bytes.find_byte(text, pos + 2, text.len, '\\')
+    }
+    let size = text.len + 2
+    (p.offset() - size, p.offset())
+}
+
+priv fn part(mut p: std.json.Pull, source: u32) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    if p.peek_kind()? is .Str { return quoted(mut p)? }
+    p.enter_array()?
+    if p.next_elem_kind()? is .None { fail UseJS {} }
+    p.enter_object()?
+    let typed = false
+    let span: (u64, u64) = (0, 0)
+    while p.next_field_key()? is .Some(key) {
+        let (start, _) = span
+        if !typed && std.bytes.eq(key, "type") {
+            let kind = p.read_str_raw()?
+            typed = if source == 2u32 { std.bytes.eq(kind, "input_text") || std.bytes.eq(kind, "output_text") }
+                else { std.bytes.eq(kind, "text") }
+            if !typed { fail UseJS {} }
+        } else if start == 0 && std.bytes.eq(key, "text") { span = quoted(mut p)? }
+        else { fail UseJS {} }
+    }
+    let (start, _) = span
+    if !typed || start == 0 || p.next_elem_kind()? is .Some(_) { fail UseJS {} }
+    span
+}
+
+priv fn turn(mut p: std.json.Pull, source: u32) -> Turn fails { std.json.Bad, UseJS } {
+    p.enter_object()?
+    let role = ""
+    let typed = false
+    let start: u64 = 0
+    let end: u64 = 0
+    while p.next_field_key()? is .Some(key) {
+        if role.len == 0 && std.bytes.eq(key, "role") {
+            let kind = p.read_str_raw()?
+            if std.bytes.eq(kind, "user") { role = "user" }
+            else if std.bytes.eq(kind, "assistant") { role = "assistant" }
+            else if source == 0u32 && std.bytes.eq(kind, "system") { role = "system" }
+            else { fail UseJS {} }
+        } else if end == 0 && std.bytes.eq(key, "content") {
+            let (a, b) = part(mut p, source)?
+            start = a
+            end = b
+        } else if !typed && source == 2u32 && std.bytes.eq(key, "type") {
+            if !std.bytes.eq(p.read_str_raw()?, "message") { fail UseJS {} }
+            typed = true
+        } else { fail UseJS {} }
+    }
+    if end == 0 || role.len == 0 { fail UseJS {} }
+    Turn { role, start, end }
+}
+
+// resolveCacheBreakpoints measures UTF-16 code units. Each unit takes
+// at most three bytes in the accepted strings (no Unicode escapes).
+priv fn units(src: [u8], msg: Turn) -> u64 {
+    if msg.end == 0 { return 0 }
+    let bytes = msg.end - msg.start - 2
+    if bytes >= 18_000 { return 6_000 }
+    let n: u64 = 0
+    let i = msg.start + 1
+    while i + 1 < msg.end {
+        let c = src[i]
+        if c < 128 || c >= 192 { n = n + 1 }
+        if c >= 240 { n = n + 1 }
+        if c == '\\' { i = i + 1 }
+        i = i + 1
+    }
+    n
+}
+
+priv fn emit_turn(mut dst: std.bytes.Bytes, target: u32, msg: Turn, src: [u8], marker: bool) {
+    dst.push_byte('{')
+    if target == 2u32 { dst.push_str("\"type\":\"message\",") }
+    dst.push_str("\"role\":\"")
+    if msg.role == "system" && target == 2u32 { dst.push_str("developer") }
+    else { dst.push_str(msg.role) }
+    dst.push_str("\",\"content\":")
+    if target != 0u32 {
+        dst.push_str("[{\"type\":\"")
+        if target == 2u32 { dst.push_str(if msg.role == "assistant" { "output_" } else { "input_" }) }
+        dst.push_str("text\",\"text\":")
+    }
+    dst.push_bytes(src[msg.start..msg.end])
+    if marker { dst.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    if target != 0u32 { dst.push_str("}]") }
+    dst.push_byte('}')
+}
+
+priv fn convert(src: [u8], source: u32, target: u32, stream_override: u32, mut info: [u64]) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    let stream = false
+    let streamed = false
+    let model: u64 = 0
+    let model_len: u64 = 0
+    let max_tokens: Option<u64> = .None
+    let system = Turn { role: "system", start: 0, end: 0 }
+    let turns: Vec<Turn> = Vec.new()
+    while p.next_field_key()? is .Some(key) {
+        if model == 0 && std.bytes.eq(key, "model") {
+            let raw = p.read_str_raw()?
+            if raw.len == 0 { fail UseJS {} }
+            for c in raw { if c < 33 || c > 126 || c == '\\' { fail UseJS {} } }
+            model_len = raw.len
+            model = p.offset() - 1 - model_len
+        } else if !streamed && std.bytes.eq(key, "stream") {
+            stream = p.read_bool()?
+            streamed = true
+        } else if std.bytes.eq(key, if source == 2u32 { "max_output_tokens" } else { "max_tokens" }) ||
+                  (source == 0u32 && std.bytes.eq(key, "max_completion_tokens")) {
+            if max_tokens is .Some(_) { fail UseJS {} }
+            let value = p.read_u64()?
+            if value > 9_007_199_254_740_991 { fail UseJS {} }
+            max_tokens = .Some(value)
+        } else if source != 0u32 && system.end == 0 && std.bytes.eq(key, if source == 2u32 { "instructions" } else { "system" }) {
+            let (start, end) = quoted(mut p)?
+            system = Turn { role: "system", start, end }
+        } else if turns.len() == 0 && std.bytes.eq(key, if source == 2u32 { "input" } else { "messages" }) {
+            if source == 2u32 && p.peek_kind()? is .Str {
+                let (start, end) = quoted(mut p)?
+                turns.push(Turn { role: "user", start, end })
+            } else {
+                p.enter_array()?
+                while p.next_elem_kind()? is .Some(_) {
+                    let msg = turn(mut p, source)?
+                    if msg.role == "system" {
+                        if turns.len() != 0 || system.end != 0 { fail UseJS {} }
+                        system = msg
+                    } else {
+                        if target == 1u32 && turns.len() > 0 && turns[turns.len() - 1].role == msg.role { fail UseJS {} }
+                        turns.push(msg)
+                    }
+                }
+            }
+            if turns.len() == 0 { fail UseJS {} }
+        } else if std.bytes.eq(key, "service") { p.skip_value()? }
+        else { fail UseJS {} }
+    }
+    if model == 0 || turns.len() == 0 || !p.at_end() { fail UseJS {} }
+    if stream_override < 2u32 { stream = stream_override == 1u32 }
+    info[0] = model
+    info[1] = model_len
+    info[2] = if stream { 1 } else { 0 }
+    let dst = std.bytes.Bytes.with_capacity(src.len + 128 + 64 * turns.len())
+    dst.push_str("{\"model\":\"")
+    dst.push_bytes(src[model..model + model_len])
+    dst.push_str(if target == 2u32 { "\",\"input\":[" } else { "\",\"messages\":[" })
+    let chars: u64 = 0
+    if target == 1u32 {
+        chars = units(src, system)
+        for item in turns {
+            if chars >= 6_000 { break }
+            chars = chars + units(src, item)
+        }
+    }
+    let marker = chars >= 6_000
+    if system.end != 0 && target != 1u32 { emit_turn(mut dst, target, system, src, false); dst.push_byte(',') }
+    for i in 0..turns.len() {
+        if i > 0 { dst.push_byte(',') }
+        emit_turn(mut dst, target, turns[i], src, marker && i + 1 == turns.len())
+    }
+    dst.push_str(if stream || target == 2u32 { "],\"stream\":true" } else { "],\"stream\":false" })
+    if target == 0u32 && stream { dst.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    if target == 1u32 {
+        if system.end != 0 {
+            dst.push_str(",\"system\":")
+            if marker { dst.push_str("[{\"type\":\"text\",\"text\":") }
+            dst.push_bytes(src[system.start..system.end])
+            if marker { dst.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]") }
+        }
+        if max_tokens is .None { max_tokens = .Some(16_384) }
+    }
+    if max_tokens is .Some(n) {
+        dst.push_str(if target == 2u32 { ",\"max_output_tokens\":" } else { ",\"max_tokens\":" })
+        dst.push_u64(n)
+    }
+    dst.push_byte('}')
+    dst
+}
+
+@export("antseed_convert")
+pub fn request_body(src: [u8], source: u32, target: u32, stream: u32, mut info: [u64], destination: u64) -> bool needs { Output } {
+    if info.len != 3 || target > 2u32 || source > 2u32 || source == target { return false }
+    let body = convert(src, source, target, stream, mut info) ?? return false
+    Output.send(destination, body.view_of())
+}

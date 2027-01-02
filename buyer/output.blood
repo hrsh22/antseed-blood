@@ -1,0 +1,7 @@
+/// The Node-API caller supplies a synchronous destination. It copies the
+/// finished bytes into an exact-size ArrayBuffer before this call returns.
+namespace buyer
+
+extern service Output {
+    fn send(destination: u64, data: [u8]) -> bool = "antseed_output"
+}

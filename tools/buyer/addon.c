@@ -1,6 +1,7 @@
 // Node-API owns the arguments and result. Blood borrows them only for the
 // duration of a synchronous call, with no callbacks into JS.
 #include <stdlib.h>
+#include <string.h>
 #include <node_api.h>
 #include "buyer.h"
 
@@ -210,6 +211,43 @@ static napi_value score(napi_env env, napi_callback_info info) {
     return result;
 }
 
+typedef struct { napi_env env; napi_value value; } destination;
+
+// No pointers from Blood survive this call. Only native code can supply
+// the stack destination. No JS is invoked while the input is borrowed.
+bool antseed_output(uint64_t address, const uint8_t *data, size_t length) {
+    destination *dest = (destination *)(uintptr_t)address;
+    void *out;
+    napi_value buffer;
+    if (napi_create_arraybuffer(dest->env, length, &out, &buffer) != napi_ok) return false;
+    if (length) memcpy(out, data, length);
+    return napi_create_typedarray(dest->env, napi_uint8_array, length, buffer, 0, &dest->value) == napi_ok;
+}
+
+static napi_value convert(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4], result, model, requested;
+    bytes src;
+    uint32_t from, to, stream;
+    uint64_t meta[3];
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 4 || !read_bytes(env, args[0], &src)) return invalid(env);
+    CHECK(napi_get_value_uint32(env, args[1], &from));
+    CHECK(napi_get_value_uint32(env, args[2], &to));
+    CHECK(napi_get_value_uint32(env, args[3], &stream));
+    destination dest = { env, NULL };
+    if (!antseed_convert(src.data, src.len, from, to, stream, meta, 3, (uintptr_t)&dest)) return miss(env);
+    if (meta[0] > src.len || meta[1] > src.len - meta[0]) return invalid(env);
+    napi_value body = dest.value;
+    CHECK(napi_create_string_utf8(env, (const char *)src.data + meta[0], meta[1], &model));
+    CHECK(napi_get_boolean(env, meta[2] != 0, &requested));
+    CHECK(napi_create_array_with_length(env, 3, &result));
+    CHECK(napi_set_element(env, result, 0, body));
+    CHECK(napi_set_element(env, result, 1, model));
+    CHECK(napi_set_element(env, result, 2, requested));
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -222,7 +260,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(convert), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }
