@@ -38,7 +38,10 @@ function requests(source) {
         if (name !== null) return name.trim() || null;
     }
     ${parsed}`);
-  return "import { rewrite, serviceName, noRouting } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
+  const bodyFields = 'const parsed = bodyFields !== undefined ? bodyFields : ';
+  source = replace(source, bodyFields, bodyFields + (local
+    ? '(!completionBodies.has(body) && routingHints(body)) || ' : 'routingHints(body) ?? '));
+  return "import { rewrite, serviceName, noRouting, routingHints } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
     'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
 }
 
@@ -235,6 +238,16 @@ function catalog(source) {
 }
 
 function proxy(source) {
+  source = "import { collectBody, routingHints } from './blood.mjs';\n" +
+    replace(source, 'const body = Buffer.concat(chunks);', 'const body = collectBody(chunks);');
+  source = replace(source, 'new Uint8Array(body)', 'body', 2);
+  // The local CLI already has a parsed object for the current body.
+  // In stock Antseed, avoid building it again just to weigh a route.
+  if (!source.includes('const fields = requestFields(request);')) {
+    const head = 'function requestShape(request) {\n    const fields = ';
+    source = replace(source, head, head +
+      "(request.headers['content-type']?.toLowerCase().startsWith('application/json') ? routingHints(request.body) : null) ?? ");
+  }
   source = "import { rankBuyerRoutes, policyPasses } from './blood-ranking.mjs';\n" +
     replace(source, 'rankModelRoutes(', 'rankBuyerRoutes(', 2);
   const filter = `const allowed = ranked.filter((candidate) => {

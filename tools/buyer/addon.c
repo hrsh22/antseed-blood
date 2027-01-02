@@ -412,6 +412,7 @@ static napi_value fn(napi_env env, napi_callback_info info) { \
     CHECK(napi_create_uint32(env, value, &result)); \
     return result; \
 }
+SCAN(hints, antseed_hints)
 SCAN(quality, antseed_quality)
 
 static void leave(void *unused) {
@@ -427,7 +428,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

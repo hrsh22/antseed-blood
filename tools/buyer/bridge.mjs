@@ -15,6 +15,28 @@ export function session(src, input, last) {
   return native.session(src, input, last);
 }
 
+// IncomingMessage yields Buffers. Own one exact-sized Uint8Array, even
+// for a single chunk backed by a shared Node slab.
+export function collectBody(chunks) {
+  if (chunks.length === 1) return new Uint8Array(chunks[0]);
+  let size = 0;
+  for (const part of chunks) size += part.length;
+  // Own a standalone (unpooled) allocation. The parts cover it in
+  // full before it leaves this synchronous call.
+  const body = new Uint8Array(Buffer.allocUnsafeSlow(size).buffer);
+  let at = 0;
+  for (const part of chunks) { body.set(part, at); at += part.length; }
+  return body;
+}
+
+// Only for requestShape and requestWantsStreaming. Never substitute
+// these two fields for a full request in the adapter or conversation log.
+export function routingHints(body) {
+  if (!(body instanceof Uint8Array)) return null;
+  const flags = native.hints(body);
+  return flags ? { max_tokens: flags >>> 1, stream: !!(flags & 1) } : null;
+}
+
 export const serviceName = native.service;
 export const noRouting = native.noRouting;
 

@@ -1,0 +1,29 @@
+/// apps/cli/src/proxy/{buyer-proxy,request-utils}.ts. Routing asks only
+/// for the output estimate and stream flag. Skip all prompt contents while
+/// validating the body. Neither billing nor actual token limits use this.
+namespace buyer
+
+priv fn hints(src: [u8]) -> u32 fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    let stream = false
+    let max: u64 = 0
+    let completion: u64 = 0
+    let output: u64 = 0
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "stream") { stream = p.read_bool()? }
+        else if std.json.key_eq(key, "max_tokens") { max = p.read_u64()? }
+        else if std.json.key_eq(key, "max_completion_tokens") { completion = p.read_u64()? }
+        else if std.json.key_eq(key, "max_output_tokens") { output = p.read_u64()? }
+        else { p.skip_value()? }
+    }
+    if !p.at_end() { return 0 }
+    let estimate = if max > 0 { max } else if completion > 0 { completion }
+        else if output > 0 { output } else { 400 }
+    (std.num.min(estimate, 2_000).to_u32() << 1) | (if stream { 1u32 } else { 0u32 })
+}
+
+@export("antseed_hints")
+pub fn routing_hints(src: [u8]) -> u32 {
+    hints(src) ?? 0
+}

@@ -1,3 +1,4 @@
+import { intake } from './buyer/intake-tests.mjs';
 import { quality } from './buyer/quality-tests.mjs';
 import { models } from './buyer/catalog-tests.mjs';
 import { wire } from './buyer/wire-tests.mjs';
@@ -39,6 +40,7 @@ quality(await load(stock, 'response-quality.js'), await load(buyer, 'response-qu
 const [original, migrated] = await Promise.all([stock, buyer].map(async dir => ({
   ...await load(dir, 'request-utils.js'), ...await load(dir, 'conversation-identity.js'),
 })));
+intake(original, migrated, native, compare);
 const target = 'a'.repeat(40) + '@model-a';
 const headers = { 'content-type': 'application/json', originator: 'fixture' };
 function request(body) {
