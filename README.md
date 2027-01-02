@@ -245,6 +245,7 @@ Run these from the repository root. Set `NODE_INCLUDE_DIR` if `node_api.h` is in
 ```sh
 node tools/build-buyer.mjs ../antseed-upstream
 node --no-warnings tools/buyer.mjs ../antseed-upstream
+node --no-warnings --test build/buyer-cli/dist/proxy/{conversation-identity,network-models,route-policy,service-api-adapter}.test.js
 BLOOD_BUYER_CLI=build/buyer-cli/dist/cli/index.js node --no-warnings tools/whole.mjs ../antseed-upstream
 ```
 
@@ -253,23 +254,40 @@ Omit the flag to switch back. The build copies the CLI into `build/buyer-cli` an
 dependencies, so keep the checkout in place. Rebuild after changing it. The installer checks
 the CLI version and expected call sites and leaves the source and installed CLI untouched.
 
-Blood reads compact JSON, edits the model and service, strips client routing options and computes
-synthetic conversation keys for first turns. Antseed still chooses the target and the genuine user
-turn. Ambiguous JSON encodings go through the original serializer. Later turns use the original
-short prefix without scanning the rest of the conversation.
+The optional build calls Blood from the CLI through Node-API. It uses the original Antseed
+implementation when an input falls outside a supported case.
 
-For Chat Completions, Responses and Anthropic Messages, Blood encodes individual text deltas
-and supported reasoning and tool argument deltas. It reads simple Messages and Responses text
-events after Antseed assembles the SSE lines. Antseed handles stream state, multi-event output,
-errors, usage and completion.
+- Blood reads and edits compact JSON, strips routing options, recognizes ordinary user turns
+  and title instructions, and computes first-turn session keys. Antseed handles ambiguous JSON,
+  markup and Unicode normalization. Later turns use the short prefix Antseed already parsed.
+- Blood converts text requests in all six directions between Chat Completions, Responses and
+  Anthropic Messages. It encodes single-text replies after Antseed determines usage, errors and
+  finish reasons. Multimodal requests and complex tool definitions use the original adapter.
+- Blood reads complete SSE blocks, encodes text and supported reasoning and tool deltas, checks
+  partial tool arguments and removes adapter-generated thinking from history. Antseed handles
+  the initial feed, split UTF-8, incomplete blocks and the stream's state transitions.
+- The buyer writes outgoing HTTP messages directly into protocol frames. Upload chunks need
+  one body copy. Antseed still decodes incoming frames and handles the encrypted connection.
+- Blood scores and sorts routes, checks automatic seller pools with more than two candidates
+  and aggregates model capabilities. The CLI groups offers once, handles ties, rotation,
+  free-only checks and rejection reasons, and makes the final seller choice. Signing and
+  payments stay entirely in Antseed.
 
-For preference-based routing, the bridge normalizes the allow and block lists once per pool.
-Blood computes eligibility, cooldown, total price and scores and sorts the pool. Antseed collates
-tied peer IDs and rotates the top group through its shared counter. Policy, the final eligibility
-check, seller choice, health state, signing and payments stay in Antseed.
+Run `BENCH=1 node --no-warnings tools/buyer.mjs ../antseed-upstream` to compare both builds.
+The test checks results before timing and alternates between implementations for 101 samples
+after warmup. These local medians include Node-API overhead and exclude network and provider
+time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 with Node 24.15.
 
-Add `BENCH=1` to the buyer test command
-for alternating timings that include Node-API overhead. The fixtures run locally without a provider.
+| Operation | Antseed, µs | Optional buyer, µs |
+|---|---:|---:|
+| Messages to Chat, 100 KB prompt | 102.63 | 10.88 |
+| Messages to Chat, 100 KB reply | 216.92 | 112.21 |
+| Messages to Chat, one text delta | 1.727 | 0.588 |
+| Check incomplete tool arguments, 10 KB | 13.42 | 4.59 |
+| Encode an HTTP request frame, 64 KiB body | 5.93 | 3.01 |
+| Apply routing policy, 512 sellers | 200.92 | 62.21 |
+| Find a title instruction in 96 KB of context | 210.29 | 46.13 |
+| Build a ranked catalog, 24 models from 16 sellers | 724.54 | 350.71 |
 
 ## Tests
 
