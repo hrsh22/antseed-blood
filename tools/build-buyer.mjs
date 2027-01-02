@@ -83,6 +83,8 @@ function streams() {
 }
 
 function proxy(source) {
+  source = "import { rankBuyerRoutes } from './blood-ranking.mjs';\n" +
+    replace(source, 'rankModelRoutes(', 'rankBuyerRoutes(', 2);
   return replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
     'extractConversationIdentity(serializedReq.headers, conversationBody, serializedReq.body)');
 }
@@ -118,6 +120,8 @@ try {
     run(process.execPath, ['--check', file]);
   }
   copyFileSync(join(root, 'tools/buyer/bridge.mjs'), join(modules, 'blood.mjs'));
+  if (JSON.parse(read(join(upstream, 'packages/node/package.json'))).version !== '0.2.216') throw new Error('Expected @antseed/node 0.2.216');
+  copyFileSync(join(root, 'tools/buyer/ranking.mjs'), join(modules, 'blood-ranking.mjs'));
   streams();
   const lib = join(stage, 'libbuyer.a');
   run('blood', ['--frozen', 'build', 'buyer', '--emit', 'staticlib', '--emit-header', join(stage, 'buyer.h'), '-o', lib]);

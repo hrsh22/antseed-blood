@@ -55,3 +55,5 @@ export function textBlock(block, anthropic) {
     ? { type: 'content_block_delta', delta: { type: 'text_delta', text } }
     : { type: 'response.output_text.delta', delta: text };
 }
+
+export const score = native.score;

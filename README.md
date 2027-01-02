@@ -261,7 +261,14 @@ short prefix without scanning the rest of the conversation.
 For Chat Completions, Responses and Anthropic Messages, Blood encodes individual text deltas
 and supported reasoning and tool argument deltas. It reads simple Messages and Responses text
 events after Antseed assembles the SSE lines. Antseed handles stream state, multi-event output,
-errors, usage and completion. Add `BENCH=1` to the buyer test command
+errors, usage and completion.
+
+For preference-based routing, the bridge normalizes the allow and block lists once per pool.
+Blood computes eligibility, cooldown, total price and scores and sorts the pool. Antseed collates
+tied peer IDs and rotates the top group through its shared counter. Policy, the final eligibility
+check, seller choice, health state, signing and payments stay in Antseed.
+
+Add `BENCH=1` to the buyer test command
 for alternating timings that include Node-API overhead. The fixtures run locally without a provider.
 
 ## Tests

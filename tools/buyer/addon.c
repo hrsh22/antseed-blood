@@ -181,6 +181,23 @@ static napi_value event(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value score(napi_env env, napi_callback_info info) {
+    size_t argc = 1, len;
+    napi_value arg, buffer, result;
+    napi_typedarray_type type;
+    void *data;
+    bool ordinary;
+    CHECK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    if (argc != 1) return invalid(env);
+    CHECK(napi_get_typedarray_info(env, arg, &type, &len, &data, &buffer, NULL));
+    CHECK(napi_is_arraybuffer(env, buffer, &ordinary));
+    if (type != napi_float64_array || !ordinary || !data) return invalid(env);
+    bool ok = antseed_score(data, len);
+    if (!ok && blood_last_trap_code()) return miss(env);
+    CHECK(napi_get_boolean(env, ok, &result));
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -193,7 +210,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(delta), METHOD(event) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(delta), METHOD(event), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }
