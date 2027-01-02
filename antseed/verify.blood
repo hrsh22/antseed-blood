@@ -1,0 +1,43 @@
+/// packages/protocol/src/signing.ts verifySignature. This command uses
+/// only public data. The caller is the isolated SDK discovery process.
+/// Frames: uint32 payload length, peer (20), signature (65), signed bytes.
+/// Output: one verdict byte per frame in input order.
+namespace antseed
+
+priv fn verifies(ctx: secp.Context, data: [u8]) -> bool needs { secp.Native } {
+    if data.len < 85 { return false }
+    let signature = data[20..85]
+    let v = signature[64]
+    if v > 1u8 && v != 27u8 && v != 28u8 && v < 35u8 { return false }
+    let digest = antseed.eth.data_digest(data[85..data.len])
+    let signer = antseed.eth.recover_address(ctx, digest, signature) ?? return false
+    for i in 0..20 { if data[i] != signer.bytes[i] { return false } }
+    true
+}
+
+fn verify_metadata() -> u8 needs { std.sys.Stdio, std.sys.Random, secp.Native } {
+    let seed = std.sys.Random.bytes(32) ?? return 1u8
+    let ctx = secp.Context.open(seed.view_of()) ?? return 1u8
+    defer ctx.close()
+    let pending = std.bytes.Bytes.new()
+    let verdicts = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut pending) ?? return 1u8
+        if n == 0 { return if pending.is_empty() { 0u8 } else { 1u8 } }
+        let at: u64 = 0
+        while pending.len() - at >= 4 {
+            let size = std.bytes.load_u32_be(pending.view_of(), at).to_u64()
+            let end = at + 4 + size
+            if end > pending.len() { break }
+            let ok = verifies(ctx, pending.view_range(at + 4, end))
+            verdicts.push_byte(if ok { 1u8 } else { 0u8 })
+            at = end
+        }
+        if at != 0 {
+            std.sys.Stdio.write_out_no_sigpipe(verdicts.view_of()) ?? return 1u8
+            verdicts.clear()
+            pending.consume(at)
+        }
+    }
+    0u8
+}

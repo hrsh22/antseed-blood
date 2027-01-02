@@ -101,6 +101,7 @@ jobs:
         run: |
           node --no-warnings tools/native-buyer.mjs antseed-upstream
           node --test tools/resolve-peers.test.mjs
+          node tools/metadata.test.mjs antseed-upstream
           node tools/build-discovery.mjs antseed-upstream
           BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
 

@@ -1,5 +1,6 @@
 // Only public peer ids and bootstrap endpoints cross this boundary.
-// The SDK verifies signatures, freshness, schema and endpoint ownership.
+// The SDK checks schema, freshness and endpoints. The built helper
+// delegates signature checks on both canonical encodings to Blood.
 // The native process still authenticates the resulting connection.
 import { randomBytes } from 'node:crypto';
 import { isIPv4 } from 'node:net';

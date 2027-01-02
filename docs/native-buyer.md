@@ -106,7 +106,9 @@ BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs \
 ```
 
 Pass `--native-discovery ./build/resolve-peers.mjs` to the gateway. The helper uses the
-pinned Antseed SDK to look up the configured ids and check signed, fresh metadata. It
+pinned Antseed SDK for DHT lookups, schema checks, freshness and metadata encoding.
+The helper sends public signing bytes to `build/antseed verify-metadata`, which verifies
+the peer identity using the Antseed data domain and both SDK ordering conventions. It
 receives only the bootstrap settings and peer ids. The native buyer intersects verified
 zero-price offers with configured models and protocols. Unknown prices, conflicting
 paid terms, alternate billing models and failing services are excluded. With pins alone, the first lookup finishes before the listener opens. An empty, valid result leaves those models unavailable until
@@ -114,7 +116,7 @@ a signed offer appears. Keep the Node executable, checkout and project files in 
 
 The buyer refreshes its pins in the background every five minutes, matching Antseed's
 announcement interval. Send SIGHUP to the native buyer process for an immediate lookup.
-The helper exits after each lookup. Signed offers expire on the SDK's freshness schedule
+The helper and its verification process exit after each lookup. Signed offers expire on the SDK's freshness schedule
 even if a refresh fails. A withdrawn service stops accepting new requests when the buyer
 applies the new snapshot. Active streams finish on their original connection. The status
 endpoint reports `discoveryGeneration` for each snapshot the buyer has applied.
