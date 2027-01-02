@@ -75,9 +75,13 @@ fn Adapter.chat_calls(mut a: Adapter, raw: [u8], stream: bool) -> bool {
     true
 }
 
+fn normalized_call_id(id: str) -> str {
+    if id.starts_with("fc_") { id[3..id.len].clone() } else { id.clone() }
+}
+
 fn Adapter.response_call(mut a: Adapter, index: u64, item: [u8], f: shared.json.Fields, done: bool) -> bool {
     let id = f.text(item, "call_id") ?? f.text(item, "id") ?? return false
-    let key = if id.starts_with("fc_") { id[3..id.len].clone() } else { id }
+    let key = normalized_call_id(id)
     let args = f.text(item, "arguments") ?? ""
     let name = f.text(item, "name") ?? return false
     if done && a.slot(index) is .Some(i) && !a.tools[i].args.is_empty() && !args.is_empty() {

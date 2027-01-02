@@ -140,10 +140,10 @@ export function convertRequest(request, options, path, headersForTargetProtocol)
   const stream = options.streamRequested == null ? 2 : Number(options.streamRequested);
   const tuple = native.convert(request.body, from, to, stream | (options.structuredOutput === true ? 4 : 0));
   if (!tuple) return null;
-  const [body, requestedModel, streamRequested] = tuple;
+  const [body, requestedModel, streamRequested, includeReasoning] = tuple;
   const headers = headersForTargetProtocol(request.headers, options.to);
   if (to === 2) headers['x-antseed-client-stream-requested'] = String(streamRequested);
-  return { request: { ...request, path, headers, body }, streamRequested, requestedModel, includeReasoning: false };
+  return { request: { ...request, path, headers, body }, streamRequested, requestedModel, includeReasoning };
 }
 
 // The adapter interprets reported counts and maps them to the target's

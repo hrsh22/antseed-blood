@@ -64,8 +64,7 @@ pub fn size(mut p: std.json.Pull, src: [u8]) -> u64 fails { std.json.Bad, Unsupp
         .Str => {
             p.skip_value()?
             let end = p.offset()
-            let first = std.bytes.find_byte(src, start, end, '\\')
-            if first < end && (unstable_escape(src, first, end, 'u') || unstable_escape(src, first, end, '/')) { fail Unsupported {} }
+            if !stable_escapes(src, start, end) { fail Unsupported {} }
             end - start
         }
         .Bool => if p.read_bool()? { 4 } else { 5 },
@@ -114,17 +113,44 @@ priv fn stable_number(raw: [u8]) -> bool {
     first - point <= 6 && raw.len - first <= 15
 }
 
-/// Only unicode and solidus escapes change on JSON.stringify. A literal
-/// backslash before a 'u' or slash is ordinary user text.
-priv fn unstable_escape(src: [u8], start: u64, end: u64, c: u8) -> bool {
-    let pos = start
-    while pos < end {
-        pos = std.bytes.find(src, pos, end, ['\\', c])
-        if pos == end { return false }
-        let i = pos
-        while i > start && src[i - 1] == '\\' { i -= 1 }
-        if (pos - i) % 2 == 0 { return true }
-        pos += 2
+/// Set the high bit of each matching lane. Addition cannot carry across
+/// lanes after masking, even when two escapes are adjacent.
+@inline(always)
+priv fn zeroes(x: u64) -> u64 {
+    let lo = 0x7f7f7f7f7f7f7f7fu64
+    (((x & lo).wrapping_add(lo)) | x | lo) ^ 0xffffffffffffffffu64
+}
+
+priv fn unquoted(src: [u8], start: u64, pos: u64) -> bool {
+    let i = pos
+    while i > start && src[i - 1] == '\\' { i -= 1 }
+    (pos - i) % 2 == 0
+}
+
+/// JSON.stringify changes only Unicode and slash escapes. Test eight
+/// adjacent pairs together and examine quoting only for actual matches.
+fn stable_escapes(src: [u8], start: u64, end: u64) -> bool {
+    let pos = std.bytes.find_byte(src, start, end, '\\')
+    if pos == end { return true }
+    // Most strings have neither pair. Let the library skip that span
+    // before checking parity in paths containing literal backslashes.
+    let unicode = std.bytes.find(src, pos, end, "\\u")
+    pos = std.bytes.find(src, pos, unicode, "\\/")
+    if pos == end { return true }
+    while pos + 8 < end {
+        let a = std.bytes.load_u64_le(src, pos)
+        let b = std.bytes.load_u64_le(src, pos + 1)
+        let matches = zeroes(a ^ 0x5c5c5c5c5c5c5c5cu64) &
+            (zeroes(b ^ 0x7575757575757575u64) | zeroes(b ^ 0x2f2f2f2f2f2f2f2fu64))
+        while matches != 0 {
+            if unquoted(src, start, pos + matches.trailing_zeros()/8) { return false }
+            matches = matches & (matches - 1)
+        }
+        pos += 8
     }
-    false
+    while pos + 1 < end {
+        if src[pos] == '\\' && (src[pos+1] == '/' || src[pos+1] == 'u') && unquoted(src, start, pos) { return false }
+        pos += 1
+    }
+    true
 }

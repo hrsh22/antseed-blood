@@ -163,6 +163,9 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
     const tools = prompt.startsWith('[');
     const expected = prompt === '[calls]' ? '' : 'You said: ' + prompt;
     const body = dst === 2 ? { model, input: prompt, stream } : { ...chat(prompt, stream), max_tokens: 40 };
+    body.temperature = 0.35;
+    body.top_p = 0.9;
+    body[dst === 1 ? 'stop_sequences' : 'stop'] = ['<end>'];
     const response = await ask(body, { path: paths[dst], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
     assert.equal(response.status, 200, from + ' to ' + to + ': ' + response.text.slice(0, 200));
     assert.equal(response.headers['x-antseed-peer-id'], sellers[src]);

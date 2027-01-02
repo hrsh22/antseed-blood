@@ -128,6 +128,14 @@ for (const space of [0, 2]) {
     messages: [{role: 'user', content: 'abcde '.repeat(16666)}] }, null, space));
   compare('route decimal 100 KB indent ' + space, () => route(original, bytes), () => route(migrated, bytes));
 }
+// Try every byte lane and the transition to the scalar tail. A literal
+// backslash before a slash or a 'u' must not hide a following real escape.
+for (let at = 0; at < 24; at++) for (const c of ['u0061', '/']) for (const run of [1, 2, 3, 4]) {
+  const value = '\\\\user/' + 'x'.repeat(at) + '\\'.repeat(run) + c;
+  const body = Buffer.from('{"model":"antseed","messages":[{"role":"user","content":"' + value + '"}]}');
+  assert.equal(!!native.openRoute({}, body), run % 2 === 0);
+  checkBody(body);
+}
 for (const extra of ['0.0000001', '-0.0', '1.25e2', '1.12345678901234567', '1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '{"z":0,"2":true}', '"\\u0061"', '"\\ud800"', '"\\/"', '[1, 2]']) {
   const raw = Buffer.from(`{"model":"antseed","messages":[{"role":"user","content":"hello","extra":${extra}}]}`);
   assert.equal(native.rewrite(raw, { model: target }, false), null, extra);

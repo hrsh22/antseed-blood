@@ -331,25 +331,27 @@ static napi_value reports(napi_env env, napi_callback_info info) {
 
 static napi_value convert(napi_env env, napi_callback_info info) {
     size_t argc = 4;
-    napi_value args[4], result, model, requested;
+    napi_value args[4], result, model, requested, reasoning;
     bytes src;
     uint32_t from, to, stream;
-    uint64_t meta[3];
+    uint64_t meta[4];
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
     if (argc != 4 || !read_bytes(env, args[0], &src)) return invalid(env);
     CHECK(napi_get_value_uint32(env, args[1], &from));
     CHECK(napi_get_value_uint32(env, args[2], &to));
     CHECK(napi_get_value_uint32(env, args[3], &stream));
     destination dest = { env, NULL };
-    if (!antseed_convert(src.data, src.len, from, to, stream, meta, 3, (uintptr_t)&dest)) return miss(env);
+    if (!antseed_convert(src.data, src.len, from, to, stream, meta, 4, (uintptr_t)&dest)) return miss(env);
     if (meta[0] > src.len || meta[1] > src.len - meta[0]) return invalid(env);
     napi_value body = dest.value;
     CHECK(napi_create_string_utf8(env, (const char *)src.data + meta[0], meta[1], &model));
     CHECK(napi_get_boolean(env, meta[2] != 0, &requested));
-    CHECK(napi_create_array_with_length(env, 3, &result));
+    CHECK(napi_get_boolean(env, meta[3] != 0, &reasoning));
+    CHECK(napi_create_array_with_length(env, 4, &result));
     CHECK(napi_set_element(env, result, 0, body));
     CHECK(napi_set_element(env, result, 1, model));
     CHECK(napi_set_element(env, result, 2, requested));
+    CHECK(napi_set_element(env, result, 3, reasoning));
     return result;
 }
 

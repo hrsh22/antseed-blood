@@ -335,6 +335,9 @@ implementation when an input falls outside a supported case.
   Blood can derive a session key from the first genuine user turn, including Unicode text.
   Explicit session identifiers still take priority. Antseed handles ambiguous spellings,
   complex markup and noncanonical numbers.
+- For text requests the optional buyer translates temperature, top-p, stop sequences and
+  reasoning effort. It passes the caller's explicit reasoning preference separately to Antseed's
+  response renderer, following each protocol's opt-in rules.
 - Blood converts text, common image blocks, function calls and results, tool definitions and
   named schemas in all six directions between Chat Completions, Responses and Messages. The
   CLI decides whether the destination supports structured output. Antseed handles complex

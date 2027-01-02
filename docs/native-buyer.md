@@ -152,7 +152,8 @@ above. It includes a signed withdrawal during a live stream and a later restorat
   credentials, cookies and routing headers are excluded from seller requests.
 - Supported text protocols are `openai-chat-completions`, `anthropic-messages` and
   `openai-responses`. The buyer prefers a matching protocol at the same policy rank.
-  All six directions accept text requests and translate JSON and fragmented streams,
+  All six directions accept text requests with temperature, top-p and stop sequences.
+  They translate JSON and fragmented streams,
   including text followed by parallel function calls. Text streams immediately. The
   buyer validates the full group of tool arguments before emitting any call. Private
   thinking is omitted during translation. Use a matching protocol for provider-specific

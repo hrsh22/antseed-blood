@@ -22,11 +22,7 @@ fn quoted(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, Unsupported 
         i = i + 1
     }
     if i >= text.len { fail Unsupported {} }
-    let pos = std.bytes.find_byte(text, 0, text.len, '\\')
-    while pos < text.len {
-        if pos + 1 >= text.len || text[pos + 1] == 'u' || text[pos + 1] == '/' { fail Unsupported {} }
-        pos = std.bytes.find_byte(text, pos + 2, text.len, '\\')
-    }
+    if !stable_escapes(text, 0, text.len) { fail Unsupported {} }
     let size = text.len + 2
     (p.offset() - size, p.offset())
 }
@@ -123,6 +119,7 @@ priv fn convert(src: [u8], source: u32, target: u32, stream_override: u32, mut i
     let model: u64 = 0
     let model_len: u64 = 0
     let max_tokens: Option<u64> = .None
+    let opts = Options {}
     let system = Turn { role: "system", start: 0, end: 0 }
     let turns: Vec<Turn> = Vec.new()
     while p.next_field_key()? is .Some(key) {
@@ -163,7 +160,7 @@ priv fn convert(src: [u8], source: u32, target: u32, stream_override: u32, mut i
             }
             if turns.len() == 0 { fail Unsupported {} }
         } else if std.bytes.eq(key, "service") { p.skip_value()? }
-        else { fail Unsupported {} }
+        else { let name = key.to_vec(); opts.take(name.view_of(), source, mut p, src)? }
     }
     if model == 0 || turns.len() == 0 || !p.at_end() { fail Unsupported {} }
     if stream_override < 2u32 { stream = stream_override == 1u32 }
@@ -203,13 +200,20 @@ priv fn convert(src: [u8], source: u32, target: u32, stream_override: u32, mut i
         dst.push_str(if target == 2u32 { ",\"max_output_tokens\":" } else { ",\"max_tokens\":" })
         dst.push_u64(n)
     }
+    if opts.requested(source) {
+        // Only a caller able to return the opt-in can transform this request.
+        if info.len != 4 { fail Unsupported {} }
+        info[3] = 1
+    }
+    opts.render(src, target, mut dst)
     dst.push_byte('}')
     dst
 }
 
 /// Owned output for the native transport and the synchronous Node sink.
 pub fn transcode(src: [u8], source: u32, target: u32, stream: u32, mut info: [u64]) -> Option<std.bytes.Bytes> {
-    if info.len != 3 || target > 2u32 || source > 2u32 || source == target { return .None }
+    if (info.len != 3 && info.len != 4) || target > 2u32 || source > 2u32 || source == target { return .None }
+    if info.len == 4 { info[3] = 0 }
     let mode = stream & 3u32
     let simple: Option<std.bytes.Bytes> = try convert(src, source, target, mode, mut info)
     if simple is .Some(_) { return simple }

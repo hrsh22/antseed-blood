@@ -1,0 +1,89 @@
+/// Generation controls for the text path. Carry the requester's explicit
+/// reasoning opt-in separately from the effort sent to the seller.
+namespace adapter
+
+@derive(Copy)
+struct Span { start: u64 = 0, end: u64 = 0 }
+
+struct Options {
+    temperature: Span = Span {},
+    top_p: Span = Span {},
+    stop: Span = Span {},
+    effort: Option<str> = .None,
+    thinking: Option<str> = .None,
+    include: Option<bool> = .None,
+}
+
+priv fn stable_span(mut p: std.json.Pull, src: [u8]) -> Span fails { std.json.Bad, Unsupported } {
+    let start = std.json.skip_ws(src, p.offset())
+    let n = size(mut p, src)?
+    if start + n != p.offset() { fail Unsupported {} }
+    Span { start, end: p.offset() }
+}
+
+fn Options.take(mut o: Options, key: [u8], source: u32, mut p: std.json.Pull, src: [u8]) fails { std.json.Bad, Unsupported } {
+    if std.bytes.eq(key, "temperature") && o.temperature.end == 0 {
+        if !(p.peek_kind()? is .Number) { fail Unsupported {} }
+        o.temperature = stable_span(mut p, src)?
+    } else if std.bytes.eq(key, "top_p") && o.top_p.end == 0 {
+        if !(p.peek_kind()? is .Number) { fail Unsupported {} }
+        o.top_p = stable_span(mut p, src)?
+    } else if std.bytes.eq(key, if source == 1u32 { "stop_sequences" } else { "stop" }) && o.stop.end == 0 {
+        if !(p.peek_kind()? is .Array) && (source == 1u32 || !(p.peek_kind()? is .Str)) { fail Unsupported {} }
+        o.stop = stable_span(mut p, src)?
+    } else if source == 0u32 && std.bytes.eq(key, "reasoning_effort") && o.effort is .None {
+        o.effort = .Some(std.json.key_str(p.read_str_raw()?)?)
+    } else if source == 2u32 && std.bytes.eq(key, "include") && o.include is .None {
+        p.enter_array()?
+        let include = false
+        while p.next_elem_kind()? is .Some(_) {
+            if std.json.key_str(p.read_str_raw()?)? == "reasoning.encrypted_content" { include = true }
+        }
+        o.include = .Some(include)
+    } else if source == 1u32 && std.bytes.eq(key, "thinking") && o.thinking is .None {
+        let span = stable_span(mut p, src)?
+        let raw = src[span.start..span.end]
+        let obj = rich_fields(raw, ["type", "budget_tokens"])?
+        let value = obj.get(raw, "type")
+        if !string_value(value) { fail Unsupported {} }
+        o.thinking = .Some(std.json.key_str(value[1..value.len-1])?)
+    } else if source != 0u32 && std.bytes.eq(key, if source == 1u32 { "output_config" } else { "reasoning" }) && o.effort is .None {
+        let span = stable_span(mut p, src)?
+        let raw = src[span.start..span.end]
+        let obj = rich_fields(raw, ["effort"])?
+        let value = obj.get(raw, "effort")
+        if !string_value(value) { fail Unsupported {} }
+        o.effort = .Some(std.json.key_str(value[1..value.len-1])?)
+    } else { fail Unsupported {} }
+}
+
+fn Options.render(o: Options, src: [u8], target: u32, mut out: std.bytes.Bytes) {
+    if o.effort is .Some(effort) && !effort.is_empty() && o.thinking != .Some("disabled") {
+        if target == 0u32 {
+            out.push_str(",\"reasoning_effort\":")
+            std.json.push_str_bytes(mut out, effort)
+        } else if target == 1u32 && effort == "none" {
+            out.push_str(",\"thinking\":{\"type\":\"disabled\"}")
+        } else {
+            out.push_str(if target == 2u32 { ",\"reasoning\":{\"effort\":" } else { ",\"output_config\":{\"effort\":" })
+            if target == 1u32 && effort == "minimal" { out.push_str("\"low\"") }
+            else { std.json.push_str_bytes(mut out, effort) }
+            out.push_byte('}')
+        }
+    }
+    if o.temperature.end > 0 { out.push_str(",\"temperature\":"); out.push_bytes(src[o.temperature.start..o.temperature.end]) }
+    if o.top_p.end > 0 { out.push_str(",\"top_p\":"); out.push_bytes(src[o.top_p.start..o.top_p.end]) }
+    if o.stop.end > 0 {
+        let list = target == 1u32 && src[o.stop.start] == '"'
+        out.push_str(if target == 1u32 { ",\"stop_sequences\":" } else { ",\"stop\":" })
+        if list { out.push_byte('[') }
+        out.push_bytes(src[o.stop.start..o.stop.end])
+        if list { out.push_byte(']') }
+    }
+}
+
+fn Options.requested(o: Options, source: u32) -> bool {
+    if source == 0u32 { return o.effort is .Some(e) && e != "none" }
+    if source == 1u32 { return o.thinking == .Some("enabled") || o.thinking == .Some("adaptive") }
+    o.include ?? false
+}

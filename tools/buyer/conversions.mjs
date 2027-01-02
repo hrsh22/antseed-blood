@@ -34,6 +34,23 @@ export function conversions(stock, buyer, native, compare) {
     check({ ...request(i, 'hi'), tools: [{ name: 'lookup', input_schema: { type: 'object' } }] });
     check({ ...request(i, 'hi'), temperature: 0.15, stream: false, model: ' a ' });
     if (i === 2) check({ model: 'test', input: 'raw prompt' });
+    for (const effort of ['none', 'minimal', 'high']) {
+      for (const optIn of [false, true]) {
+        const controls = [
+          { reasoning_effort: effort, stop: 'end\n' },
+          { thinking: { type: optIn ? 'adaptive' : 'disabled' }, output_config: { effort }, stop_sequences: ['end', '完'] },
+          { reasoning: { effort }, include: optIn ? ['reasoning.encrypted_content'] : [], stop: ['end'] },
+        ][i];
+        const doc = { ...request(i, 'hi'), ...controls, temperature: 0.35, top_p: 0.9 };
+        check(doc);
+        const actual = native.convertRequest(req(doc), options, '/', () => ({}));
+        assert.ok(actual, from + ' generation options to ' + to);
+        assert.equal(actual.includeReasoning, i === 0 ? effort !== 'none' : optIn);
+      }
+    }
+    if (i === 1) check({ ...request(i, 'hi'), thinking: { type: 'enabled', budget_tokens: 128 } });
+    const sampling = req({ ...request(i, 'text '.repeat(20000)), temperature: 0.35, top_p: 0.9 });
+    compare('sampling ' + i + '→' + j, () => stock.transformRequest(sampling, options), () => buyer.transformRequest(sampling, options));
     for (const [label, obj] of [['prompt', request(i, 'test '.repeat(20000))], ['history', request(i, 'turn', 'system', 200)]]) {
       const input = req(obj);
       assert.ok(native.convertRequest(input, options, '/', () => ({})));

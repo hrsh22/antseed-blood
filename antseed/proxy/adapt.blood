@@ -268,7 +268,7 @@ priv fn Adapter.event(mut a: Adapter, src: [u8], mut out: std.bytes.Bytes) -> bo
         }
         "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
             let index = index_of(obj, src, "output_index") ?? return false
-            let id = obj.text(src, "call_id") ?? ""
+            let id = normalized_call_id(obj.text(src, "call_id") ?? "")
             if kind == "response.function_call_arguments.delta" {
                 return a.tool(index, id, "", obj.text(src, "delta") ?? return false, false)
             }
