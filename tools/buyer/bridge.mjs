@@ -137,6 +137,24 @@ export function httpFrame(kind, type, id, value, max) {
   }
   return native.wire(kind, type, id, kind ? value.statusCode : 0, count, labels, value.body ?? new Uint8Array(), max);
 }
+// Apply a complete observation atomically to the same state used by
+// the stock tracker for multiple choices, loose lines and unusual events.
+export function applyQuality(t, chunk) {
+  const f = native.quality(chunk);
+  if (!f) return false;
+  if (f & 1) t.sawEvent = true;
+  if (f & 2) t.content.recognised = true;
+  if (f & 4) t.content.answered = true;
+  if (f & 8) t.choices.feed(0, f & (128 | 256 | 512) ? 'finished' : null);
+  if (f & 16) t.anthropicStream = true;
+  if (f & 32) t.ended = true;
+  if (f & 64) t.hasError = true;
+  if (f & 128) t.finishReason = 'stop';
+  if (f & 256) { t.finishReason = 'length'; t.content.truncated = true; }
+  if (f & 512) t.finishReason = 'tool_call';
+  return true;
+}
+
 export const policy = native.policy;
 export const classify = native.classify;
 export const catalog = native.catalog;

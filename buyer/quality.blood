@@ -1,0 +1,147 @@
+/// apps/cli/src/proxy/response-quality.ts. Only the common, complete
+/// events enter this path. All uncertainty returns to the stock tracker
+/// before it changes any state.
+namespace buyer
+
+// Bit layout shared with applyQuality in the bridge.
+priv const SEEN: u32 = 1u32
+priv const KNOWN: u32 = 2u32
+priv const ANSWER: u32 = 4u32
+priv const CHAT: u32 = 8u32
+priv const ANTHROPIC: u32 = 16u32
+priv const ENDED: u32 = 32u32
+priv const ERROR_EVENT: u32 = 64u32
+priv const STOP: u32 = 128u32
+priv const LENGTH: u32 = 256u32
+priv const TOOL: u32 = 512u32
+
+priv fn visible(raw: [u8]) -> bool fails { UseJS } {
+    // Match String.trim. A Unicode escape can hide whitespace.
+    let pos: u64 = 0
+    while pos < raw.len {
+        let c = raw[pos]
+        if c == '\\' { fail UseJS {} }
+        if c >= 128 {
+            let d = std.bytes.decode_utf8_at(raw, pos) ?? fail UseJS {}
+            if d.c == 0x85u32 || (d.c != 0xFEFFu32 && !std.text.is_whitespace(d.c)) { return true }
+            pos = pos + d.len
+        } else {
+            if c > 32 { return true }
+            pos = pos + 1
+        }
+    }
+    false
+}
+
+priv fn choice(mut p: std.json.Pull) -> u32 fails { std.json.Bad, UseJS } {
+    p.enter_array()?
+    if p.next_elem_kind()? is .None { fail UseJS {} }
+    p.enter_object()?
+    let flags = SEEN | CHAT
+    let index = false
+    let finish = false
+    while p.next_field_key()? is .Some(k) {
+        if std.bytes.eq(k, "index") && !index {
+            if p.read_u64()? != 0 { fail UseJS {} }
+            index = true
+        } else if std.bytes.eq(k, "delta") && (flags & KNOWN) == 0u32 {
+            p.enter_object()?
+            flags = flags | KNOWN
+            let content = false
+            while p.next_field_key()? is .Some(field) {
+                if !content && std.bytes.eq(field, "content") {
+                    content = true
+                    if visible(p.read_str_raw()?)? { flags = flags | ANSWER }
+                } else if std.bytes.eq(field, "role") || std.bytes.eq(field, "reasoning_content") { p.skip_value()? }
+                else { fail UseJS {} }
+            }
+        } else if std.bytes.eq(k, "finish_reason") && !finish {
+            finish = true
+            if p.peek_kind()? is .Null { p.read_null()? }
+            else {
+                let reason = p.read_str_raw()?
+                if std.bytes.eq(reason, "stop") { flags = flags | STOP }
+                else if std.bytes.eq(reason, "length") { flags = flags | LENGTH }
+                else if std.bytes.eq(reason, "tool_calls") { flags = flags | TOOL }
+                else { fail UseJS {} }
+            }
+        } else if std.bytes.eq(k, "logprobs") { p.skip_value()? }
+        else { fail UseJS {} }
+    }
+    if p.next_elem_kind()? is .Some(_) || (flags & KNOWN) == 0u32 { fail UseJS {} }
+    flags
+}
+
+priv fn inspect(data: [u8], name: [u8]) -> u32 fails { std.json.Bad, UseJS } {
+    if std.bytes.eq(data, "[DONE]") && name.len == 0 { return ENDED }
+    let p = std.json.Pull.with_surrogates(data, .Reject)
+    p.enter_object()?
+    let flags: u32 = 0
+    let kind: u32 = 0
+    let delta: u32 = 0
+    let error = false
+    while p.next_field_key()? is .Some(k) {
+        if std.bytes.eq(k, "choices") && flags == 0u32 {
+            flags = choice(mut p)?
+        } else if std.bytes.eq(k, "type") && kind == 0u32 {
+            let t = p.read_str_raw()?
+            if name.len != 0 && !std.bytes.eq(name, t) { fail UseJS {} }
+            if std.bytes.eq(t, "content_block_delta") { kind = 1u32 }
+            else if std.bytes.eq(t, "response.output_text.delta") { kind = 2u32 }
+            else if std.bytes.eq(t, "message_stop") { kind = 3u32 }
+            else if std.bytes.eq(t, "error") { kind = 4u32 }
+            else if std.bytes.eq(t, "response.failed") { kind = 5u32 }
+            else { fail UseJS {} }
+        } else if std.bytes.eq(k, "delta") && delta == 0u32 {
+            if p.peek_kind()? is .Str {
+                if !visible(p.read_str_raw()?)? { fail UseJS {} }
+                delta = 2u32
+            } else {
+                let (at, n) = text_delta(mut p)?
+                if at == 0 { fail UseJS {} }
+                delta = if visible(data[at..at + n])? { 1u32 } else { 3u32 }
+            }
+        } else if std.bytes.eq(k, "error") && !error && p.peek_kind()? is .Object {
+            error = true
+            p.skip_value()?
+        } else if std.bytes.eq(k, "response") || std.bytes.eq(k, "content_block") ||
+                std.bytes.find_byte(k, 0, k.len, '\\') != k.len { fail UseJS {} }
+        else if std.bytes.eq(k, "object") {
+            let obj = p.read_str_raw()?
+            if std.bytes.eq(obj, "response") || std.bytes.find_byte(obj, 0, obj.len, '\\') != obj.len { fail UseJS {} }
+        } else if std.bytes.eq(k, "type") || std.bytes.eq(k, "choices") ||
+                std.bytes.eq(k, "error") || std.bytes.eq(k, "delta") { fail UseJS {} }
+        else { p.skip_value()? }
+    }
+    if !p.at_end() || (name.len > 0 && kind == 0u32) { fail UseJS {} }
+    if flags != 0u32 && kind == 0u32 && !error { return flags }
+    if flags != 0u32 { fail UseJS {} }
+    if kind == 5u32 { return SEEN | ERROR_EVENT | ENDED }
+    if kind == 4u32 || (error && kind == 0u32) { return SEEN | ERROR_EVENT }
+    if error { fail UseJS {} }
+    if kind == 3u32 { return SEEN | ANTHROPIC | ENDED }
+    if kind == 1u32 && (delta == 1u32 || delta == 3u32) {
+        return SEEN | ANTHROPIC | KNOWN | (if delta == 1u32 { ANSWER } else { 0u32 })
+    }
+    if kind == 2u32 && delta == 2u32 { return SEEN | KNOWN | ANSWER }
+    fail UseJS {}
+}
+
+@export("antseed_quality")
+pub fn quality(src: [u8]) -> u32 {
+    if src.len < 7 || !std.bytes.ends_with(src, "\n\n") { return 0 }
+    let end = src.len - 2
+    let start: u64 = 0
+    let name = src[0..0]
+    if std.bytes.starts_with(src, "event: ") {
+        let lf = std.bytes.find_byte(src, 7, src.len, '\n')
+        if lf >= end { return 0 }
+        name = src[7..lf]
+        start = lf + 1
+    }
+    if !std.bytes.starts_with(src[start..end], "data:") { return 0 }
+    start = start + 5
+    if start < end && src[start] == ' ' { start = start + 1 }
+    if std.bytes.find_byte2(src, start, end, '\r', '\n') != end { return 0 }
+    inspect(src[start..end], name) ?? 0
+}

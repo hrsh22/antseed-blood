@@ -366,6 +366,19 @@ static napi_value classify(napi_env env, napi_callback_info info) {
     return result;
 }
 
+// Scalar results borrow the input only until the synchronous call returns.
+#define SCAN(fn, symbol) \
+static napi_value fn(napi_env env, napi_callback_info info) { \
+    size_t argc = 1; napi_value arg, result; bytes input; \
+    CHECK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL)); \
+    if (!argc || !read_bytes(env, arg, &input)) return miss(env); \
+    uint32_t value = symbol(input.data, input.len); \
+    if (!value && blood_last_trap_code()) return miss(env); \
+    CHECK(napi_create_uint32(env, value, &result)); \
+    return result; \
+}
+SCAN(quality, antseed_quality)
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -378,7 +391,8 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+    const napi_property_descriptor methods[] = {
+        METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

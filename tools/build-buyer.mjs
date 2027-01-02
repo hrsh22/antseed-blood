@@ -42,6 +42,17 @@ function requests(source) {
     'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
 }
 
+function quality(source) {
+  const feed = 'const text = this.decoder.decode(chunk, { stream: true });';
+  return "import { applyQuality } from './blood.mjs';\n" + replace(source, feed, `if (this.bloodReady && chunk.length <= MAX_SSE_EVENT_CHARS && applyQuality(this, chunk)) return;
+        // Let TextDecoder consume the initial BOM. A blank line guarantees
+        // neither the UTF-8 decoder nor the line scanner has pending bytes.
+        const n = chunk.length;
+        this.bloodReady = n >= 2 && chunk[n-1] === 10 &&
+            (chunk[n-2] === 10 || (chunk[n-2] === 13 && chunk[n-3] === 10));
+        ${feed}`);
+}
+
 function identity(source) {
   source = replace(source, 'syntheticSessionKeyFromBody(body)', 'syntheticSessionKeyFromBody(body, rawBody)');
   source = replace(source, 'syntheticSessionKeyFromBody(parsedBody)', 'syntheticSessionKeyFromBody(parsedBody, rawBody)');
@@ -247,7 +258,7 @@ try {
     mkdirSync(dirname(local), { recursive: true });
     symlinkSync(dep, local, 'dir');
   }
-  for (const [name, patch] of [['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
+  for (const [name, patch] of [['response-quality', quality], ['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
     const file = join(modules, name + '.js');
     writeFileSync(file, patch(read(file)));
     run(process.execPath, ['--check', file]);
