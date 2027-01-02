@@ -3,9 +3,9 @@
 namespace gateway.store
 
 @derive(Copy, Eq)
-pub enum Report { Usage, Requests }
+pub enum ConsoleRead { Usage, Requests, Profile, Keys, DenyPeers }
 
-priv struct Viewer {
+struct Viewer {
     admin: bool,
     member: str,
     key: Option<str> = .None,
@@ -124,7 +124,7 @@ fn report_filters(alias: str, args: [sqlite.Value]) -> str {
     filters
 }
 
-priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: Report, now: u64, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: ConsoleRead, now: u64, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let workspace = param(q, "workspace")
     let usage = kind == .Usage
     let router = gateway.models.trim(param(q, "router")).lower()
@@ -145,13 +145,27 @@ priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: Report, now: u6
     if usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi)? }
 }
 
-pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryParams, kind: Report, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, kind: ConsoleRead, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    match kind {
+        .Profile => if who.key is .Some(_) { s.visible_keys(who, q, now, true)? } else { s.profile(who)? },
+        .Keys => s.visible_keys(who, q, now, false)?,
+        // RequestLog looks up peer labels even for key sessions. Match
+        // authorize() without looking up or exposing any peers.
+        .DenyPeers => if who.key is .Some(_) {
+            .Some(r#"{"error":{"code":"forbidden","message":"This route is not available to this session"}}"#)
+        } else { .None },
+        .Usage | .Requests => {
+            let .Some(keys) = s.audience(who, param(q, "workspace"))? else { return .None }
+            s.report(q, kind, now, move keys)?
+        }
+    }
+}
+
+pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryParams, kind: ConsoleRead, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let _ = s.db.run("BEGIN", [])?
     let viewer = s.viewer(hash, bearer, now) catch { e => { s.db.rollback(); fail e } }
     let .Some(who) = viewer else { s.db.rollback(); return .None }
-    let audience = s.audience(who, param(q, "workspace")) catch { e => { s.db.rollback(); fail e } }
-    let .Some(keys) = audience else { s.db.rollback(); return .None }
-    let body = s.report(q, kind, now, move keys) catch { e => { s.db.rollback(); fail e } }
+    let body = s.console_body(who, q, kind, now) catch { e => { s.db.rollback(); fail e } }
     if body is .None || !who.touch { s.db.rollback(); return body }
     s.touch_console(hash, bearer, now)?
     body

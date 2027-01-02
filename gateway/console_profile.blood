@@ -1,0 +1,169 @@
+/// The read-only part of gateway/auth/index.ts and console-api/serialize.ts.
+/// Only select public credential metadata and key hints, never key material.
+namespace gateway.store
+
+fn write_limits(mut w: std.json.Writer, name: str, row: sqlite.Row, start: u64) -> bool {
+    w.key(name)
+    w.begin_object()
+    let i = start
+    for field in ["daily", "weekly", "monthly", "total"] {
+        if row.values[i] is .Null { w.field_null(field) }
+        else {
+            let amount = row.count(i) ?? return false
+            if amount > MAX_SAFE { return false }
+            w.field_str(field, gateway.limits.exact(amount))
+        }
+        i = i + 1
+    }
+    w.end_object()
+    true
+}
+
+/// The CLI writes normalized policies. Validate before copying the stored
+/// form, which retains list references that the execution policy expands.
+fn write_policy(mut w: std.json.Writer, name: str, policy: Option<str>) -> bool {
+    let .Some(raw) = policy else { w.field_null(name); return true }
+    let _ = gateway.policy.read(raw, gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }) ?? return false
+    w.key(name)
+    w.raw(raw) ?? return false
+    true
+}
+
+fn Store.profile(mut s: Store, who: Viewer) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    if who.member.is_empty() { return .None }
+    let args = [sqlite.text(who.member)]
+    let sql = """
+        SELECT id,label,email,org_role,status,daily_limit_usdc,weekly_limit_usdc,monthly_limit_usdc,total_limit_usdc,
+          routing_policy,max_keys,created_at FROM members WHERE id=?1 AND status='active'
+        """
+    let .Some(m) = s.db.first(sql, args)? else { return .None }
+    let credentials = s.db.rows("SELECT id,kind,label,created_at,last_used_at FROM auth_credentials WHERE member_id=?1 ORDER BY created_at,id", args)?
+    let workspaces = if who.admin {
+        """
+        SELECT w.id,w.name,w.is_default,COALESCE(wm.role,'admin') FROM workspaces w
+        LEFT JOIN workspace_members wm ON wm.workspace_id=w.id AND wm.member_id=?1
+        WHERE w.deleted_at IS NULL ORDER BY w.is_default DESC,w.created_at,w.id
+        """
+    } else {
+        """
+        SELECT w.id,w.name,w.is_default,wm.role FROM workspace_members wm JOIN workspaces w ON w.id=wm.workspace_id
+        WHERE wm.member_id=?1 AND w.deleted_at IS NULL
+        """
+    }
+    let roles = s.db.rows(workspaces, args)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "member")
+    w.key("me")
+    w.begin_object()
+    w.key("member")
+    w.begin_object()
+    w.field("id", m.text(0))
+    w.field("label", m.text(1))
+    w.field("email", m.text(2))
+    w.field("orgRole", m.text(3))
+    w.field("status", m.text(4))
+    w.key("credentials")
+    w.begin_array()
+    for c in credentials {
+        w.begin_object()
+        w.field("id", c.text(0))
+        w.field("kind", c.text(1))
+        w.field("label", c.text(2))
+        w.field("createdAt", c.int(3))
+        w.field("lastUsedAt", c.int(4))
+        w.end_object()
+    }
+    w.end_array()
+    if !write_limits(mut w, "limits", m, 5) || !write_policy(mut w, "routingPolicy", m.text(9)) { return .None }
+    w.field("maxKeys", m.int(10))
+    w.field("createdAt", m.int(11))
+    // Only an active member can have a profile.
+    w.field_bool("neverJoined", false)
+    w.end_object()
+    w.key("workspaces")
+    w.begin_array()
+    for r in roles {
+        w.begin_object()
+        w.key("workspace")
+        w.begin_object()
+        w.field("id", r.text(0))
+        w.field("name", r.text(1))
+        w.field_bool("isDefault", r.count(2) == .Some(1))
+        w.end_object()
+        w.field("role", r.text(3))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// keyAccess in console-api/handlers/keys.ts. Constrain the keys before
+/// joining their hourly counters, so a member never scans another key's
+/// history. UTC months begin on an exact hour.
+fn Store.visible_keys(mut s: Store, who: Viewer, q: std.url.QueryParams, now: u64, profile: bool) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    if !s.usage_ready()? { return .None }
+    let workspace = if profile { "" } else { param(q, "workspace") }
+    let member = if profile { "" } else { param(q, "member") }
+    let scope = if who.key is .Some(_) { "k.id=?2" } else if who.admin { "1" } else {
+        """
+        EXISTS (SELECT 1 FROM workspace_members wm JOIN workspaces ws ON ws.id=wm.workspace_id
+          WHERE wm.workspace_id=k.workspace_id AND wm.member_id=?2 AND ws.deleted_at IS NULL
+          AND (wm.role='admin' OR (wm.role='member' AND k.owner_member_id=?2)))
+        """
+    }
+    if !workspace.is_empty() { scope.push(" AND k.workspace_id=?3") }
+    if !member.is_empty() { scope.push(" AND k.owner_member_id=?4") }
+    let sql = """
+        SELECT k.id,k.label,k.key_hint,k.workspace_id,k.owner_member_id,k.buyer_identity,k.status,
+          k.daily_limit_usdc,k.weekly_limit_usdc,k.monthly_limit_usdc,k.total_limit_usdc,k.routing_policy,
+          k.owner_daily_limit_usdc,k.owner_weekly_limit_usdc,k.owner_monthly_limit_usdc,k.owner_total_limit_usdc,
+          k.owner_routing_policy,k.topup_enabled,k.expires_at,k.created_at,k.last_used_at,
+          SUM(CASE WHEN h.model<>'' THEN h.requests ELSE 0 END),COALESCE(SUM(h.spent_usdc),0),
+          SUM(CASE WHEN h.hour_start>=?1 THEN h.spent_usdc ELSE 0 END)
+        FROM api_keys k LEFT JOIN usage_hourly h ON h.key_id=k.id
+        WHERE $scope GROUP BY k.id ORDER BY k.created_at,k.id
+        """
+    let args: Vec<sqlite.Value> = [sqlite.int(gateway.limits.period_start(.Monthly, now))]
+    if !who.admin || !workspace.is_empty() || !member.is_empty() { args.push(sqlite.text(who.key ?? who.member)) }
+    if !workspace.is_empty() || !member.is_empty() { args.push(sqlite.text(workspace)) }
+    if !member.is_empty() { args.push(sqlite.text(member)) }
+    let rows = s.db.rows(sql, args)?
+    let w = std.json.Writer.new()
+    if profile {
+        if rows.len() != 1 || who.key is .None { return .None }
+        w.begin_object()
+        w.field_str("kind", "key")
+        w.key("me")
+        w.begin_object()
+        w.key("key")
+    } else { w.begin_array() }
+    for r in rows {
+        for i in 21..24 { if (r.count(i) ?? return .None) > MAX_SAFE { return .None } }
+        w.begin_object()
+        w.field("id", r.text(0))
+        w.field("label", r.text(1))
+        w.field("hint", r.text(2))
+        w.field_str("workspaceId", r.text(3) ?? "ws_default")
+        w.field("ownerMemberId", r.text(4))
+        w.field("buyerIdentity", r.text(5))
+        w.field("status", r.text(6))
+        if !write_limits(mut w, "limits", r, 7) || !write_policy(mut w, "routingPolicy", r.text(11)) { return .None }
+        if !write_limits(mut w, "ownerLimits", r, 12) || !write_policy(mut w, "ownerRoutingPolicy", r.text(16)) { return .None }
+        w.field_bool("topupEnabled", r.count(17) == .Some(1))
+        w.field("expiresAt", r.int(18))
+        w.field("createdAt", r.int(19))
+        w.field("lastUsedAt", r.int(20))
+        w.key("usage")
+        w.begin_object()
+        w.field("requests", r.int(21))
+        w.field_str("spent", gateway.limits.exact(r.count(22) ?? 0))
+        w.field_str("spentThisMonth", gateway.limits.exact(r.count(23) ?? 0))
+        w.end_object()
+        w.end_object()
+    }
+    if profile { w.end_object(); w.end_object() } else { w.end_array() }
+    .Some(w.finish())
+}

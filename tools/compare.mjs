@@ -360,6 +360,10 @@ if (!['catalogues', 'uploads'].includes(only)) {
   const db = new AuthDb(store.database, () => Date.now() - 120_000);
   const session = (principal) => ({ cookie: 'other=1; antseed_console=' + db.createSession(principal, { userAgent: null, ip: null }) });
   const owner = keys.team.key.ownerMemberId;
+  // The corrupt policy belongs to the admission tests. The console fixture
+  // uses records as normalized and written by the official store.
+  store.database.prepare('UPDATE api_keys SET routing_policy=NULL WHERE id=?').run(keys.brokenpolicy.key.id);
+  db.addCredential(owner, { kind: 'passkey', label: 'Test "α"', webauthnId: 'private-id', publicKey: new Uint8Array([1, 2]), counter: 1, transports: ['internal'] });
   auth.owner = session({ kind: 'member', memberId: owner });
   auth.idle = session({ kind: 'member', memberId: owner });
   store.database.prepare('UPDATE auth_sessions SET last_seen_at=1 WHERE id=?')
@@ -508,6 +512,12 @@ if (only === 'startup') {
   process.exit(0);
 }
 
+if (only === 'visit') {
+  const { measureVisit } = await import('./console-idle.mjs');
+  await measureVisit({ Side, auth, until });
+  process.exit(0);
+}
+
 if (only === 'idle') {
   const { measureIdle } = await import('./console-idle.mjs');
   await measureIdle({ Side, auth });
@@ -629,6 +639,23 @@ const groups = { consoleFiles: {
   'console script HEAD': consoleFile(bundle, 'HEAD'),
   ...Object.fromEntries(['css', 'svg', 'png'].map(ext => ['console ' + ext, consoleFile('/console/assets/' + files.find(name => name.endsWith('.' + ext)))])),
 }, consoleReads: {
+  'console owner profile with passkey metadata': consoleRead('auth/me'),
+  'console member profile': consoleRead('auth/me', auth.personal),
+  'console workspace admin profile': consoleRead('auth/me', auth.teamAdmin),
+  'console member with no workspaces': consoleRead('auth/me', auth.empty),
+  'console key profile with usage and owner limits': consoleRead('auth/me?workspace=' + teamId, auth.report),
+  'console key profile without usage': consoleRead('auth/me', auth.open),
+  'console key peer labels still denied': consoleRead('peers', auth.report),
+  'console all key summaries': consoleRead('keys'),
+  'console filtered keys by management token': consoleRead('keys?workspace=' + teamId, auth.token),
+  'console keys by member': consoleRead('keys?member=' + keys.team.key.ownerMemberId),
+  'console workspace admin keys': consoleRead('keys', auth.teamAdmin),
+  'console keys belonging to member': consoleRead('keys?workspace=' + teamId, auth.personal),
+  'console member cannot see a different owner': consoleRead('keys?member=' + keys.team.key.ownerMemberId, auth.personal),
+  'console member cannot see a different workspace': consoleRead('keys?workspace=ws_default', auth.personal),
+  'console keys for key holder': consoleRead('keys', auth.report),
+  'console key holder cannot escape by filter': consoleRead('keys?workspace=' + teamId, auth.report),
+  'console keys for empty member': consoleRead('keys', auth.empty),
   'console status owner': consoleRead('status'),
   'console status read-only token': consoleRead('status', auth.token),
   'console status hides host for a workspace admin': consoleRead('status', auth.teamAdmin),
@@ -698,12 +725,17 @@ const groups = { consoleFiles: {
   'console member with no keys': consoleRead('requests', auth.empty),
   'console role change with the same cookie': async side => {
     const requests = consoleRead('requests', auth.teamAdmin);
+    const list = consoleRead('keys?workspace=' + teamId, auth.teamAdmin);
+    assert.equal(JSON.parse((await list(side)).body).length, 2);
     const initial = await requests(side);
     assert.equal(JSON.parse(initial.body).requests.length, 2);
     const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
     try {
       db.prepare("UPDATE workspace_members SET role='member' WHERE workspace_id=? AND member_id=?").run(teamId, auth.teamAdminId);
     } finally { db.close(); }
+    assert.deepEqual(JSON.parse((await list(side)).body), []);
+    const profile = await consoleRead('auth/me', auth.teamAdmin)(side);
+    assert.equal(JSON.parse(profile.body).me.workspaces[0].role, 'member');
     const changed = await requests(side);
     assert.deepEqual(JSON.parse(changed.body).requests, []);
     return changed;
@@ -808,6 +840,11 @@ const groups = { consoleFiles: {
     return { ...read, body: info };
   },
 }, consoleFallback: {
+  'unsigned profile': consoleRead('auth/me', {}),
+  'forbidden token profile': consoleRead('auth/me', auth.token),
+  'revoked profile': consoleRead('auth/me', auth.revoked),
+  'disabled member key list': consoleRead('keys', auth.disabled),
+  'bad bearer overrides signed-in profile': consoleRead('auth/me', { ...auth.owner, authorization: 'Bearer invalid' }),
   'unsigned status': consoleRead('status', {}),
   'unsigned update': consoleRead('update', {}),
   'forbidden update for key': consoleRead('update', auth.report),
@@ -1117,7 +1154,7 @@ async function runGroup(group, cases, names) {
     ].some(Boolean);
     if (group.startsWith('console')) {
       for (const answer of answers) {
-        const expected = group !== 'consoleFallback' ? 200 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
+        const expected = name === 'console key peer labels still denied' ? 403 : group !== 'consoleFallback' ? 200 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
         assert.equal(answer.status, expected, name + ' ' + (answer.thrown ?? ''));
       }
       if (group === 'consoleReads' || group === 'consolePolls' || group === 'consoleFiles') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);

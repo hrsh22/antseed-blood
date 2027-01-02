@@ -1,5 +1,5 @@
 /// Read-only console API routes. Antseed still issues sessions, checks
-/// passkeys, handles sign-in and answers every refusal or unsupported query.
+/// passkeys, handles sign-in and answers unsupported queries.
 namespace gateway.server
 
 priv const CONSOLE_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
@@ -19,10 +19,17 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     let target = s.req.target.clone()
     let end = target.find("?") ?? target.len
     let path = target[0..end].clone()
-    let report = path == "/console/api/usage" || path == "/console/api/requests"
+    let local: Option<gateway.store.ConsoleRead> = match path {
+        "/console/api/usage" => .Some(.Usage),
+        "/console/api/requests" => .Some(.Requests),
+        "/console/api/auth/me" => .Some(.Profile),
+        "/console/api/keys" => .Some(.Keys),
+        "/console/api/peers" => .Some(.DenyPeers),
+        _ => .None,
+    }
     let branding = path == "/console/api/branding"
     if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
-    if !report && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
+    if local is .None && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
     if s.req.method != "GET" { return false }
     let auth = gateway.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
@@ -34,7 +41,7 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     }
     if secret.is_empty() || (bearer && !secret.starts_with("antseed_admin_")) { return false }
     let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
-    if !report {
+    let .Some(kind) = local else {
         let .Some(admin) = g.store.console_admin(hash, bearer, g.wall)? else { return false }
         if path == "/console/api/status" { return g.read_status(mut s, mut asking, move hash, bearer) }
         let result: Option<str> = if branding { g.store.branding()? } else if admin { g.update_info() } else { .None }
@@ -44,15 +51,14 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     }
     let query = if end < target.len { target[end..target.len].clone() } else { "" }
     let params = std.url.QueryParams.parse(query) ?? return false
-    let kind: gateway.store.Report = if path == "/console/api/usage" { .Usage } else { .Requests }
     let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall)? else { return false }
-    g.console_reply(mut s, body)
+    g.console_reply(mut s, body, if kind == .DenyPeers { 403u16 } else { 200u16 })
     true
 }
 
-fn Gateway.console_reply(mut g: Gateway, mut s: Session, body: str) needs { gateway.Os } {
+fn Gateway.console_reply(mut g: Gateway, mut s: Session, body: str, status: u16 = 200u16) needs { gateway.Os } {
     s.handed = false
-    g.answer(mut s, 200u16, console_headers("no-store"), std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
+    g.answer(mut s, status, console_headers("no-store"), std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
 }
 
 fn console_headers(cache: str) -> Vec<gateway.http1.Header> {

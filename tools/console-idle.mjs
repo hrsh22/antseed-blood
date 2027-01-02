@@ -65,3 +65,49 @@ export async function measureIdle({ Side, auth }) {
     await side.buyer.stop();
   }
 }
+
+// Time to the first signed-in view in a fresh browser context. Count
+// helper launches after all initial requests, including deferred imports.
+export async function measureVisit({ Side, auth, until }) {
+  const { chromium } = createRequire(import.meta.url)('playwright-core');
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    for (const role of ['report', 'personal', 'owner']) {
+      const side = new Side(role, 'consoleIdle');
+      await side.start();
+      const origin = 'http://127.0.0.1:' + side.port;
+      const context = await browser.newContext();
+      try {
+        await context.addCookies([{ name: 'antseed_console', value: auth[role].cookie.split('=').at(-1), url: origin }]);
+        const page = await context.newPage();
+        await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+        const errors = [];
+        const reads = new Set();
+        page.on('pageerror', e => errors.push(e.message));
+        page.on('response', res => {
+          const path = new URL(res.url()).pathname;
+          if (path.startsWith('/console/api/')) reads.add(path.slice('/console/api/'.length));
+          if (role === 'report' && path === '/console/api/peers' && res.status() === 403) return;
+          if (!res.ok()) errors.push(path + ' ' + res.status());
+        });
+        const start = performance.now();
+        await page.goto(origin + '/console/');
+        await page.locator('#gc-main').getByText(role === 'report' ? 'Key details' : 'Overview', { exact: true }).first().waitFor();
+        const ms = performance.now() - start;
+        await page.waitForLoadState('networkidle');
+        const starts = readFileSync(side.log, 'utf8').match(/helper started/g)?.length ?? 0;
+        console.log(role, 'first view ms', ms.toFixed(1), 'API paths', reads.size, 'helper launches', starts);
+        assert.deepEqual(errors, []);
+        assert.ok(reads.has('auth/me') && reads.has('usage') && reads.has(role === 'report' ? 'requests' : 'keys'));
+        if (role === 'report' && !process.env.VISIT_BASELINE) assert.equal(starts, 0);
+      } finally {
+        await context.close();
+        side.child.kill('SIGTERM');
+        await until(() => side.exited !== undefined, 40_000, 'gateway shutdown');
+        await side.buyer.stop();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+}

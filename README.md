@@ -64,6 +64,7 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Keys, routing rules, presets, spending caps, the log | This gateway |
 | `GET /v1/key`, `GET /v1/key/savings` | This gateway with the local buyer extension, otherwise Antseed's gateway |
 | Console HTML, deep links and built assets | This gateway with a recognized Antseed installation |
+| Signed-in profile and visible API keys | This gateway for supported sessions and key lists |
 | Console usage reports and request history | This gateway for supported reads with a valid session or management token |
 | Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
@@ -96,6 +97,14 @@ For status and updates, point `--antseed` at the 0.1.294 CLI executable or its s
 wrapper that hides the package, an unrecognized installation or settings only the CLI can resolve
 from an environment file can send these reads to Antseed.
 
+### Signed-in profiles and keys
+
+Blood handles `GET /console/api/auth/me` for valid member and key sessions and `GET /console/api/keys`
+for authorized sessions and management tokens. It reads live membership, credential labels, key hints,
+limits and usage in one database snapshot. Key sessions see only their own key. Blood answers the
+key-holder request log's peer lookup with the same 403 as Antseed, without fetching peer data.
+Signing in, changing credentials, issuing keys and recovering sessions remain with Antseed.
+
 ### Console reports
 
 Blood can answer `GET /console/api/usage` and `GET /console/api/requests` without starting the helper.
@@ -108,7 +117,7 @@ supports filters, search and pagination and never selects stored prompts or resp
 For members with several keys, the gateway seeks the newest matching rows per key and merges
 them into a page. Usage queries aggregate complete hours in the existing rollup before combining
 them with the partial hours. Both paths check permissions and read current data on each request.
-Antseed handles sign-in, passkeys, access failures, Cloudflare assertions, individual request details,
+Antseed handles sign-in, passkeys, other access failures, Cloudflare assertions, individual request details,
 CSV exports and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
 pruned requests, reports over 4,096 rows, and breakdowns that need the “other users” group.
 Opening the console can still start the helper for other API calls.
@@ -190,6 +199,10 @@ built copy of Antseed next to this folder.
 Run `node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway startup` for seven
 fresh gateway visits. It measures the first and second HTML fetch and counts helper launches.
 This excludes script downloads, API calls and rendering.
+
+The optional `visit` test opens the actual console in fresh Chrome contexts for a key holder with
+history, a member and an owner. It checks the first signed-in view and counts helper launches.
+Use the same Playwright setup as `idle`. Set `VISIT_BASELINE=1` to measure older builds.
 
 The optional `idle` test opens the real console in headless Chrome with a disposable owner session,
 a local test buyer and a local registry. It samples gateway and helper memory for 15 minutes, checks
