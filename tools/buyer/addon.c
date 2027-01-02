@@ -659,6 +659,48 @@ static napi_value gather(napi_env env, napi_callback_info info) {
     return result;
 }
 
+// The SDK owns the TCP session and both ephemeral traffic keys.
+// Only expose the new plaintext buffer after the complete record verifies.
+static napi_value record(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6], storage, result;
+    bytes key, src;
+    bool seal, exact;
+    uint64_t counter;
+    uint32_t offset, length;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 6 || !read_bytes(env, args[0], &key) || key.len != 32 ||
+        !read_bytes(env, args[2], &src)) return invalid(env);
+    CHECK(napi_get_value_bigint_uint64(env, args[1], &counter, &exact));
+    CHECK(napi_get_value_uint32(env, args[3], &offset));
+    CHECK(napi_get_value_uint32(env, args[4], &length));
+    CHECK(napi_get_value_bool(env, args[5], &seal));
+    if (!exact || offset > src.len || length > src.len - offset ||
+        (seal ? length > 16777216 : (length < 16 || length > 16777232))) return invalid(env);
+    const size_t size = seal ? length + 20 : length - 16;
+    void *out = NULL;
+    // Avoid zero-filling whole pages before the authenticated write.
+    // Small ArrayBuffers cost less than creating a second view of a Buffer.
+    const bool buffer = seal || size >= 4096;
+    if (buffer) {
+        CHECK(napi_create_buffer(env, size, &out, &storage));
+    } else {
+        CHECK(napi_create_arraybuffer(env, size, &out, &storage));
+    }
+    uint8_t empty = 0;
+    if (!antseed_record(key.data, key.len, counter, src.data + offset, length, seal,
+                        size ? out : &empty, size)) {
+        napi_throw_error(env, NULL, "Encrypted TCP record failed");
+        return NULL;
+    }
+    if (seal) return storage;
+    if (buffer) {
+        CHECK(napi_get_typedarray_info(env, storage, NULL, NULL, NULL, &storage, NULL));
+    }
+    CHECK(napi_create_typedarray(env, napi_uint8_array, size, storage, 0, &result));
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -672,6 +714,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
+        METHOD(record),
         METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;

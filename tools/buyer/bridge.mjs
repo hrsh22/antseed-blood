@@ -484,3 +484,5 @@ export function textRun(data, anthropic, id, model, created) {
 }
 
 export const gather = native.gather;
+
+export const record = native.record;

@@ -4,6 +4,7 @@ import { intake } from './buyer/intake-tests.mjs';
 import { quality } from './buyer/quality-tests.mjs';
 import { models } from './buyer/catalog-tests.mjs';
 import { wire } from './buyer/wire-tests.mjs';
+import { records } from './buyer/record-tests.mjs';
 import { answers, conversions, history as checkHistory } from './buyer/conversions.mjs';
 // Differential tests against a built Antseed checkout. Use BENCH=1 for times.
 import assert from 'node:assert/strict';
@@ -39,6 +40,7 @@ function compare(name, original, migrated, iterations = 1) {
 }
 
 await wire(upstream, buyer, native, compare);
+await records(upstream, native, compare);
 reports(await load(stock, 'telemetry.js'), await load(buyer, 'telemetry.js'), compare);
 quality(await load(stock, 'response-quality.js'), await load(buyer, 'response-quality.js'), compare);
 const [original, migrated] = await Promise.all([stock, buyer].map(async dir => ({

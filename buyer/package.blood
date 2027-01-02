@@ -2,6 +2,10 @@
 Package {
     name: "buyer"
     version: "0.1.0"
-    deps: [Dep { name: "adapter", caps: [] }]
-    ffi: Ffi { symbols: ["antseed_*"] }
+    caps: [.Random]
+    deps: [
+        Dep { name: "adapter", caps: [] },
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true, caps: [.Random] },
+    ]
+    ffi: Ffi { symbols: ["antseed_*", "blood_crypto_aes_gcm_seal", "blood_crypto_aes_gcm_open"] }
 }

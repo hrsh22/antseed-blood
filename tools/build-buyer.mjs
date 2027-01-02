@@ -226,6 +226,28 @@ function streams() {
   run(process.execPath, ['--check', file]);
 }
 
+function tcpRecords(bridge) {
+  const sdk = join(upstream, 'packages/node');
+  const secure = realpathSync(join(sdk, 'dist/p2p/secure-channel.js'));
+  const connection = realpathSync(join(sdk, 'dist/p2p/connection-manager.js'));
+  const src = read(secure);
+  const start = src.indexOf('function counterIv(');
+  const end = src.indexOf('export function createTransportCrypto(');
+  if (start < 0 || end <= start ||
+      !src.includes('const AEAD_ALGORITHM = "aes-256-gcm";') || !src.includes('const AEAD_TAG_BYTES = 16;') ||
+      !src.includes('const FRAME_HEADER_BYTES = 4;') || !src.includes('const MAX_FRAME_PLAINTEXT_BYTES = 16 * 1024 * 1024;')) {
+    throw Error('Unexpected encrypted TCP transport');
+  }
+  const recordModule = "import { record } from " + JSON.stringify(bridge) + ";\n" +
+    src.slice(0, start) + read(join(root, 'tools/buyer/records.mjs')) + src.slice(end);
+  writeFileSync(join(modules, 'blood-secure.js'), recordModule);
+  let socket = replace(read(connection), 'const deliver = (chunk) => {', 'const deliver = (chunk, owned = false) => {');
+  socket = replace(socket, 'this._crypto.decryptor.push(chunk)', 'this._crypto.decryptor.push(chunk, owned)');
+  writeFileSync(join(modules, 'blood-connection.js'), replace(socket,
+    'deliver(new Uint8Array(chunk));', 'deliver(this._crypto ? chunk : new Uint8Array(chunk), true);'));
+  return { secure, connection };
+}
+
 // The CLI uses the workspace's shared dependency graph. Interpose only
 // exact installed module URLs and remove the hook once loaded. No
 // package on disk is patched.
@@ -243,6 +265,7 @@ function wire() {
   mux = replace(mux, 'encodeFrame(', 'wireFrame(', 9);
   mux = replace(mux, 'data: body.slice(offset, end)', 'data: body.subarray(offset, end)');
   const bridge = pathToFileURL(join(target, 'dist/proxy/blood.mjs')).href;
+  const { secure, connection } = tcpRecords(bridge);
   mux = replace(mux, 'decodeHttpResponseChunk(frame.payload)', 'incomingChunk(frame.payload) ?? decodeHttpResponseChunk(frame.payload)', 4);
   mux = replace(mux, 'decodeHttpResponse(frame.payload)', 'incomingResponse(frame.payload) ?? decodeHttpResponse(frame.payload)', 2);
   const framing = realpathSync(join(protocol, 'dist/framing.js'));
@@ -303,6 +326,8 @@ ${mux}`;
   writeFileSync(join(modules, 'blood-loader.mjs'), `import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
 const modules = new Map([
+  [${JSON.stringify(pathToFileURL(secure).href)}, './blood-secure.js'],
+  [${JSON.stringify(pathToFileURL(connection).href)}, './blood-connection.js'],
   [${JSON.stringify(pathToFileURL(accumulator).href)}, './blood-buffer.js'],
   [${JSON.stringify(pathToFileURL(original).href)}, './blood-mux.js'],
   [${JSON.stringify(pathToFileURL(framing).href)}, './blood-framing.js'],

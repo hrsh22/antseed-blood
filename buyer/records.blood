@@ -1,0 +1,39 @@
+/// packages/node/src/p2p/secure-channel.ts. Antseed authenticates the
+/// session and owns its binding and directional traffic keys.
+namespace buyer
+
+priv const MAX_TEXT: u64 = 16_777_216
+priv const TAG: u64 = 16
+
+// Bind the same two operations as crypto.awslc.Sys in the pinned SDK.
+// The high-level Key API appends to a Vec. Using the shim's exact-size
+// output slice here lets AWS-LC write straight into unpublished Node memory.
+extern service RecordCipher {
+    fn seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "blood_crypto_aes_gcm_seal"
+    fn open(key: [u8], nonce: [u8], aad: [u8], ct: [u8], tag: [u8], mut out: [u8]) -> i32 = "blood_crypto_aes_gcm_open"
+}
+
+@export("antseed_record")
+pub fn record(raw: [u8], counter: u64, src: [u8], seal: bool, mut dst: [u8]) -> bool {
+    if raw.len != 32 { return false }
+    let key = std.crypto.Secret.init_with<[u8; 32]>([0u8; 32], { mut slot: [u8; 32] =>
+        let _ = std.slice.copy_bytes(mut slot[0..32], raw)
+    })
+    defer key.wipe()
+    let iv: [u8; 12] = [0u8; 12]
+    for i in 0..8 { iv[11-i] = ((counter >> (8*i)) & 255).to_u8() }
+    provide { RecordCipher } {
+        if seal {
+            if src.len > MAX_TEXT || dst.len != 4 + src.len + TAG { return false }
+            for i in 0..4 { dst[3-i] = (((src.len + TAG) >> (8*i)) & 255).to_u8() }
+            return RecordCipher.seal(key.expose_bytes(), iv, b"", src, mut dst[4..4 + src.len + TAG]) == 0
+        }
+        if src.len < TAG || src.len > MAX_TEXT + TAG || dst.len + TAG != src.len { return false }
+        let n = dst.len
+        if RecordCipher.open(key.expose_bytes(), iv, b"", src[0..n], src[n..src.len], mut dst) != 0 {
+            std.mem.volatile_zero(mut dst)
+            return false
+        }
+        true
+    }
+}

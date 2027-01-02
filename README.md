@@ -326,8 +326,8 @@ Omit the flag to switch back. The build copies the CLI into `build/buyer-cli` an
 dependencies, so keep the checkout in place. Rebuild after changing it. The installer checks
 the CLI version and expected call sites and leaves the source and installed CLI untouched.
 
-The optional build calls Blood from the CLI through Node-API. It uses the original Antseed
-implementation when an input falls outside a supported case.
+The optional build calls Blood from the CLI through Node-API. Unsupported conversion and
+routing cases use the original Antseed implementation.
 
 - Blood validates request fields and records their positions in compact JSON. It accepts
   whitespace and fixed decimals that survive JavaScript serialization. It decodes escaped
@@ -355,8 +355,13 @@ implementation when an input falls outside a supported case.
   still handle mixed events, reasoning, tool state and protocol-specific endings.
 - The buyer collects uploads into one owned allocation. Blood reads routing estimates and
   stream flags, writes HTTP frames and scans split or combined incoming HTTP frames. The CLI
-  owns each partial payload and grows it only as data arrives. Mixed control traffic,
-  oversized frames and encrypted connections use Antseed's protocol implementation.
+  owns each partial payload and grows it only as data arrives. Antseed handles mixed control
+  traffic and oversized protocol frames.
+- For encrypted TCP, Antseed still authenticates the peer, derives the session keys and
+  binds the channel. Blood uses the pinned AWS-LC provider to seal and open records directly
+  in Node-owned memory. Complete records borrow the socket read. Split records are assembled
+  as data arrives. A bad length, exhausted counter or failed authentication ends the connection.
+  Wallet operations, payment authorization, metering and receipts stay in Antseed.
 - Blood assembles responses spanning multiple slabs into one allocation. The CLI reuses
   available tail space and writes owned response and video chunks directly to Node.
   Antseed retains control of delivery acknowledgements, cancellation and accounting.
