@@ -132,3 +132,73 @@ jobs:
           node tools/vectors.mjs antseed-upstream
           node --no-warnings tools/gateway-vectors.mjs antseed-upstream
           git diff --exit-code antseed/vectors_tests.blood gateway/vectors_tests.blood
+
+  # Real payment channels on a local chain, with the official seller and the buyer under test.
+  payments:
+    name: payments ${{ matrix.scenarios }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios: ["c32,smallreserve,restart-seller", "c64,faults,issue-1050", "images,restart-buyer,restart-seller-topup"]
+    env:
+      BLOOD_HOST: linux-x86_64
+      BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$BLOOD_HOST.tar.gz"
+          echo "$BLOOD_SHA256  blood-$BLOOD_VERSION-$BLOOD_HOST.tar.gz" | sha256sum -c -
+          mkdir blood && tar -xzf "blood-$BLOOD_VERSION-$BLOOD_HOST.tar.gz" -C blood
+          dirname "$(find "$PWD/blood" -maxdepth 2 -type f -name blood)" >> "$GITHUB_PATH"
+
+      # The same Foundry build Antseed's own CI uses.
+      - name: Install Foundry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL --retry 5 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            -o "$RUNNER_TEMP/foundry.tgz" https://api.github.com/repos/foundry-rs/foundry/releases/assets/703110190
+          echo "8d17599b42e3139f1a9c171be3798c4ed8e743ae17b84cc3435e57bf2a51ae99  $RUNNER_TEMP/foundry.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.foundry/bin" && tar xzf "$RUNNER_TEMP/foundry.tgz" -C "$HOME/.foundry/bin"
+          echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: Antseed/antseed
+          ref: 7e8ef25022825400f0590ccee5b0304cd9275cd5 # 0.1.295
+          path: antseed-upstream
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: antseed-upstream/.nvmrc
+
+      - name: Build the official programs
+        working-directory: antseed-upstream
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --filter "@antseed/cli..." --filter "@antseed/provider-openai..." --filter antseed --filter "@antseed/contracts"
+          pnpm --filter "@antseed/cli..." --filter "@antseed/provider-openai..." run build
+
+      - run: blood pkg fetch
+      - run: node tools/build-buyer.mjs antseed-upstream
+      - run: node tools/paid.mjs antseed-upstream --buyer build/buyer-cli --scenarios "${{ matrix.scenarios }}" --parallel 2 --out "$RUNNER_TEMP/paid"
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paid-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/paid/logs
+            ${{ runner.temp }}/paid/runs/*/*.log
+            ${{ runner.temp }}/paid/runs/*/result.json

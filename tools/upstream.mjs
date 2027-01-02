@@ -61,7 +61,7 @@ function rewrites(next) {
   const constant = (name, value) => [new RegExp(`(pub const ${name}: \\w+ = )("?)[^"\\n]+\\2`), `$1$2${value}$2`];
   return [
     ['shared/upstream.blood', [constant('CLI', next.cli), constant('CONSOLE', next.packages['apps/gateway-console']), constant('DATABASE', next.database)]],
-    ['.github/workflows/check.yml', [[/ref: [0-9a-f]{40} # [\d.]+/, `ref: ${next.commit} # ${next.cli}`]]],
+    ['.github/workflows/check.yml', [[/ref: [0-9a-f]{40} # [\d.]+/g, `ref: ${next.commit} # ${next.cli}`]]],
     ['README.md', [[/@antseed\/cli@[\d.]+/g, `@antseed/cli@${next.cli}`], [/You need Antseed [\d.]+ /, `You need Antseed ${next.cli} `],
       [/a built Antseed [\d.]+ checkout/, `a built Antseed ${next.cli} checkout`], [/git checkout [0-9a-f]+/, `git checkout ${next.commit.slice(0, 9)}`],
       [/at the [\d.]+ CLI executable/, `at the ${next.cli} CLI executable`]]],

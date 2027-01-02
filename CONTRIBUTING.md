@@ -28,7 +28,14 @@ node --no-warnings tools/compare.mjs ../antseed-upstream
 node --no-warnings tools/children.mjs ../antseed-upstream
 node --no-warnings tools/whole.mjs ../antseed-upstream
 node tools/live.mjs ../antseed-upstream
+# Anything on the way to a paid seller. Needs Foundry. Uses a local chain and no real money.
+node tools/build-buyer.mjs ../antseed-upstream
+node tools/paid.mjs ../antseed-upstream --buyer build/buyer-cli
 ```
+
+To follow a newer Antseed release, run `node tools/upstream.mjs --diff COMMIT`. It lists the official
+files this code follows that have changed, and where. Port or rule out each one, then move the pins
+with `--to COMMIT --reviewed`.
 
 Two rules matter more than the rest:
 
