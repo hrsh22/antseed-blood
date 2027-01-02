@@ -250,6 +250,37 @@ async function main() {
       assert.match(t.log, /helper started reason=otlp/);
       assert.doesNotMatch(t.log, /private\.example\.test/);
     }),
+    ...[true, false].map(ready => run('native retention with rollup ready = ' + ready, {
+      before: async t => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec(`INSERT INTO settings (key, value) VALUES ('observability', '{"retentionDays":7}');
+                 WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM series WHERE n < 5002)
+                 INSERT INTO gateway_requests (tag, key_id, buyer_identity, method, path, started_at, workspace_id)
+                 SELECT 'req-' || n, id, buyer_identity, 'POST', '/v1/messages',
+                   CASE WHEN n = 5002 THEN unixepoch() * 1000 ELSE n END, workspace_id FROM series CROSS JOIN api_keys;`);
+        if (!ready) db.exec('UPDATE usage_rollup_state SET requests_from = requests_cursor + 1');
+        db.close();
+      },
+    }, async t => {
+      await healthy(t);
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'), { readOnly: true });
+      try {
+        const rows = () => db.prepare('SELECT COUNT(*) AS n FROM gateway_requests').get().n;
+        const watermark = () => db.prepare('SELECT requests_pruned_before AS n FROM usage_rollup_state').get().n;
+        if (ready) {
+          await until(() => rows() === 1, 5000, 'native retention');
+          assert.equal(db.prepare('SELECT tag FROM gateway_requests').get().tag, 'req-5002');
+          assert.ok(watermark() > 5001);
+          assert.equal(t.starts('gateway'), 0);
+        } else {
+          await until(() => t.starts('gateway') === 1, 5000, 'rollup backfill');
+          assert.equal(rows(), 5002);
+          assert.equal(watermark(), 0);
+        }
+      } finally { db.close(); }
+    })),
     run('background work can start the helper without a client', {
       before: async (t) => {
         const { DatabaseSync } = await import('node:sqlite');
@@ -265,7 +296,7 @@ async function main() {
     }, async (t) => {
       await healthy(t);
       await until(() => t.starts('gateway') === 1, 5_000, 'background work');
-      assert.match(t.log, /helper started reason=alerts\+pending_topup\+retention/);
+      assert.match(t.log, /helper started reason=alerts\+pending_topup/);
       assert.doesNotMatch(t.log, /private-target/);
     }),
     run('a missing program is reported', { antseed: '/nonexistent/antseed' }, async (t) => {

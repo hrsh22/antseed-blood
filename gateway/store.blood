@@ -395,3 +395,20 @@ pub fn Store.has_keys(mut s: Store) -> bool needs { sqlite.Native } fails { sqli
     let row = s.db.first("SELECT EXISTS (SELECT 1 FROM api_keys WHERE status = 'active')", [])?
     if row is .Some(r) { (r.count(0) ?? 0) != 0 } else { false }
 }
+
+// apps/cli/src/gateway/store.ts pruneRequests. Match its transaction
+// boundary, but select and remove rowids entirely inside SQLite. Avoid
+// sending the index entries through an array and a serialized JSON list.
+priv const PRUNE_PAGE: u64 = 5_000
+
+pub fn Store.prune(mut s: Store, before: u64) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    s.db.begin()?
+    errdefer s.db.rollback()
+    // Never remove source rows before Antseed has rolled them up.
+    if !s.usage_ready()? { s.db.rollback(); return false }
+    let _ = s.db.run("UPDATE usage_rollup_state SET requests_pruned_before = MAX(requests_pruned_before, ?) WHERE id = 1", [sqlite.int(before)])?
+    let count = s.db.run("DELETE FROM gateway_requests WHERE rowid IN (SELECT rowid FROM gateway_requests WHERE started_at < ? ORDER BY started_at LIMIT ?)",
+        [sqlite.int(before), sqlite.int(PRUNE_PAGE)])?
+    s.db.commit()?
+    count == PRUNE_PAGE
+}

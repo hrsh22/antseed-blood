@@ -240,7 +240,9 @@ and counts by category for that run. A key lookup on an older buyer followed by 
 Request categories are `console`, `key`, `rewards`, `savings`, `topup`, `video` and `otlp` (telemetry
 export). Counts include requests during startup. The helper also runs for database setup. Background
 counts are checks that found work, once every 30 seconds for alerts or pending top-ups and once a day
-for log retention. A `+` joins tasks found together. These lines contain no URLs, query strings or
+for log retention when the usage backfill is incomplete. Once rollups are ready, Blood
+applies the configured retention period directly in SQLite, committing each deletion
+with the same pruning watermark used by Antseed. A `+` joins tasks found together. These lines contain no URLs, query strings or
 credentials.
 
 ### What is different

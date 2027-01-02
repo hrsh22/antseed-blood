@@ -48,6 +48,7 @@ pub linear struct Gateway {
     ready_at: u64,
     chores_at: u64,
     daily_at: u64,
+    prune_before: u64 = 0,
     stopping_at: Option<u64>,
     /// The payments of the last answers are being read before the end.
     last_round: Option<u64>,
@@ -253,17 +254,19 @@ fn Gateway.pass(g: Gateway) -> shared.http1.Header { header("x-antseed-gateway-a
 
 /// What Antseed's own settings ask for that isn't done here.
 @derive(Copy)
-struct Extras { exports: bool, keeps_text: bool, trims: bool }
+struct Extras { exports: bool, keeps_text: bool, days: u64 }
 
 fn Gateway.extras(mut g: Gateway) -> Extras needs { sqlite.Native } fails { sqlite.Error } {
-    let extras = Extras { exports: false, keeps_text: false, trims: false }
+    let extras = Extras { exports: false, keeps_text: false, days: 0 }
     let .Some(json) = g.store.setting("observability", g.now)? else { return extras }
     let bytes = std.bytes.of_str(json)
     let src = bytes.view_of()
     let .Some(f) = shared.json.fields(src) else { return extras }
     extras.exports = !(f.text(src, "otlpEndpoint") ?? "").is_empty()
     extras.keeps_text = if f.get(src, "logContent") is .Some(raw) { shared.json.is_true(raw) } else { false }
-    extras.trims = f.number(src, "retentionDays") is .Some(_)
+    if f.number(src, "retentionDays") is .Some(days) && days >= 1.0 && days < 9.0e15 && std.f64.floor(days) == days {
+        extras.days = days.to_u64()
+    }
     extras
 }
 
@@ -324,6 +327,7 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
 
 /// How long nothing has to be done, in milliseconds.
 fn Gateway.wait(g: Gateway, asking: Vec<Asking>) -> u64 {
+    if g.prune_before != 0 && g.stopping_at is .None { return 0 }
     let due = std.num.min(g.now + 1_000, g.spend_at)
     due = std.num.min(due, g.session_due)
     for a in asking.view_linear() { due = std.num.min(due, a.call.due()) }
@@ -651,6 +655,10 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
         g.holds.expire(g.now)
         g.housekeep() catch { e => say("could not read the database: $e") }
     }
+    if g.prune_before != 0 && g.stopping_at is .None {
+        let more = g.store.prune(g.prune_before) catch { e => { say("could not prune request log: $e"); false } }
+        if !more { g.prune_before = 0 }
+    }
     wake || hurry
 }
 
@@ -661,8 +669,11 @@ fn Gateway.housekeep(mut g: Gateway) needs { gateway.Os, sqlite.Native } fails {
     let tasks = g.store.official_tasks()?
     if g.now >= g.daily_at {
         g.daily_at = g.now + DAY
-        // Old requests are deleted when it starts.
-        if g.extras()?.trims { tasks.push("retention") }
+        let days = g.extras()?.days
+        if days > 0 && days <= g.wall / DAY {
+            if g.store.usage_ready()? { g.prune_before = g.wall - days * DAY }
+            else { tasks.push("retention") }
+        }
     }
     if !tasks.is_empty() { let _ = g.official.want(g.config, g.now, std.text.join(tasks, "+")) }
 }
