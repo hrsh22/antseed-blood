@@ -197,8 +197,9 @@ them with the partial hours. Both paths check permissions and read current data 
 Blood can read individual request details, including logged bodies, after checking the
 same key scope. The list never selects those bodies. Workspace admins can view alert deliveries.
 Only organization admins and management tokens can see verifier deliveries in the default workspace.
-Antseed handles sign-in, passkeys, other access failures, Cloudflare assertions, CSV exports
-and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
+Blood streams HTTP/1.1 CSV exports one page at a time. It checks permissions again before
+each page, uses the same filters and formula escaping as Antseed, and excludes logged bodies.
+Antseed handles sign-in, passkeys, other access failures, Cloudflare assertions and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
 pruned requests, reports over 4,096 rows, and breakdowns that need the “other users” group.
 Opening the console can still start the helper for other API calls.
 

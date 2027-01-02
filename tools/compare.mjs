@@ -864,6 +864,10 @@ const groups = { consoleFiles: {
   'console owner alert deliveries': consoleRead('workspaces/ws_default/alerts/deliveries'),
   'console token alert deliveries': consoleRead('workspaces/ws_default/alerts/deliveries', auth.token),
   'console workspace admin delivery scope': consoleRead('workspaces/' + teamId + '/alerts/deliveries', auth.teamAdmin),
+  'console export with router, spend, usage and video': consoleRead('usage/export.csv?limit=1'),
+  'console export restricted to key': consoleRead('usage/export.csv?status=ok', auth.report),
+  'console export scoped by workspace': consoleRead('usage/export.csv?workspace=' + teamId, auth.personal),
+  'console export with no visible keys': consoleRead('usage/export.csv', auth.empty),
   'console detail on own key': consoleRead('requests/paid', auth.report),
   'console detail on workspace': consoleRead('requests/other?key=ignored', auth.teamAdmin),
   'console detail on member key': consoleRead('requests/own', auth.personal),
@@ -906,6 +910,29 @@ const groups = { consoleFiles: {
     const changed = await requests(side);
     assert.deepEqual(JSON.parse(changed.body).requests, []);
     return changed;
+  },
+  'console streamed CSV includes every tie and escapes formulas': async side => {
+    const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
+    db.prepare("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2002) " +
+      "INSERT INTO gateway_requests (tag,key_id,buyer_identity,started_at,finished_at,method,path,model,status,error_message) " +
+      "SELECT 'page-'||n,key_id,buyer_identity,started_at,finished_at,method,path,'csv-test',429,? FROM gateway_requests,seq WHERE tag='paid'")
+      .run('=data,"naïve"\r\nnext');
+    db.close();
+    const answer = await send(side.port, { method: 'GET', path: '/console/api/usage/export.csv?model=csv-test', headers: auth.report, hashOver: Infinity });
+    if (process.env.CSV_BENCH) {
+      const times = [];
+      for (let i = 0; i < 21; i++) {
+        const t = performance.now();
+        const again = await send(side.port, { method: 'GET', path: '/console/api/usage/export.csv?model=csv-test', headers: auth.report, hashOver: Infinity });
+        times.push(performance.now() - t);
+        assert.equal(again.body, answer.body);
+      }
+      console.log(side.name, Buffer.byteLength(answer.body), 'bytes, median ms', times.sort((a,b) => a-b)[10]);
+    }
+    assert.equal(new Set(answer.body.match(/page-\d+/g)).size, 2002);
+    assert.ok(answer.body.includes('"\u0027=data,""naïve""\r\nnext"'));
+    assert.doesNotMatch(answer.body, /private/);
+    return { ...answer, body: createHash('sha256').update(answer.body).digest('hex') };
   },
 }, consolePolls: {
   'console public URL, live counters and disabled top-ups': async side => {

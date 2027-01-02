@@ -64,6 +64,15 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
         s.unheard = false
         if s.stage != .Gone { g.left(mut s) }
     }
+    if s.stage == .Flush && s.client.tx.is_empty() && s.download is .Some(_) {
+        // Once headers are on the wire, never replace a failed or revoked
+        // export with a successful end-of-stream or an unrelated response.
+        let download = std.mem.replace(mut s.download, .None)
+        if move download is .Some(job) {
+            let batch = g.store.batch(job, g.wall) catch { e => { say("export failed: $e"); .None } }
+            if batch is .Some(page) { s.send_batch(move job, page) } else { s.stage = .Gone }
+        }
+    }
     if s.stage == .Flush && s.client.tx.is_empty() && s.asset.pos < s.asset.size {
         if !s.asset.fill(mut s.client.tx) { s.stage = .Gone }
     }

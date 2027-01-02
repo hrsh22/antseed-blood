@@ -2,7 +2,7 @@
 /// Page before joining the ledger. Never select prompts or response bodies.
 namespace gateway.store
 
-priv fn next_page(at: u64, tag: str) -> str {
+fn next_page(at: u64, tag: str) -> str {
     let w = std.json.Writer.new()
     w.begin_array()
     w.u64(at)
@@ -59,10 +59,8 @@ priv fn history_source(args: [sqlite.Value]) -> str {
     """
 }
 
-fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.page(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64, count: u64, csv: bool = false) -> Option<Vec<sqlite.Row>> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some((at, tag)) = before_page(param(q, "before")) else { return .None }
-    let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
-    let limit = std.num.max(1, std.num.min(200, size))
     let search = shared.models.trim(param(q, "q"))
     if search.len > 200 { return .None }
     let status = param(q, "status")
@@ -84,9 +82,23 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
     // SQLite LIKE folds ASCII directly. Escape the search text once.
     let literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     args.push(if search.is_empty() { .Null } else { .Text("%$literal%") })
-    args.push(sqlite.int(limit + 1))
+    args.push(sqlite.int(count))
+    // Single-key sessions need one ordered seek. The scope predicate
+    // still applies, including when a caller supplies an explicit key.
+    if args[1] is .Null && args[0] is .Text(ids) && !ids.contains(",") {
+        let keys = std.json.decode<Vec<str>>(ids) ?? Vec.new()
+        if keys.len() == 1 {
+            args[1] = sqlite.text(keys[0])
+        }
+    }
     let source = history_source(args.view_of())
-    let rows = s.request_rows(source, args.view_of(), false)?
+    .Some(s.request_rows(source, args.view_of(), if csv { .Csv } else { .List })?)
+}
+
+fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
+    let limit = std.num.max(1, std.num.min(200, size))
+    let .Some(rows) = s.page(q, mut args, lo, hi, limit + 1)? else { return .None }
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("requests")
@@ -113,14 +125,23 @@ fn Store.detail(mut s: Store, tag: str, move keys: sqlite.Value) -> Option<str> 
     let args: Vec<sqlite.Value> = Vec.new()
     args.push(keys)
     args.push(sqlite.text(tag))
-    let rows = s.request_rows(source, args.view_of(), true)?
+    let rows = s.request_rows(source, args.view_of(), .Detail)?
     if rows.len() != 1 { return .None }
     let w = std.json.Writer.new()
     if !write_request(mut w, rows[0], true) { return .None }
     .Some(w.finish())
 }
 
-priv fn Store.request_rows(mut s: Store, source: str, args: [sqlite.Value], detail: bool) -> Vec<sqlite.Row> needs { sqlite.Native } fails { sqlite.Error } {
+@derive(Copy, Eq)
+priv enum Projection { Detail, List, Csv }
+
+priv fn Store.request_rows(mut s: Store, source: str, args: [sqlite.Value], projection: Projection) -> Vec<sqlite.Row> needs { sqlite.Native } fails { sqlite.Error } {
+    let detail = projection == .Detail
+    let charge = if projection == .Csv { "" } else { """
+        ,(SELECT -SUM(l.amount_usdc) FROM gateway_requests d JOIN ledger_entries l ON l.kind='spend' AND l.request_tag=d.tag
+          WHERE page.video_action='create' AND page.video_job_id IS NOT NULL AND d.video_job_id=page.video_job_id
+            AND d.key_id=page.key_id AND d.video_action='delivery')
+        """ }
     let bodies = if detail { "JOIN gateway_requests body ON body.tag=page.tag" } else { "" }
     let extra = if detail { ", body.request_body, body.response_body, body.route_selection" } else { "" }
     let order = if detail { "" } else { "ORDER BY r.started_at DESC,r.tag DESC LIMIT ?13" }
@@ -140,10 +161,7 @@ priv fn Store.request_rows(mut s: Store, source: str, args: [sqlite.Value], deta
             SUM(l.cached_input_tokens) AS c, SUM(l.output_tokens) AS o
           FROM ledger_entries l WHERE l.kind='spend' AND l.request_tag IN (SELECT tag FROM page) GROUP BY l.request_tag
         )
-        SELECT page.*, spend.spent, spend.routing_spent, spend.inference_entries, spend.i, spend.c, spend.o,
-          (SELECT -SUM(l.amount_usdc) FROM gateway_requests d JOIN ledger_entries l ON l.kind='spend' AND l.request_tag=d.tag
-            WHERE page.video_action='create' AND page.video_job_id IS NOT NULL AND d.video_job_id=page.video_job_id
-              AND d.key_id=page.key_id AND d.video_action='delivery')$extra
+        SELECT page.*, spend.spent, spend.routing_spent, spend.inference_entries, spend.i, spend.c, spend.o$charge$extra
         FROM page $bodies LEFT JOIN spend ON spend.tag=page.tag ORDER BY page.started_at DESC,page.tag DESC
         """
     s.db.rows(sql, args)?
@@ -179,8 +197,7 @@ priv fn write_request(mut w: std.json.Writer, r: sqlite.Row, detail: bool = fals
     if r.values[15] is .Real(rate) { w.field_f64("tokensPerSecond", rate) } else { w.field("tokensPerSecond", r.int(15)) }
     if r.count(28) is .Some(cost) { w.field_str("spent", gateway.limits.exact(cost)) } else { w.field_null("spent") }
     if r.count(29) is .Some(cost) { w.field_str("routingSpent", gateway.limits.exact(cost)) }
-    let ledger = (r.count(31) ?? 0) > 0 || (r.count(32) ?? 0) > 0 || (r.count(33) ?? 0) > 0
-    let tokens: u64 = if ledger { 31 } else { 19 }
+    let tokens = token_offset(r)
     w.field_u64("inputTokens", r.count(tokens) ?? 0)
     w.field_u64("cachedInputTokens", r.count(tokens + 1) ?? 0)
     w.field_u64("outputTokens", r.count(tokens + 2) ?? 0)
@@ -209,4 +226,9 @@ priv fn write_request(mut w: std.json.Writer, r: sqlite.Row, detail: bool = fals
     }
     w.end_object()
     true
+}
+
+fn token_offset(r: sqlite.Row) -> u64 {
+    let ledger = (r.count(31) ?? 0) > 0 || (r.count(32) ?? 0) > 0 || (r.count(33) ?? 0) > 0
+    if ledger { 31 } else { 19 }
 }

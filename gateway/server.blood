@@ -103,6 +103,7 @@ linear struct Session {
     indexed: Sockets = Sockets {},
     client: shared.pipe.Pipe,
     asset: Asset,
+    download: Option<gateway.store.Export> = .None,
     up: shared.pipe.Pipe,
     stage: Stage,
     /// When `stage` has lasted too long.

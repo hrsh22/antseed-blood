@@ -1,0 +1,83 @@
+/// services/usage.ts requestCsvChunks. Read a page only after the client
+/// drains its previous page. No transaction survives a socket write.
+namespace gateway.store
+
+pub struct Export {
+    pub hash: str, pub bearer: bool, pub params: std.url.QueryParams,
+    // Match the official export contract, independently of the list limit.
+    pub left: u64 = 100_000,
+}
+pub struct Batch { pub csv: str, pub next: Option<str>, pub count: u64 }
+
+priv fn csv_text(mut out: str, text: str) {
+    if text.is_empty() { return }
+    let quote = text.contains(",") || text.contains("\"") || text.contains("\r") || text.contains("\n")
+    if quote { out.push("\"") }
+    let c = text.byte(0)
+    if c == '=' || c == '+' || c == '-' || c == '@' || c == 9u8 || c == 13u8 { out.push("'") }
+    if quote { out.push(text.replace("\"", "\"\"")); out.push("\"") } else { out.push(text) }
+}
+
+priv fn cell(mut out: str, r: sqlite.Row, i: u64) {
+    match r.values[i] {
+        .Text(v) => csv_text(mut out, v),
+        .Int(n) => out.push("$n"),
+        .Real(n) => {
+            if n >= 0.0 && n <= MAX_SAFE.to_f64() && n == std.f64.floor(n) { let int = n.to_u64(); out.push("$int") }
+            else { out.push("$n") }
+        }
+        _ => (),
+    }
+}
+
+priv fn line(mut out: str, r: sqlite.Row) -> bool {
+    cell(mut out, r, 0)
+    for i in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 27, 11, 12, 24, 25, 26, 13, 14, 15] {
+        out.push(",")
+        if i == 4 && r.values[4] is .Null { cell(mut out, r, 3) }
+        else if i == 5 && r.values[5] is .Null { out.push("ws_default") }
+        else if i == 27 && r.text(27) == r.text(10) { continue }
+        else if i >= 25 && i <= 26 && r.values[24] is .Null { continue }
+        else { cell(mut out, r, i) }
+    }
+    out.push(",")
+    if r.int(28) is .Some(v) && v < 0i64 { return false }
+    if r.count(28) is .Some(cost) { out.push(gateway.limits.exact(cost)) }
+    let offset = token_offset(r)
+    for i in offset..offset + 3 {
+        let n = r.count(i) ?? 0
+        out.push(",$n")
+    }
+    out.push(",")
+    if r.int(29) is .Some(v) && v < 0i64 { return false }
+    if r.count(29) is .Some(cost) { out.push(gateway.limits.exact(cost)) }
+    for i in [16u64, 17] { out.push(","); cell(mut out, r, i) }
+    out.push("\r\n")
+    true
+}
+
+priv fn Store.export_rows(mut s: Store, job: Export, now: u64, count: u64) -> Option<(Vec<sqlite.Row>, bool)> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(who) = s.viewer(job.hash, job.bearer, now)? else { return .None }
+    let .Some(keys) = s.audience(who, param(job.params, "workspace"))? else { return .None }
+    let .Some((args, lo, hi)) = report_params(job.params, .Requests, now, move keys) else { return .None }
+    let .Some(rows) = s.page(job.params, mut args, lo, hi, count, true)? else { return .None }
+    .Some((rows, who.touch))
+}
+
+pub fn Store.batch(mut s: Store, job: Export, now: u64) -> Option<Batch> needs { sqlite.Native } fails { sqlite.Error } {
+    let count = std.num.min(1000, job.left)
+    let _ = s.db.run("BEGIN", [])?
+    let result = s.export_rows(job, now, count) catch { e => { s.db.rollback(); fail e } }
+    let .Some((rows, touch)) = result else { s.db.rollback(); return .None }
+    if touch { s.touch_console(job.hash, job.bearer, now)? } else { s.db.rollback() }
+    let csv = if job.left == 100_000 {
+        "tag,startedAt,finishedAt,keyId,keyLabel,workspaceId,memberId,endUser,method,path,model,servedModel,status,sellerPeerId,routerPeerId,routerService,routerRank,latencyMs,firstTokenMs,tokensPerSecond,spent,inputTokens,cachedInputTokens,outputTokens,routingSpent,errorCode,errorMessage\r\n"
+    } else { "" }
+    for r in rows { if !line(mut csv, r) { return .None } }
+    let next: Option<str> = .None
+    if rows.len() == count && count < job.left {
+        let last = rows[count - 1]
+        next = .Some(next_page(last.count(1) ?? return .None, last.text(0) ?? return .None))
+    }
+    .Some(Batch { csv, next, count: rows.len() })
+}

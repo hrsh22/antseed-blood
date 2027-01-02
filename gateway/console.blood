@@ -52,11 +52,12 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
             .Some(.Deliveries)
         } else { .None },
     }
+    let download = path == "/console/api/usage/export.csv" && s.req.minor == 1u8
     let seller = path == "/console/api/seller/status"
     let workspace = workspace_id(path)
     let branding = path == "/console/api/branding"
     if target.contains("#") || g.extras()?.exports || shared.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
-    if local is .None && workspace is .None && !seller && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
+    if local is .None && workspace is .None && !seller && !branding && !download && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
     if s.req.method != "GET" { return false }
     let auth = shared.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
@@ -68,6 +69,24 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     }
     if secret.is_empty() || (bearer && !secret.starts_with("antseed_admin_")) { return false }
     let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
+    if download {
+        let params = std.url.QueryParams.parse(target[end..target.len]) ?? return false
+        let job = gateway.store.Export { hash, bearer, params }
+        let .Some(batch) = g.store.batch(job, g.wall)? else { return false }
+        let date = gateway.limits.iso(g.wall)[0..10].clone()
+        s.handed = false
+        shared.http1.put_status(mut s.client.tx, 200u16)
+        for h in console_headers("no-store") { shared.http1.put_header(mut s.client.tx, h.name, h.value) }
+        shared.http1.put_header(mut s.client.tx, "content-type", "text/csv; charset=utf-8")
+        shared.http1.put_header(mut s.client.tx, "content-disposition", "attachment; filename=\"antseed-usage-$date.csv\"")
+        shared.http1.put_header(mut s.client.tx, "transfer-encoding", "chunked")
+        shared.http1.put_header(mut s.client.tx, "connection", if s.persist { "keep-alive" } else { "close" })
+        shared.http1.end_line(mut s.client.tx)
+        s.head_sent = true
+        s.send_batch(move job, batch)
+        g.flush(mut s)
+        return true
+    }
     if workspace is .Some(id) {
         if !g.store.may_read_workspace(hash, bearer, g.wall, id)? { return false }
         s.handed = false
@@ -117,4 +136,13 @@ priv fn Gateway.no_seller(g: Gateway) -> bool needs { gateway.Os } {
     let dir = shared.models.trim(std.sys.Env.var("ANTSEED_SELLER_DATA_DIR") ?? "")
     if dir.is_empty() { dir = g.config.data_dir.clone() }
     !(std.sys.Fs.exists("$dir/daemon.state.json") ?? true) && !(std.sys.Fs.exists("$dir/seller-events.jsonl") ?? true)
+}
+
+fn Session.send_batch(mut s: Session, move job: gateway.store.Export, batch: gateway.store.Batch) {
+    shared.http1.put_chunk(mut s.client.tx, std.bytes.of_str(batch.csv).view_of())
+    if batch.next is .Some(next) {
+        job.params.set("before", next)
+        job.left -= batch.count
+        s.download = .Some(job)
+    } else { shared.http1.put_last_chunk(mut s.client.tx) }
 }

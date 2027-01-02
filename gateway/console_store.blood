@@ -67,7 +67,7 @@ fn Store.viewer(mut s: Store, hash: str, bearer: bool, now: u64) -> Option<Viewe
 
 /// Only an explicit org admin or management token gets NULL (unrestricted).
 /// All other successful results are JSON arrays, including the empty set.
-priv fn Store.audience(mut s: Store, viewer: Viewer, workspace: str) -> Option<sqlite.Value> needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.audience(mut s: Store, viewer: Viewer, workspace: str) -> Option<sqlite.Value> needs { sqlite.Native } fails { sqlite.Error } {
     if viewer.key is .Some(id) {
         let ids: Vec<str> = Vec.new()
         ids.push(id.clone())
@@ -124,7 +124,7 @@ fn report_filters(alias: str, args: [sqlite.Value]) -> str {
     filters
 }
 
-priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: ConsoleRead, now: u64, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+fn report_params(q: std.url.QueryParams, kind: ConsoleRead, now: u64, move keys: sqlite.Value) -> Option<(Vec<sqlite.Value>, u64, u64)> {
     let workspace = param(q, "workspace")
     let usage = kind == .Usage
     let router = shared.models.trim(param(q, "router")).lower()
@@ -142,7 +142,7 @@ priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: ConsoleRead, no
     let .Some(hi) = number_param(param(q, "to"), if usage { now } else { MAX_SAFE }) else { return .None }
     if usage && hi < 2_592_000_000 && param(q, "from").is_empty() { return .None }
     let .Some(lo) = number_param(param(q, "from"), if usage && hi >= 2_592_000_000 { hi - 2_592_000_000 } else { 0 }) else { return .None }
-    if usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi)? }
+    .Some((args, lo, hi))
 }
 
 priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, kind: ConsoleRead, now: u64, subject: str) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
@@ -161,7 +161,8 @@ priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, ki
         }
         .Usage | .Requests => {
             let .Some(keys) = s.audience(who, param(q, "workspace"))? else { return .None }
-            s.report(q, kind, now, move keys)?
+            let .Some((args, lo, hi)) = report_params(q, kind, now, move keys) else { return .None }
+            if kind == .Usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi)? }
         }
     }
 }
