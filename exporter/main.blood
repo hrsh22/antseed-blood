@@ -1,0 +1,78 @@
+/// OTLP/HTTP JSON transport for gateway/observability.ts. Only stdin
+/// carries endpoint settings, headers and spans. No argv or disk spool.
+namespace exporter
+
+priv extern service Transport {
+    priv fn open() -> u64 = "trace_open"
+    priv fn close(handle: u64) = "trace_close"
+    priv fn post(handle: u64, url: [u8], fields: [u8], body: [u8]) -> i32 = "trace_post"
+}
+
+priv fn send(handle: u64, raw: [u8]) -> bool needs { Transport } {
+    let packet = shared.json.fields(raw) ?? return false
+    let endpoint = packet.text(raw, "otlpEndpoint") ?? return false
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") { return false }
+    let n = endpoint.len
+    while n > 0 && endpoint.byte(n-1) == '/' { n = n - 1 }
+    let url = std.bytes.Bytes.new()
+    url.push_str(endpoint[0..n])
+    if !endpoint[0..n].ends_with("/v1/traces") { url.push_str("/v1/traces") }
+    url.push_byte(0u8)
+    let fields = std.bytes.Bytes.new()
+    if packet.get(raw, "otlpHeaders") is .Some(values) {
+        let names = shared.json.fields(values) ?? return false
+        for i in 0..names.names.len() {
+            let key = names.names[i]
+            if key.is_empty() { return false }
+            for j in 0..key.len {
+                let c = key.byte(j)
+                if c != '-' && !std.text.is_ascii_digit(c) && !std.text.is_ascii_alpha(c) { return false }
+            }
+            let value = shared.json.text(names.at(values, i)) ?? return false
+            for j in 0..value.len {
+                let b = value.byte(j)
+                if b == 0u8 || b == '\n' || b == '\r' { return false }
+            }
+            match std.text.ascii_lower_str(key) {
+                "content-type" => continue,
+                "content-length" | "connection" | "host" | "transfer-encoding" => return false,
+                _ => (),
+            }
+            fields.push_str(key)
+            fields.push_str(": ")
+            fields.push_str(value)
+            fields.push_byte(0u8)
+        }
+    }
+    fields.push_str("Content-Type: application/json")
+    fields.push_byte(0u8)
+    let body = packet.get(raw, "payload") ?? return false
+    let code = Transport.post(handle, url.view_of(), fields.view_of(), body)
+    code >= 200i32 && code < 300i32
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Transport } {
+        let handle = Transport.open()
+        if handle == 0 { return 1u8 }
+        defer Transport.close(handle)
+        let input = std.bytes.Bytes.new()
+        let scanned: u64 = 0
+        while true {
+            let count = std.sys.Stdio.read_in(mut input) ?? return 1u8
+            if count == 0 { return if input.is_empty() { 0u8 } else { 1u8 } }
+            let start: u64 = 0
+            while scanned < input.len() {
+                let end = std.bytes.find_byte(input.view_of(), scanned, input.len(), '\n')
+                scanned = end
+                if end == input.len() { break }
+                if !send(handle, input.view_range(start, end)) { std.sys.Stdio.eprintln("OTLP export failed") }
+                start = end + 1
+                scanned = start
+            }
+            input.consume(start)
+            scanned = scanned - start
+        }
+        0u8
+    }
+}

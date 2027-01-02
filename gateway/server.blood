@@ -23,6 +23,7 @@ pub linear struct Gateway {
     policies: gateway.feed.Policies,
     holds: gateway.budget.Holds,
     shelf: gateway.keep.Shelf,
+    traces: Traces,
     /// Milliseconds on a clock that only goes forward, for waiting.
     now: u64,
     /// Milliseconds since 1970, for the log and the caps.
@@ -262,7 +263,7 @@ fn Gateway.extras(mut g: Gateway) -> Extras needs { sqlite.Native } fails { sqli
     let bytes = std.bytes.of_str(json)
     let src = bytes.view_of()
     let .Some(f) = shared.json.fields(src) else { return extras }
-    extras.exports = !(f.text(src, "otlpEndpoint") ?? "").is_empty()
+    extras.exports = g.config.otlp_exporter is .None && !(f.text(src, "otlpEndpoint") ?? "").is_empty()
     extras.keeps_text = if f.get(src, "logContent") is .Some(raw) { shared.json.is_true(raw) } else { false }
     if f.number(src, "retentionDays") is .Some(days) && days >= 1.0 && days < 9.0e15 && std.f64.floor(days) == days {
         extras.days = days.to_u64()
@@ -281,7 +282,7 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
     let installation = installation(config)
     let g = Gateway {
         installation, config, secret, store, poll, listener, listens: false, signals, buyer, free, official: gateway.child.Official.new(),
-        feed: gateway.feed.Feed.new(), policies: gateway.feed.Policies.new(), holds: gateway.budget.Holds.new(), shelf: gateway.keep.Shelf.new(),
+        traces: Traces { child: .None }, feed: gateway.feed.Feed.new(), policies: gateway.feed.Policies.new(), holds: gateway.budget.Holds.new(), shelf: gateway.keep.Shelf.new(),
         now, wall: 0, next_token: SIGNALS, room: std.num.max(16, (std.num.min(limit, 20_000) - std.num.min(limit, 64)) / 2), opens_at: now + 60_000,
         rounds: 0, hurry: false, spend_at: now, policy_at: now, knock_at: now + 5_000, ready_at: now, chores_at: now, daily_at: now, stopping_at: .None, last_round: .None,
     }
@@ -318,6 +319,7 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
             if lists { g.catalogues(mut sessions) }
         }
         g.sweep(mut sessions)
+        if g.now >= g.traces.due { g.export_batch() }
         if g.is_over(mut sessions, asking) { break }
     }
     sessions.drain_with { move s => s.close(mut g.poll) }
@@ -330,6 +332,7 @@ fn Gateway.wait(g: Gateway, asking: Vec<Asking>) -> u64 {
     if g.prune_before != 0 && g.stopping_at is .None { return 0 }
     let due = std.num.min(g.now + 1_000, g.spend_at)
     due = std.num.min(due, g.session_due)
+    due = std.num.min(due, g.traces.due)
     for a in asking.view_linear() { due = std.num.min(due, a.call.due()) }
     if g.official.state == .Starting { due = std.num.min(due, g.ready_at) }
     if due > g.now { due - g.now } else { 0 }
@@ -459,6 +462,7 @@ fn Gateway.is_over(mut g: Gateway, mut sessions: Vec<Session>, asking: Vec<Askin
 
 /// Stops the programs this one started, the buyer last.
 fn Gateway.leave(move g: Gateway) needs { gateway.Os, sqlite.Native } {
+    if !g.traces.events.is_empty() { g.export_batch() }
     g.official.stop(g.now, "shutdown")
     let from = g.now
     while !g.official.is_gone() && g.now - from < 20_000 { std.sys.Clock.sleep(std.time.millis(50)); g.look() }
@@ -472,7 +476,8 @@ fn Gateway.leave(move g: Gateway) needs { gateway.Os, sqlite.Native } {
         if again is .Some(_) || g.now - from > gateway.child.BUYER_STOP { g.buyer.kill(); g.free.kill() }
     }
     g.config.forget_buyer_port()
-    let Gateway { store, poll, listener, signals, buyer, free, official, .. } = g
+    let Gateway { store, poll, listener, signals, buyer, free, official, traces, .. } = g
+    traces.close()
     store.close()
     std.sys.Net.close_quiet(move listener)
     (move signals).close() ?? ()

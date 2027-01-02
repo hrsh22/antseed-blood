@@ -109,13 +109,28 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
 | Free inference with `--native-buyer` | Blood chooses among configured peers and serves requests over encrypted connections |
-| Optional discovery of pinned ids | Antseed's signed discovery SDK at startup and on refresh |
+| Optional peer or service discovery | Antseed DHT transport, Blood signature verification and routing |
 | Account routing, payment authorization and settlement | Antseed's own buyer |
 
 While Antseed's gateway runs, its memory counts too. The timer starts when its last request finishes.
 Only requests that reach the helper reset it. The next visit after shutdown can take a few extra seconds.
 It stays up while alerts are enabled or a top-up is pending. With an OpenTelemetry endpoint set, it
-answers every request.
+answers every request unless you enable the native exporter.
+
+### Native OpenTelemetry export
+
+Build the optional worker with `blood --frozen build exporter.main -o build/exporter` and
+pass `--otlp-exporter ./build/exporter` to the gateway. The worker uses system libcurl
+for HTTP and HTTPS. Install its development headers before building. Run
+`BLOOD_OTLP=build/exporter node --no-warnings tools/children.mjs ../antseed-upstream`
+to compare its trace payloads against the pinned SDK using local collectors.
+
+The gateway emits OTLP/HTTP JSON for requests it serves, using the existing observability
+settings. Handed-off requests stay with the official exporter. Content capture requires
+`logContent`. The gateway sends credentials to the worker through a private pipe and
+rechecks configuration before enqueuing a batch for transmission. The worker does not
+follow redirects. Export is best effort, with no disk spool or retries. Set the collector
+URL to the final endpoint.
 
 ### Free prompt estimates
 
@@ -221,7 +236,7 @@ When running a separate buyer, use the same config and retail price settings for
   Missing prices or no matching usage produce `{"data":null}`.
 
 Both reads use the full helper when the buyer lacks the extension, a response fails validation,
-the usage backfill is incomplete or telemetry export is enabled. A buyer reply over 1 MiB, a read
+the usage backfill is incomplete or the official exporter is enabled. A buyer reply over 1 MiB, a read
 taking over 12 seconds or a savings report with more than 4,096 distinct models also uses the helper.
 For a key that accepts top-ups, the helper handles status if only the CLI can resolve its facilitator
 setting from an environment file. Successful local reads neither start the helper nor extend its idle timer.

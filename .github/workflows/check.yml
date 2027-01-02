@@ -59,6 +59,7 @@ jobs:
       - run: blood --frozen lint
       - run: mkdir -p build && blood --frozen build gateway.main -o build/gateway
       - run: blood --frozen build antseed.main -o build/antseed
+      - run: blood --frozen build exporter.main -o build/exporter
 
       # The rest runs official programs, on this machine only.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -86,7 +87,7 @@ jobs:
           node --no-warnings tools/compare.mjs antseed-upstream build/gateway persistent
 
       - name: Test starting and stopping the buyer
-        run: node --no-warnings tools/children.mjs antseed-upstream
+        run: BLOOD_OTLP=build/exporter node --no-warnings tools/children.mjs antseed-upstream
 
       - name: Test with the official buyer and seller
         run: node --no-warnings tools/whole.mjs antseed-upstream

@@ -1,0 +1,155 @@
+/// apps/cli/src/gateway/observability.ts. Emit the same OTLP/HTTP JSON.
+/// The gateway never waits on a collector. Only the worker opens the URL.
+namespace gateway.server
+
+linear struct Traces {
+    child: Option<std.sys.IoChild>,
+    settings: str = "",
+    due: u64 = NEVER,
+    events: Vec<str> = Vec.new(),
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn attribute(mut w: std.json.Writer, key: str, value: str, number: bool = false) {
+    w.begin_object()
+    w.field_str("key", key)
+    w.key("value")
+    w.begin_object()
+    w.field_str(if number { "intValue" } else { "stringValue" }, value)
+    w.end_object()
+    w.end_object()
+}
+
+fn Gateway.record_trace(mut g: Gateway, s: Session, status: u16, outcome: gateway.store.Outcome) needs { gateway.Os, sqlite.Native } {
+    let .Some(settings) = (g.store.observability() ?? .None) else { return }
+    let raw = std.bytes.of_str(settings)
+    let src = raw.view_of()
+    let opts = shared.json.fields(src) ?? return
+    if opts.duplicate || (opts.text(src, "otlpEndpoint") ?? "").is_empty() { return }
+    let bytes = std.sys.Random.bytes(24) ?? return
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("traceId", std.enc.hex_str(bytes.view_range(0, 16)))
+    w.field_str("spanId", std.enc.hex_str(bytes.view_range(16, 24)))
+    w.field_str("name", "${s.req.method} ${s.route.prefix}")
+    w.field_u64("kind", 2)
+    w.field_str("startTimeUnixNano", "${s.started}000000")
+    w.field_str("endTimeUnixNano", "${g.wall}000000")
+    w.key("attributes")
+    w.begin_array()
+    attribute(mut w, "http.request.method", s.req.method)
+    attribute(mut w, "url.path", s.route.prefix)
+    attribute(mut w, "http.response.status_code", "$status", true)
+    if s.model is .Some(m) { attribute(mut w, "gen_ai.request.model", m) }
+    attribute(mut w, "antseed.request.tag", s.tag)
+    attribute(mut w, "antseed.key.id", s.who.key.id)
+    attribute(mut w, "antseed.workspace.id", s.who.key.workspace)
+    if s.who.key.owner is .Some(id) { attribute(mut w, "antseed.member.id", id) }
+    if s.user is .Some(user) { attribute(mut w, "antseed.end_user", user) }
+    if outcome.seller is .Some(peer) { attribute(mut w, "antseed.seller.peer_id", peer) }
+    if outcome.latency_ms is .Some(ms) { attribute(mut w, "antseed.latency_ms", "$ms", true) }
+    if s.request_text is .Some(request) && opts.get(src, "logContent") is .Some(flag) && shared.json.is_true(flag) {
+        attribute(mut w, "antseed.request.body", gateway.shape.clip(request, 16_384))
+        attribute(mut w, "antseed.response.body", gateway.shape.clip(std.text.from_utf8_lossy(s.first.view_of()), 16_384))
+    }
+    w.end_array()
+    w.key("status")
+    w.begin_object()
+    w.field_u64("code", if status >= 400u16 { 2 } else { 1 })
+    w.end_object()
+    w.end_object()
+    if g.traces.settings != settings {
+        g.traces.events.clear()
+        g.traces.settings = settings
+    }
+    if g.traces.events.is_empty() { g.traces.due = std.num.min(g.traces.due, g.now + 1_000) }
+    // Match the SDK's exporter queue under collector backpressure.
+    if g.traces.events.len() >= 1_000 { let _ = g.traces.events.remove(0) ?? "" }
+    g.traces.events.push(w.finish())
+    if g.traces.events.len() >= 100 { g.traces.due = g.now }
+}
+
+priv fn packet(settings: str, events: Vec<str>) -> Option<str> {
+    let raw = std.bytes.of_str(settings)
+    let src = raw.view_of()
+    let opts = shared.json.fields(src) ?? return .None
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("otlpEndpoint", opts.text(src, "otlpEndpoint") ?? return .None)
+    if opts.get(src, "otlpHeaders") is .Some(values) {
+        let f = shared.json.fields(values) ?? return .None
+        w.key("otlpHeaders")
+        w.begin_object()
+        for i in 0..f.names.len() { w.field_str(f.names[i], shared.json.text(f.at(values, i)) ?? return .None) }
+        w.end_object()
+    }
+    w.key("payload")
+    let body = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"antseed-gateway"}}]},"scopeSpans":[{"scope":{"name":"antseed-gateway"},"spans":["#
+    body.push(std.text.join(events, ","))
+    body.push("]}]}]}")
+    w.raw(body) ?? return .None
+    w.end_object()
+    .Some(w.finish())
+}
+
+fn Gateway.export_batch(mut g: Gateway) needs { gateway.Os, sqlite.Native } {
+    let .Some(program) = g.config.otlp_exporter else { return }
+    if g.traces.child is .None {
+        if g.traces.events.is_empty() { g.traces.due = NEVER; return }
+        let command = std.sys.Command {
+            program: program.clone(), args: Vec.new(), cwd: "", env: .Some(Vec.new()), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+        }
+        let io = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+        }) catch { e => {
+            say("could not start OTLP exporter: ${e.kind}")
+            g.traces.events.clear()
+            g.traces.due = NEVER
+            return
+        } }
+        g.traces.attach(move io)
+    }
+    let .Some(frame) = move std.mem.replace(mut g.traces.child, .None) else { return }
+    if !g.traces.pending.is_empty() && g.stopping_at is .None {
+        g.traces.send(move frame, g.now)
+        return
+    }
+    if !g.traces.events.is_empty() && (g.store.observability() ?? .None) == .Some(g.traces.settings.clone()) {
+        if packet(g.traces.settings, g.traces.events) is .Some(line) {
+            g.traces.pending.push_str(line)
+            g.traces.pending.push_byte('\n')
+        }
+    }
+    g.traces.events.clear()
+    g.traces.send(move frame, g.now)
+}
+
+priv fn Traces.send(mut t: Traces, move frame: std.sys.IoChild, now: u64) needs { gateway.Os } {
+    t.due = if t.events.is_empty() { NEVER } else { now }
+    if !t.pending.is_empty() {
+        let n = frame.write_some(t.pending.view_of()) catch { e => {
+            if e.kind != std.sys.IoKind.WouldBlock {
+                say("OTLP exporter unavailable")
+                t.pending.clear()
+                (move frame).abort()
+                return
+            }
+            0
+        } }
+        t.pending.consume(n)
+        if !t.pending.is_empty() { t.due = now + if n == 0 { 1_000 } else { 0 } }
+    }
+    t.attach(move frame)
+}
+
+priv fn Traces.attach(mut t: Traces, move child: std.sys.IoChild) needs { std.sys.Process } {
+    if move std.mem.replace(mut t.child, .Some(child)) is .Some(prev) { (move prev).abort() }
+}
+
+fn Traces.close(move t: Traces) needs { std.sys.Process, std.sys.Stdio } {
+    let Traces { child, pending, .. } = t
+    if move child is .Some(io) {
+        if !pending.is_empty() { io.write_all(pending.view_of()) ?? std.sys.Stdio.eprintln("OTLP delivery interrupted") }
+        let _ = (move io).close_exit() ?? std.sys.Exit.Unknown
+    }
+}

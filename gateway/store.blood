@@ -412,3 +412,10 @@ pub fn Store.prune(mut s: Store, before: u64) -> bool needs { sqlite.Native } fa
     s.db.commit()?
     count == PRUNE_PAGE
 }
+
+/// Trace credentials and the content opt-in are checked at delivery, so
+/// queued records cannot cross an endpoint or content policy change.
+pub fn Store.observability(mut s: Store) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT value FROM settings WHERE key='observability'", [])? ?? return .None
+    row.text(0)
+}

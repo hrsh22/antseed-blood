@@ -66,7 +66,7 @@ async function main() {
   process.on('exit', () => rmSync(root, { recursive: true, force: true }));
   const { GatewayStore } = await import(pathToFileURL(resolve(upstream, 'apps/cli/dist/gateway/store.js')).href);
   const store = new GatewayStore(join(root, 'made'));
-  const { secret } = store.createKey({ label: 'test', limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null });
+  const { secret, key } = store.createKey({ label: 'test', limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null });
   store.close();
   const database = join(root, 'made/gateway/gateway.db');
   const stand = join(root, 'antseed');
@@ -78,7 +78,7 @@ async function main() {
   });
   const until = async (check, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await check(); if (v) return v; assert.ok(Date.now() < end, `waited too long for ${what}`); await sleep(20); } };
 
-  const run = (name, { env = {}, plan, before, antseed = stand } = {}, check) => async ({ port, buyer }) => {
+  const run = (name, { env = {}, plan, before, antseed = stand, args = [] } = {}, check) => async ({ port, buyer }) => {
     const dir = join(root, name.replaceAll(' ', '-'));
     mkdirSync(join(dir, 'gateway'), { recursive: true });
     cpSync(database, join(dir, 'gateway/gateway.db'));
@@ -87,7 +87,7 @@ async function main() {
     t.events = () => (existsSync(join(dir, 'events')) ? readFileSync(join(dir, 'events'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
     t.starts = (who) => t.events().filter((e) => e.name === who && e.started).length;
     await before?.(t);
-    const child = spawn(resolve(program), ['--data-dir', dir, '--config', join(dir, 'config.json'), '--port', String(t.port), '--buyer-port', String(t.buyer), '--antseed', antseed],
+    const child = spawn(resolve(program), ['--data-dir', dir, '--config', join(dir, 'config.json'), '--port', String(t.port), '--buyer-port', String(t.buyer), '--antseed', antseed, ...args],
       { env: { PATH: process.env.PATH, HOME: dir, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => { t.log += d; });
     t.exited = new Promise((done) => child.once('exit', (code, signal) => { t.code = signal ?? code; done(); }));
@@ -235,6 +235,64 @@ async function main() {
       for (const reason of ['key', 'rewards', 'savings', 'topup', 'video']) assert.ok(summary?.split(' ').includes(`${reason}=1`));
       assert.ok(!t.log.includes(secret) && !t.log.includes('private-value'));
     }),
+    ...(process.env.BLOOD_OTLP ? [false, true].map(logContent => run('Blood trace export with content = ' + logContent, {
+      args: ['--otlp-exporter', resolve(process.env.BLOOD_OTLP)],
+      before: async t => {
+        const { DatabaseSync } = await import('node:sqlite');
+        t.packets = [];
+        t.collector = http.createServer(async (req, res) => {
+          const bytes = [];
+          for await (const part of req) bytes.push(part);
+          t.packets.push({ path: req.url, headers: req.headers, data: JSON.parse(Buffer.concat(bytes)) });
+          res.end('{}');
+        });
+        await new Promise(ok => t.collector.listen(0, '127.0.0.1', ok));
+        t.settings = { logContent, otlpHeaders: { 'x-collector': 'private-value' },
+          otlpEndpoint: 'http://127.0.0.1:' + t.collector.address().port + (logContent ? '/v1/traces/' : '/') };
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.prepare("INSERT INTO settings (key, value) VALUES ('observability', ?)").run(JSON.stringify(t.settings));
+        db.close();
+      },
+    }, async t => {
+      try {
+        await healthy(t);
+        const reply = await get(t.port, '/v1/models', { authorization: `Bearer ${secret}` });
+        assert.equal(reply.status, 200);
+        assert.equal(t.starts('gateway'), 0);
+        await until(() => t.packets.length, 5000, 'trace delivery');
+        const { data, headers, path } = t.packets[0];
+        assert.equal(path, '/v1/traces');
+        assert.equal(headers['x-collector'], 'private-value');
+        assert.equal(headers['content-type'], 'application/json');
+        const span = data.resourceSpans[0].scopeSpans[0].spans[0];
+        assert.match(span.traceId, /^[a-f0-9]{32}$/);
+        assert.match(span.spanId, /^[a-f0-9]{16}$/);
+        const attrs = Object.fromEntries(span.attributes.map(a => [a.key, a.value]));
+        const { OtlpExporter } = await import(pathToFileURL(resolve(upstream, 'apps/cli/dist/gateway/observability.js')).href);
+        let expected;
+        const exporter = new OtlpExporter(() => t.settings, { fetchImpl: async (url, init) => {
+          expected = JSON.parse(init.body);
+          return { ok: true };
+        } });
+        exporter.record({
+          tag: attrs['antseed.request.tag'].stringValue, method: 'GET', path: '/v1/models',
+          status: 200, startedAt: Number(BigInt(span.startTimeUnixNano) / 1000000n),
+          finishedAt: Number(BigInt(span.endTimeUnixNano) / 1000000n),
+          keyId: key.id, workspaceId: key.workspaceId, latencyMs: Number(attrs['antseed.latency_ms'].intValue),
+          requestBody: '', responseBody: reply.body,
+        });
+        await exporter.stop();
+        const target = expected.resourceSpans[0].scopeSpans[0].spans[0];
+        target.spanId = span.spanId;
+        target.traceId = span.traceId;
+        assert.deepEqual(data, expected);
+        assert.ok(!JSON.stringify(data).includes(secret));
+        await get(t.port, '/v1/models', { authorization: `Bearer ${secret}` });
+        await t.stop();
+        assert.equal(t.packets.length, 2);
+        assert.ok(!t.log.includes('private-value') && !t.log.includes(secret));
+      } finally { t.collector.close(); }
+    })) : []),
     run('a model list needs the helper when telemetry export is enabled', {
       before: async (t) => {
         const { DatabaseSync } = await import('node:sqlite');

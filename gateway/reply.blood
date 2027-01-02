@@ -460,6 +460,9 @@ fn Gateway.end(mut g: Gateway, mut s: Session, status: u16, problem: Option<gate
     }
     let why = if status < 400u16 { Option<gateway.shape.Problem>.None } else if problem is .Some(p) { Option.Some(gateway.shape.Problem { code: p.code.clone(), message: p.message.clone() }) } else { Option.Some(gateway.shape.problem(s.first.view_of(), status)) }
     let keeps = s.request_text is .Some(_)
+    if g.config.otlp_exporter is .Some(_) && !s.handed {
+        g.record_trace(s, status, outcome)
+    }
     let ended = gateway.store.Ended {
         tag: s.tag.clone(), status, buyer_request: s.buyer_request.clone(), at: g.wall, problem: why, outcome: .Some(outcome), tokens,
         request_text: s.request_text.clone(), answer_text: if keeps { .Some(std.text.from_utf8_lossy(s.first.view_of())) } else { .None },

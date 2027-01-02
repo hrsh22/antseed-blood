@@ -1,0 +1,12 @@
+/// Dedicated OTLP/HTTP transport. Only the exporter links system libcurl.
+Package {
+    name: "exporter"
+    version: "0.1.0"
+    entry: "exporter.main"
+    caps: [.Stdio, .Net]
+    deps: [Dep { name: "shared", caps: [.Net] }]
+    ffi: Ffi {
+        symbols: ["trace_open", "trace_close", "trace_post"]
+        common: Link { c_sources: ["transport.c"], libs: ["curl"], c_flags: ["-std=c99", "-O2"] }
+    }
+}
