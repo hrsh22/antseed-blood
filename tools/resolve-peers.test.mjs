@@ -62,3 +62,33 @@ test('supply both SDK configurations and keep bootstrap and service selection lo
   assert.equal(stopped, true);
   assert.deepEqual(rows, [{ peerId, address: '127.0.0.1:4000', validUntil: 142, services: [{ model, protocol }] }]);
 });
+
+test('browse only by explicit request, prefer pins and the newest signed terms', async () => {
+  const pin = '1'.repeat(40), dynamic = '2'.repeat(40), remote = '3'.repeat(40), conflict = '4'.repeat(40);
+  const record = (peerId, timestamp, price = zero, host = '127.0.0.1') => ({
+    host, port: 4000, metadata: { timestamp, peerId, providers: [{ ...provider, defaultPricing: price }] },
+  });
+  const paid = { ...zero, outputUsdPerMillion: 1 };
+  const sdk = {
+    DEFAULT_DHT_CONFIG: {}, DEFAULT_LOOKUP_CONFIG: { maxAnnouncementAgeMs: 10 },
+    topicToInfoHash: name => name, ANTSEED_WILDCARD_TOPIC: '*', subnetTopic: i => i, SUBNET_COUNT: 3,
+    DHTNode: class {
+      async start() {} async stop() {}
+      async lookup(topic) { assert.equal(topic, '*'); return [1]; }
+      async lookupMany(hashes) { assert.deepEqual(hashes, [0, 1, 2]); return [2, 3]; }
+    },
+    HttpMetadataResolver: class {},
+    PeerLookup: class {
+      async findByPeerId(id) { return [record(id, 11), record(dynamic, 999)]; }
+      async resolveLookupResults(endpoints) {
+        assert.deepEqual(endpoints, [1, 2, 3]);
+        return [record(dynamic, 3), record(pin, 12), record(dynamic, 5, paid), record(dynamic, 4),
+          record(remote, 10, zero, '192.0.2.1'), record(conflict, 15), record(conflict, 15, paid)];
+      }
+    },
+  };
+  const network = { loopback: true, bootstrapNodes: ['127.0.0.1:1234'] };
+  await assert.rejects(resolvePeers(sdk, [JSON.stringify(network)]));
+  const rows = await resolvePeers(sdk, [JSON.stringify({ ...network, browse: true }), pin]);
+  assert.deepEqual(rows.map(r => [r.peerId, r.validUntil, r.services.length]), [[pin, 21, 1], [dynamic, 15, 0], [conflict, 25, 0]]);
+});

@@ -11,7 +11,7 @@ const sdk = join(upstream, 'packages/node');
 if (JSON.parse(readFileSync(join(sdk, 'package.json'))).version !== '0.2.216') throw Error('Expected @antseed/node 0.2.216');
 const discovery = pathToFileURL(join(sdk, 'dist/discovery/index.js')).href;
 const { DHTNode, PeerLookup, HttpMetadataResolver, DEFAULT_DHT_CONFIG, DEFAULT_LOOKUP_CONFIG } = await import(discovery);
-if (!DHTNode || !PeerLookup || !HttpMetadataResolver || !DEFAULT_DHT_CONFIG?.operationTimeoutMs || !DEFAULT_LOOKUP_CONFIG?.maxAnnouncementAgeMs) throw Error('Missing Antseed discovery SDK');
+if (!DHTNode || !PeerLookup?.prototype.resolveLookupResults || !DHTNode.prototype.lookupMany || !HttpMetadataResolver || !DEFAULT_DHT_CONFIG?.operationTimeoutMs || !DEFAULT_LOOKUP_CONFIG?.maxAnnouncementAgeMs) throw Error('Missing Antseed discovery SDK');
 const helper = join(root, 'build/resolve-peers.mjs');
 const implementation = new URL('resolve-peers.mjs', import.meta.url);
 mkdirSync(join(root, 'build'), { recursive: true });

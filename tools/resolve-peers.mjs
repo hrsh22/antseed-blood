@@ -28,9 +28,10 @@ export function freeServices(metadata) {
   return Array.from(entries).flatMap(([model, protocols]) => Array.from(protocols ?? [], protocol => ({ model, protocol })));
 }
 
-export async function resolvePeers({ DHTNode, HttpMetadataResolver, PeerLookup, DEFAULT_DHT_CONFIG, DEFAULT_LOOKUP_CONFIG }, [network, ...ids]) {
-  const { bootstrapNodes: names, loopback } = JSON.parse(network);
-  if (!names?.length || !ids.length || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) throw Error('Expected bootstrap nodes and peer ids');
+export async function resolvePeers({ DHTNode, HttpMetadataResolver, PeerLookup, DEFAULT_DHT_CONFIG, DEFAULT_LOOKUP_CONFIG,
+  topicToInfoHash, ANTSEED_WILDCARD_TOPIC, subnetTopic, SUBNET_COUNT }, [network, ...ids]) {
+  const { bootstrapNodes: names, loopback, browse = false } = JSON.parse(network);
+  if (!names?.length || (!ids.length && browse !== true) || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) throw Error('Expected bootstrap nodes and peer ids');
   const bootstrapNodes = names.map(name => {
     const match = /^([^:/\s]+):([0-9]+)$/.exec(name);
     if (!match || +match[2] < 1 || +match[2] > 65535) throw Error('Invalid bootstrap endpoint');
@@ -46,15 +47,39 @@ export async function resolvePeers({ DHTNode, HttpMetadataResolver, PeerLookup, 
     const http = new HttpMetadataResolver({ allowPrivateAddresses: loopback });
     const metadataResolver = { resolve: peer => loopback && peer.host !== '127.0.0.1' ? null : http.resolve(peer) };
     const lookup = new PeerLookup({ ...DEFAULT_LOOKUP_CONFIG, dht, metadataResolver, requireValidSignature: true, allowStaleMetadata: false });
-    const rows = await Promise.all(ids.map(async peerId => {
-      const found = await lookup.findByPeerId(peerId);
-      const result = found.filter(r => r.metadata.peerId.toLowerCase() === peerId && isIPv4(r.host))
-        .sort((a, b) => b.metadata.timestamp - a.metadata.timestamp)[0];
-      if (!result) return null;
-      const validUntil = result.metadata.timestamp + DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
-      return { peerId, address: result.host + ':' + result.port, validUntil, services: freeServices(result.metadata) };
+    // Keep per-id lookups for pins. Wider discovery is opt-in, and its
+    // results cannot replace an explicit seller's endpoint or model rules.
+    const pins = new Set(ids);
+    const results = new Map();
+    function accept(result, id) {
+      const { host, port, metadata } = result;
+      const peerId = metadata.peerId.toLowerCase();
+      if (!isIPv4(host) || (loopback && host !== '127.0.0.1') ||
+          (id ? peerId !== id : pins.has(peerId))) return;
+      const validUntil = metadata.timestamp + DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
+      const previous = results.get(peerId);
+      if (previous && previous.validUntil > validUntil) return;
+      const services = freeServices(metadata);
+      if (previous && previous.validUntil === validUntil) {
+        // Simultaneous conflicting statements only authorize their
+        // intersection. Never resurrect a paid or withdrawn service.
+        previous.services = previous.services.filter(a => services.some(b => a.model === b.model && a.protocol === b.protocol));
+        return;
+      }
+      results.set(peerId, { peerId, address: host + ':' + port, validUntil, services });
+    }
+    await Promise.all(ids.map(async id => {
+      for (const row of await lookup.findByPeerId(id)) accept(row, id);
     }));
-    return rows.filter(Boolean);
+    if (browse === true) {
+      // Warm the routing table on the wildcard. Issue all subnet queries
+      // under one SDK listener, then resolve each endpoint exactly once.
+      const wildcard = await dht.lookup(topicToInfoHash(ANTSEED_WILDCARD_TOPIC));
+      const hashes = Array.from({ length: SUBNET_COUNT }, (_, i) => topicToInfoHash(subnetTopic(i)));
+      const shards = await dht.lookupMany(hashes);
+      for (const row of await lookup.resolveLookupResults([...wildcard, ...shards])) accept(row, null);
+    }
+    return [...results.values()];
   } finally {
     await dht.stop();
   }

@@ -13,6 +13,7 @@ struct Config {
     port: u16,
     secret: str,
     sellers: Vec<Seller>,
+    network_services: Vec<Service> = Vec.new(),
     resolver: Option<Resolver> = .None,
     validity: Vec<u64> = Vec.new(),
     latest: Vec<u64> = Vec.new(),
@@ -26,8 +27,6 @@ struct Config {
 struct Service { model: str, protocol: str }
 @derive(std.Json)
 struct Seller { address: str, peerId: str, services: Vec<Service> }
-@derive(std.Json)
-priv struct Settings { nativeSellers: Vec<Seller> }
 
 fn path_for(protocol: str) -> str {
     match protocol {
@@ -44,51 +43,77 @@ fn path_for(protocol: str) -> str {
 
 priv fn invalid(why: str) -> Problem { .Invalid { why: why.clone() } }
 
+priv fn check_services(offers: Vec<Service>) fails { Problem } {
+    if offers.is_empty() { fail invalid("empty service list") }
+    for service in offers {
+        if path_for(service.protocol).is_empty() { fail invalid("unknown protocol") }
+        if service.model.is_empty() || service.model.contains("@") { fail invalid("invalid model") }
+        for c in service.model.chars() {
+            let n: u32 = c
+            if n < 33u32 || n > 126u32 { fail invalid("model names must be printable ASCII") }
+        }
+    }
+}
+
 fn configure(mut out: Config, text: str, discovery: str) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     let bytes = std.bytes.of_str(text)
     let src = bytes.view_of()
     let root = shared.json.fields(src) ?? fail invalid("invalid config")
     let raw = root.get(src, "buyer") ?? fail invalid("missing buyer configuration")
-    let cfg = std.json.decode_bytes<Settings>(raw) ?? fail invalid("expected buyer.nativeSellers with address, peerId and services")
-    if cfg.nativeSellers.is_empty() { fail invalid("no free seller configured") }
+    let buyer = shared.json.fields(raw) ?? fail invalid("invalid buyer configuration")
+    if buyer.duplicate || root.duplicate { fail invalid("ambiguous configuration") }
+    if buyer.get(raw, "nativeNetworkServices") is .Some(services) {
+        out.network_services = std.json.decode_bytes<Vec<Service>>(services) ?? fail invalid("invalid buyer.nativeNetworkServices")
+        check_services(out.network_services)?
+    }
+    let sellers: Vec<Seller> = Vec.new()
+    if buyer.get(raw, "nativeSellers") is .Some(entries) {
+        sellers = std.json.decode_bytes<Vec<Seller>>(entries) ?? fail invalid("expected buyer.nativeSellers with address, peerId and services")
+    }
+    if sellers.is_empty() && out.network_services.is_empty() { fail invalid("no free seller configured") }
     let seen: Vec<str> = Vec.new()
     let pins: Vec<str> = Vec.new()
-    for i in 0..cfg.nativeSellers.len() {
-        let key = antseed.eth.Address.parse(cfg.nativeSellers[i].peerId) ?? fail invalid("bad seller peer id")
+    for i in 0..sellers.len() {
+        let key = antseed.eth.Address.parse(sellers[i].peerId) ?? fail invalid("bad seller peer id")
         let peer = key.peer_id()
         if seen.contains(peer) { fail invalid("duplicate seller peer id") }
         seen.push(peer.clone())
-        if cfg.nativeSellers[i].address == "discover" { pins.push(peer.clone()) }
+        if sellers[i].address == "discover" { pins.push(peer.clone()) }
         else {
-            let address = std.sys.SocketAddr.parse(cfg.nativeSellers[i].address) ?? fail invalid("bad seller address")
-            cfg.nativeSellers[i].address = address.text()
+            let address = std.sys.SocketAddr.parse(sellers[i].address) ?? fail invalid("bad seller address")
+            sellers[i].address = address.text()
         }
-        cfg.nativeSellers[i].peerId = peer
-        let offers = cfg.nativeSellers[i].services
-        if offers.is_empty() { fail invalid("empty service list") }
-        for service in offers {
-            if path_for(service.protocol).is_empty() { fail invalid("unknown protocol") }
-            if service.model.is_empty() || service.model.contains("@") { fail invalid("invalid model") }
-            for c in service.model.chars() {
-                let n: u32 = c
-                if n < 33u32 || n > 126u32 { fail invalid("model names must be printable ASCII") }
-            }
-        }
+        sellers[i].peerId = peer
+        let offers = sellers[i].services
+        check_services(offers)?
     }
-    out.sellers = cfg.nativeSellers
-    if pins.is_empty() { out.organize(); return }
+    out.sellers = sellers
+    if pins.is_empty() && out.network_services.is_empty() { out.organize(); return }
     if discovery.is_empty() { fail invalid("address discover requires --native-discovery FILE") }
     let raw_network = root.get(src, "network") ?? fail invalid("missing discovery network")
-    let resolver = Resolver { program: discovery.clone(), args: lookup_args(raw_network, pins)?, pins: out.sellers.clone() }
+    let resolver = Resolver { program: discovery.clone(), args: lookup_args(raw_network, pins, !out.network_services.is_empty())?, pins: out.sellers.clone() }
+    if !out.network_services.is_empty() {
+        // Public discovery has many DHT topics. Never hold a static
+        // seller or the health endpoint behind the network sweep.
+        for i in 0..out.sellers.len() {
+            if out.sellers[i].address == "discover" {
+                out.sellers[i].address = ""
+                out.sellers[i].services.clear()
+            }
+        }
+        out.organize()
+        out.resolver = .Some(resolver)
+        return
+    }
     let result = std.sys.Process.run(resolver.command()) ?? fail invalid("Antseed discovery failed")
     if result.status != std.sys.Exit.Code(0u8) { fail invalid("Antseed discovery failed") }
     let rows = std.json.decode_bytes<Vec<Announcement>>(std.bytes.of_str(result.stdout).view_of()) ?? fail invalid("invalid discovery result")
-    out.update(resolver.pins, rows, antseed.dial.now_ms())
+    out.snapshot(resolver.pins, rows, antseed.dial.now_ms(), Vec.new())
     // A temporarily absent seller must be able to announce while we are running.
     out.resolver = .Some(resolver)
 }
 
-priv fn lookup_args(network: [u8], pins: Vec<str>) -> Vec<str> fails { Problem } {
+priv fn lookup_args(network: [u8], pins: Vec<str>, browse: bool) -> Vec<str> fails { Problem } {
     let fields = shared.json.fields(network) ?? fail invalid("invalid network configuration")
     let nodes = fields.get(network, "bootstrapNodes") ?? fail invalid("missing network.bootstrapNodes")
     let endpoints = std.json.decode_bytes<Vec<str>>(nodes) ?? fail invalid("invalid network.bootstrapNodes")
@@ -97,6 +122,7 @@ priv fn lookup_args(network: [u8], pins: Vec<str>) -> Vec<str> fails { Problem }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("loopback", local)
+    w.field_bool("browse", browse)
     w.key("bootstrapNodes")
     w.begin_array()
     for endpoint in endpoints { w.str(endpoint) }

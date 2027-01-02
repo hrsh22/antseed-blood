@@ -1,5 +1,5 @@
 /// apps/cli/src/proxy/{network-models,route-policy,request-utils}.ts.
-/// All entries in this catalog are pinned, zero-cost routes. Unknown trust,
+/// All entries in this catalog are zero-cost routes. Unknown trust,
 /// attestation and reputation never qualify as evidence.
 namespace antseed.proxy
 

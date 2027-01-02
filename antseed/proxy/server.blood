@@ -195,9 +195,21 @@ priv fn Loop.refresh(mut g: Loop, mut cfg: Config, mut refresh: Refresh, now: u6
     let result = refresh.collect()
     if wall < cfg.expires && result is .None { return }
     let old = cfg.sellers.clone()
-    if result is .Some(rows) { cfg.update(resolver.pins, rows, wall) }
+    if result is .Some(rows) {
+        let busy: Vec<bool> = Vec.new()
+        for p in g.peers.view_linear() { busy.push(p.wire.is_open() || p.active != 0) }
+        cfg.snapshot(resolver.pins, rows, wall, busy)
+    }
     cfg.expire(wall)
     for i in 0..g.peers.len_linear() {
+        if old[i].peerId != cfg.sellers[i].peerId {
+            g.peers[i].consecutive = 0
+            g.peers[i].first_ms = 0
+            g.peers[i].completed = 0
+            g.peers[i].connections = 0
+            g.peers[i].cancelled = 0
+            g.peers[i].failures = 0
+        }
         if old[i].address != cfg.sellers[i].address && g.peers[i].wire.is_open() {
             g.peers[i].retiring = true
         }
@@ -209,6 +221,7 @@ priv fn Loop.refresh(mut g: Loop, mut cfg: Config, mut refresh: Refresh, now: u6
         g.release(i)
         g.clients[i].phase = .Ready
     }
+    while g.peers.len_linear() < cfg.sellers.len() { g.peers.push_linear(Peer.new()) }
 }
 
 priv fn Loop.run(mut g: Loop, mut cfg: Config, id: antseed.eth.Identity, listener: std.os.Fd, signals: std.sys.SignalWatcher)
@@ -218,6 +231,7 @@ priv fn Loop.run(mut g: Loop, mut cfg: Config, id: antseed.eth.Identity, listene
     let tick = g.start + second
     let refresh = Refresh { io: .None, due: g.start + ANNOUNCE_NS }
     defer refresh.close()
+    if !cfg.network_services.is_empty() && cfg.resolver is .Some(r) { refresh.start(r, g.start) }
     let stopping = false
     let first: u64 = 0
     while true {

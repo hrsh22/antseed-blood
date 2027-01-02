@@ -114,3 +114,42 @@ fn Refresh.collect(mut r: Refresh) -> Option<Vec<Announcement>> needs { std.sys.
     if move old is .Some(prev) { (move prev).abort() }
     .None
 }
+
+// Explicit sellers always take precedence. A discovered peer cannot expand
+// a pinned peer's configured model set. Recycle a dynamic slot only once
+// its last signed statement has expired and no link still refers to it.
+fn Config.snapshot(mut cfg: Config, pins: Vec<Seller>, rows: Vec<Announcement>, now: u64, busy: Vec<bool>) {
+    if cfg.network_services.is_empty() {
+        cfg.update(pins, rows, now)
+        return
+    }
+    let known: Map<str, u64> = Map.new()
+    let all = pins.clone()
+    let free: Vec<u64> = Vec.new()
+    for i in 0..cfg.sellers.len() {
+        let peer = cfg.sellers[i].peerId
+        if i >= pins.len() {
+            all.push(Seller { address: "discover", peerId: peer.clone(), services: cfg.network_services.clone() })
+            if cfg.latest[i] <= now && !busy[i] {
+                free.push(i)
+                continue
+            }
+        }
+        known.insert(peer.clone(), i)
+    }
+    for row in rows {
+        if row.validUntil <= now || (try known.get(row.peerId)) is .Ok(_) { continue }
+        let key = antseed.eth.Address.parse(row.peerId) ?? continue
+        if key.peer_id() != row.peerId { continue }
+        let pin = Seller { address: "discover", peerId: row.peerId.clone(), services: cfg.network_services.clone() }
+        let slot = free.pop() ?? all.len()
+        known.insert(row.peerId.clone(), slot)
+        if slot == all.len() {
+            cfg.sellers.push(pin.clone())
+            all.push(pin)
+        } else { all[slot] = pin }
+    }
+    // A recycled id must not appear a second time in an unused slot.
+    for slot in free { all[slot].peerId = "" }
+    cfg.update(all, rows, now)
+}

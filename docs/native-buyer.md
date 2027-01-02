@@ -109,8 +109,7 @@ Pass `--native-discovery ./build/resolve-peers.mjs` to the gateway. The helper u
 pinned Antseed SDK to look up the configured ids and check signed, fresh metadata. It
 receives only the bootstrap settings and peer ids. The native buyer intersects verified
 zero-price offers with configured models and protocols. Unknown prices, conflicting
-paid terms, alternate billing models and failing services are excluded. The first lookup finishes
-before the listener opens. An empty, valid result leaves those models unavailable until
+paid terms, alternate billing models and failing services are excluded. With pins alone, the first lookup finishes before the listener opens. An empty, valid result leaves those models unavailable until
 a signed offer appears. Keep the Node executable, checkout and project files in place.
 
 The buyer refreshes its pins in the background every five minutes, matching Antseed's
@@ -120,8 +119,29 @@ even if a refresh fails. A withdrawn service stops accepting new requests when t
 applies the new snapshot. Active streams finish on their original connection. The status
 endpoint reports `discoveryGeneration` for each snapshot the buyer has applied.
 
-Network-wide seller selection and account discovery remain in Antseed. Changing the
-configured list of pins or permitted services requires restarting the buyer.
+### Discover unpinned free sellers
+
+To allow prompts to reach previously unknown sellers, explicitly list model and protocol
+pairs in `buyer.nativeNetworkServices`. This works with or without `nativeSellers`.
+
+```json
+{
+  "buyer": {
+    "nativeNetworkServices": [{"model": "example-model", "protocol": "openai-chat-completions"}]
+  }
+}
+```
+
+Supply the same bootstrap settings and helper as above. Blood opens the listener and
+serves static pins immediately. The helper looks up the wildcard and all subnet topics
+in the background. A newly discovered model is unavailable until a verified snapshot
+arrives. Explicit sellers always retain their configured restrictions. A signature
+identifies a seller and does not establish trust. Keep sensitive prompts pinned to
+trusted sellers. Existing configurations never subscribe to public offers implicitly.
+Changing pins or subscriptions requires restarting the buyer.
+
+Run the isolated network test with `BLOOD_NETWORK_SERVICES=1` added to the command
+above. It includes a signed withdrawal during a live stream and a later restoration.
 
 ## Protocol and failure handling
 

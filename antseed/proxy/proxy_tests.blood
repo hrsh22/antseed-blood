@@ -128,3 +128,24 @@ test "candidate index deduplicates protocols and follows discovery expiry" {
     cfg.expire(100)
     assert (try cfg.models.get("m")) is .Err(_)
 }
+
+test "public discovery keeps pins authoritative and never repurposes an active seller slot" {
+    let pinned = "0000000000000000000000000000000000000001"
+    let one = "0000000000000000000000000000000000000002"
+    let two = "0000000000000000000000000000000000000003"
+    let offers = [Service { model: "public", protocol: "openai-chat-completions" }].to_vec()
+    let own = [Service { model: "mine", protocol: "openai-chat-completions" }].to_vec()
+    let pins = [Seller { address: "127.0.0.1:3", peerId: pinned.clone(), services: own.clone() }].to_vec()
+    let cfg = Config { port: 1u16, secret: "", sellers: pins.clone(), network_services: offers.clone() }
+    let row = Announcement { address: "127.0.0.1:1", peerId: pinned, services: offers.clone(), validUntil: 100 }
+    let a = Announcement { address: "127.0.0.1:2", peerId: one.clone(), services: offers.clone(), validUntil: 100 }
+    let b = Announcement { address: "127.0.0.1:4", peerId: two.clone(), services: offers.clone(), validUntil: 200 }
+    cfg.snapshot(pins, [row, a.clone()].to_vec(), 10, Vec.new())
+    assert cfg.sellers.len() == 2 && cfg.sellers[0].services == own && cfg.sellers[1].services == offers
+    cfg.snapshot(pins, [b].to_vec(), 110, [false, true].to_vec())
+    assert cfg.sellers.len() == 3 && cfg.sellers[1].services.is_empty() && cfg.sellers[1].peerId == one
+    assert cfg.sellers[2].peerId == two
+    a.validUntil = 400
+    cfg.snapshot(pins, [a].to_vec(), 210, [false, false, false].to_vec())
+    assert cfg.sellers.len() == 3 && cfg.sellers[2].peerId == one && cfg.sellers[1].services.is_empty()
+}

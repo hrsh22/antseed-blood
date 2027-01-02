@@ -28,6 +28,7 @@ if (!upstreamArg) {
 }
 const upstream = resolve(upstreamArg);
 const nativeBuyer = process.env.BLOOD_NATIVE_BUYER && resolve(process.env.BLOOD_NATIVE_BUYER);
+const browse = process.env.BLOOD_NETWORK_SERVICES === '1';
 const discovery = process.env.BLOOD_DISCOVERY && resolve(process.env.BLOOD_DISCOVERY);
 const dual = process.env.BLOOD_ACCOUNT_BUYER === '1';
 const mixed = discovery && dual;
@@ -78,7 +79,7 @@ writeFileSync(join(plugins, 'package.json'), '{"private":true,"dependencies":{"@
 const config = join(home, 'config.json');
 const services = [model, ...(mixed ? ['echo-priced'] : [])].map(model => ({ model, protocol: 'openai-chat-completions' }));
 writeFileSync(config, JSON.stringify({
-  ...(nativeBuyer && { buyer: { nativeSellers: [{ address: discovery ? 'discover' : address, peerId, services }] } }),
+  ...(nativeBuyer && { buyer: browse ? { nativeNetworkServices: services } : { nativeSellers: [{ address: discovery ? 'discover' : address, peerId, services }] } }),
   network: { noOfficialBootstrap: true, bootstrapNodes: [`127.0.0.1:${dhtPort}`], bindHost: '127.0.0.1', natTraversal: false, allowPrivateIPs: true, dhtPort: 0, signalingPort: 0 },
   payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } },
 }));

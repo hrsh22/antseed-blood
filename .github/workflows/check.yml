@@ -104,6 +104,9 @@ jobs:
           node tools/build-discovery.mjs antseed-upstream
           BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
 
+      - name: Discover only subscribed free services without a peer pin
+        run: BLOOD_NETWORK_SERVICES=1 BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
+
       - name: Keep account traffic separate from native free-only traffic
         run: |
           BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 node --no-warnings tools/whole.mjs antseed-upstream
