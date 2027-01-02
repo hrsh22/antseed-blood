@@ -315,6 +315,20 @@ static napi_value incoming(napi_env env, napi_callback_info info) {
     return list.result;
 }
 
+static napi_value boundary(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], result;
+    bytes input;
+    int64_t start;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2 || !read_bytes(env, args[0], &input)) return invalid(env);
+    CHECK(napi_get_value_int64(env, args[1], &start));
+    uint64_t end = antseed_boundary(input.data, input.len, (uint64_t)start);
+    if (!end && blood_last_trap_code()) return miss(env);
+    CHECK(napi_create_double(env, (double)end, &result));
+    return result;
+}
+
 static napi_value frames(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2];
@@ -428,7 +442,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

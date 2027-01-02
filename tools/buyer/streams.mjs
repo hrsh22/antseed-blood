@@ -88,6 +88,14 @@ export function streams(original, migrated, native, compare) {
       check([start[from], Buffer.from(tokens[0].toString().replace('{', '{"error":{"message":"stop"},')), ...end[from]]);
       const bytes = Buffer.concat([start[from], ...tokens.slice(0, 3), ...end[from]]);
       check([...bytes].map(b => Buffer.from([b])));
+      const crlf = Buffer.from('\ufeff' + bytes.toString().replaceAll('\n', '\r\n'));
+      for (let i = 0; i <= crlf.length; i++) check([crlf.subarray(0, i), Buffer.alloc(0), crlf.subarray(i)]);
+      for (const stride of [1, 7, 41]) {
+        const parts = [];
+        for (let i = 0; i < crlf.length; i += stride) parts.push(crlf.subarray(i, i + stride));
+        check(parts);
+      }
+      check([start[from], ...[...malformed].map(b => Buffer.from([b])), ...end[from]]);
       check([start[from], tokens[0]]);
       check([start[from], tokens[0]], options, true);
       check([start[from], block('error', { error: { type: 'rate_limit_error', message: 'limited' } }), ...tokens, ...end[from]]);
@@ -104,6 +112,26 @@ export function streams(original, migrated, native, compare) {
         return () => adapter.adaptChunk(token);
       }
       compare(from + ' → ' + to, steady(original), steady(migrated), 100);
+      const splitAt = token.data.indexOf('Δ') + 1;
+      const a = chunk(token.data.subarray(0, splitAt)), b = chunk(token.data.subarray(splitAt));
+      const fragmented = create => {
+        const adapter = create(options);
+        adapter.adaptChunk(chunk(start[from]));
+        adapter.adaptChunk(token);
+        return () => { adapter.adaptChunk(a); return adapter.adaptChunk(b); };
+      };
+      compare('split ' + from + ' → ' + to, fragmented(original), fragmented(migrated), 50);
+      if (from === messages && to === chat) {
+        const big = text[from]('hello '.repeat(10000));
+        const parts = [];
+        for (let i = 0; i < big.length; i += 1024) parts.push(chunk(big.subarray(i, i + 1024)));
+        const many = create => {
+          const adapter = create(options);
+          adapter.adaptChunk(chunk(start[from]));
+          return () => { let answer; for (const p of parts) answer = adapter.adaptChunk(p); return answer; };
+        };
+        compare('split 60 KB', many(original), many(migrated));
+      }
     }
   }
   console.log('ok   six stream conversions, splits, usage, tools, errors and cutoffs');

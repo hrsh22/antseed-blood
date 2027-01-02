@@ -96,11 +96,51 @@ export function encodeAnswer(protocol, body, canonical) {
     body.created ?? body.created_at ?? 0, body.end_turn === undefined ? 0 : body.end_turn ? 2 : 1);
 }
 
-// The stock scanner holds a partial line or a partial block between feeds.
-// Never bypass its state until a complete blank line has arrived.
+// Hold only the unfinished event. Each byte enters a geometrically grown
+// buffer once and the decoder sees only complete blocks. No JS string
+// concatenation or repeated scan of a growing partial line.
+function appendFragment(scanner, data, old) {
+  const size = old + data.length;
+  let buffer = scanner.pendingBytes;
+  if (!buffer || buffer.length < size) {
+    // Round up once so the second half of a split token usually fits.
+    // Only the initialized prefix is visible to the decoder.
+    buffer = new Uint8Array(2 ** Math.ceil(Math.log2(size)));
+    if (old) buffer.set(scanner.pendingBytes.subarray(0, old));
+    scanner.pendingBytes = buffer;
+  }
+  buffer.set(data, old);
+  scanner.pendingSize = size;
+  return buffer.length === size ? buffer : buffer.subarray(0, size);
+}
+
 export function readEvents(scanner, decoder, bytes, done, source, parse) {
-  const aligned = bytes.length > 0 && bytes[bytes.length - 1] === 10;
-  if (scanner.aligned && aligned && !scanner._partial && !scanner._block.length) {
+  if (!bytes.length && !done) return [];
+  const old = scanner.pendingSize || 0;
+  const data = old ? appendFragment(scanner, bytes, old) : bytes;
+  const n = data.length;
+  const complete = n >= 2 && data[n-1] === 10 && (data[n-2] === 10 || (data[n-2] === 13 && data[n-3] === 10));
+  if (!complete && !done) {
+    const end = native.boundary(data, old);
+    if (!end) {
+      if (!old) appendFragment(scanner, bytes, 0);
+      return [];
+    }
+    if (end < n) {
+      scanner.pendingBytes = null;
+      appendFragment(scanner, data.subarray(end), 0);
+      return readBlock(scanner, decoder, data.subarray(0, end), false, source, parse);
+    }
+  }
+  if (old) {
+    scanner.pendingBytes = null;
+    scanner.pendingSize = 0;
+  }
+  return readBlock(scanner, decoder, data, done, source, parse);
+}
+
+function readBlock(scanner, decoder, bytes, done, source, parse) {
+  if (scanner.aligned && !scanner._partial && !scanner._block.length) {
     const pairs = native.frames(bytes, source);
     if (typeof pairs === 'string') {
       if (source === 0) return [{ event: null, data: pairs }];
@@ -120,10 +160,10 @@ export function readEvents(scanner, decoder, bytes, done, source, parse) {
       return events;
     }
   }
-  // Decode the first feed with TextDecoder so it owns BOM handling.
-  // A trailing LF guarantees no split UTF-8 sequence is pending.
+  // TextDecoder owns the first BOM, replacement of invalid sequences,
+  // and the stock adapter's rules for an unfinished last event.
   const decoded = source === 0 && !bytes.length ? '' : decoder.decode(bytes, { stream: !done });
-  scanner.aligned = aligned;
+  scanner.aligned = true;
   return scanner.push(decoded).map(parse);
 }
 
