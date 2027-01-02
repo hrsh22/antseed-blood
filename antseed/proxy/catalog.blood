@@ -1,0 +1,154 @@
+/// The configured catalog is intentionally distinct from authenticated,
+/// connected peers. A peer id here is a pin, never a trust attestation.
+namespace antseed.proxy
+
+priv struct Entry { model: str, protocols: Vec<str>, slots: Vec<u64> }
+
+priv fn Entry.write(e: Entry, sellers: Vec<Seller>, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("object", "model")
+    w.field_str("id", e.model)
+    w.field_str("name", e.model)
+    w.field_str("owned_by", "antseed")
+    w.field_u64("created", 0)
+    w.key("supported_protocols")
+    w.begin_array()
+    for protocol in e.protocols { w.str(protocol) }
+    w.end_array()
+    w.key("peers")
+    w.begin_array()
+    for i in e.slots {
+        w.begin_object()
+        w.field_str("peerId", sellers[i].peerId)
+        w.field_str("serviceId", e.model)
+        w.field_u64("inputUsdPerMillion", 0)
+        w.field_u64("outputUsdPerMillion", 0)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn detail(path: str) -> Option<str> {
+    let raw = std.bytes.of_str(path)
+    let decoded = std.enc.percent_decode_bytes(raw.view_range("/v1/models/".len, path.len)) ?? return .None
+    let text = std.bytes.Bytes.from_vec(decoded).to_str() ?? return .None
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+fn Client.catalog(mut c: Client, sellers: Vec<Seller>, rule: shared.policy.Policy) {
+    let all = c.path == "/v1/models"
+    let wanted = if all { "" } else { detail(c.path) ?? "" }
+    let entries: Vec<Entry> = Vec.new()
+    let index: Map<str, u64> = Map.new()
+    for i in 0..sellers.len() {
+        let seller = sellers[i]
+        for service in seller.services {
+            if !all && wanted != service.model { continue }
+            if priority(rule, seller.peerId, service.model) is .None { continue }
+            let pos = index.get(service.model) ?? entries.len()
+            if pos == entries.len() {
+                index.insert(service.model.clone(), pos)
+                entries.push(Entry { model: service.model.clone(), protocols: Vec.new(), slots: Vec.new() })
+            }
+            if !entries[pos].protocols.contains(service.protocol) { entries[pos].protocols.push(service.protocol.clone()) }
+            let n = entries[pos].slots.len()
+            if n == 0 || entries[pos].slots[n - 1] != i { entries[pos].slots.push(i) }
+        }
+    }
+    let w = std.json.Writer.new()
+    if !all && entries.is_empty() { c.error(404u16, "model_not_found", "Unknown model"); return }
+    if all {
+        w.begin_object()
+        w.field_str("object", "list")
+        w.key("data")
+        w.begin_array()
+    }
+    for e in entries { e.write(sellers, mut w) }
+    if all { w.end_array(); w.end_object() }
+    c.answer(200u16, w.finish())
+}
+
+priv fn query_model(query: str) -> Option<str> {
+    let params = std.url.QueryParams.parse(query) ?? return .None
+    let name = params.get("model") ?? return .None
+    let model = shared.models.trim(name.to_owned())
+    if model.is_empty() { .None } else { .Some(model) }
+}
+
+fn Client.preview(mut c: Client, sellers: Vec<Seller>, rule: shared.policy.Policy, peers: Vec<Peer>) {
+    let .Some(model) = query_model(c.query) else { c.error(400u16, "invalid_request", "model is required"); return }
+    let order: Vec<u64> = Vec.new()
+    let ranks: Vec<u64> = Vec.new()
+    for i in 0..sellers.len() {
+        let offered = for offer in sellers[i].services { if offer.model == model { break true } } else { false }
+        ranks.push(if offered { priority(rule, sellers[i].peerId, model) ?? std.u64.MAX } else { std.u64.MAX })
+        if offered { order.push(i) }
+    }
+    order.sort_by(|a, b| {
+        if ranks[a] < ranks[b] { return .Less }
+        if ranks[a] > ranks[b] { return .Greater }
+        if peers[a].preferred(peers[b]) { return .Less }
+        if peers[b].preferred(peers[a]) { return .Greater }
+        .Equal
+    })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("buyer")
+    w.begin_object()
+    w.field_bool("freeOnly", true)
+    w.end_object()
+    w.key("candidates")
+    w.begin_array()
+    for n in 0..order.len() {
+        let i = order[n]
+        let allowed = ranks[i] != std.u64.MAX
+        w.begin_object()
+        w.field_str("peerId", sellers[i].peerId)
+        w.field_bool("eligible", allowed)
+        w.key("rank")
+        if allowed { w.u64(n + 1) } else { w.null() }
+        w.key("reasons")
+        w.begin_array()
+        if !allowed { w.str("excluded by routing policy") }
+        w.end_array()
+        w.field_u64("inputUsdPerMillion", 0)
+        w.field_u64("outputUsdPerMillion", 0)
+        w.key("trustScore")
+        w.null()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    c.answer(200u16, w.finish())
+}
+
+fn status(peers: Vec<Peer>, since: u64) -> str needs { std.sys.Clock } {
+    let connected: u64 = 0
+    let connections: u64 = 0
+    let active: u64 = 0
+    let completed: u64 = 0
+    let failures: u64 = 0
+    let cancelled: u64 = 0
+    for p in peers.view_linear() {
+        if p.link is .Some(_) { connected = connected + 1 }
+        connections = connections + p.connections
+        active = active + p.active
+        completed = completed + p.completed
+        failures = failures + p.failures
+        cancelled = cancelled + p.cancelled
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("peerCount", connected)
+    w.field_u64("dhtNodeCount", 0)
+    w.field_u64("uptimeMs", (std.sys.Clock.now() - since) / 1_000_000)
+    w.field_u64("connectionsOpened", connections)
+    w.field_u64("active", active)
+    w.field_u64("completed", completed)
+    w.field_u64("failures", failures)
+    w.field_u64("cancelled", cancelled)
+    w.end_object()
+    w.finish()
+}

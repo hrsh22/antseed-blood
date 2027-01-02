@@ -29,17 +29,21 @@ process.on('exit', () => {
   rmSync(home, { recursive: true, force: true });
 });
 for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => process.exit(1));
-const seller = start(process.execPath, ['tools/seller.mjs', upstream]);
-const { address, peerId, model } = await new Promise((done, fail) => {
-  createInterface({ input: seller.stdout }).once('line', line => done(JSON.parse(line)));
-  seller.once('exit', () => fail(new Error('seller failed to start')));
-});
+function fixture() {
+  const seller = start(process.execPath, ['tools/seller.mjs', upstream]);
+  return new Promise((done, fail) => {
+    createInterface({ input: seller.stdout }).once('line', line => done({ ...JSON.parse(line), seller }));
+    seller.once('exit', () => fail(new Error('seller failed to start')));
+  });
+}
+const [{ address, peerId, model, seller }, second] = await Promise.all([fixture(), fixture()]);
 const [{ buyer: port }] = await portPairs(1);
 const services = [{ model, protocol: 'openai-chat-completions' }];
 // A mismatched first peer must fail authentication before dispatch.
 const wrong = randomBytes(20).toString('hex');
 const settings = { buyer: { nativeSellers: [
   { address, peerId: wrong, services }, { address, peerId, services },
+  { address: second.address, peerId: second.peerId, services },
 ] } };
 writeFileSync(config, JSON.stringify(settings));
 const program = resolve('build/antseed');
@@ -48,7 +52,7 @@ const child = start(program, ['buyer', 'start', '--data-dir', home, '--config', 
 
 const auth = { 'x-antseed-gateway-auth': secret };
 const chat = (content, stream = false) => ({ model, stream, messages: [{ role: 'user', content }] });
-function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, cancel, port: dest = port } = {}) {
+function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, cancel, onFirst, port: dest = port } = {}) {
   return new Promise((done, fail) => {
     const data = body ? Buffer.from(JSON.stringify(body)) : undefined;
     const req = http.request({ host: '127.0.0.1', port: dest, path, method: body ? 'POST' : 'GET', agent: false,
@@ -56,6 +60,7 @@ function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, can
         ...(data && !chunked && { 'content-length': data.length }) } }, res => {
       const chunks = [];
       res.on('data', chunk => {
+        if (!chunks.length) onFirst?.();
         if (cancel) { done({ status: res.statusCode }); res.destroy(); return; }
         chunks.push(chunk);
       });
@@ -81,7 +86,14 @@ async function ready() {
 assert.equal((await ready()).status, 200);
 assert.equal((await ask(chat('private'), { headers: {} })).status, 403);
 const catalog = await ask(undefined, { path: '/v1/models' });
-assert.equal(JSON.parse(catalog.text).data[0].id, model);
+const list = JSON.parse(catalog.text).data;
+assert.equal(list.length, 1);
+assert.equal(list[0].id, model);
+assert.deepEqual(list[0].supported_protocols, [services[0].protocol]);
+assert.equal(list[0].peers.length, 3);
+assert.deepEqual(JSON.parse((await ask(undefined, { path: '/v1/models/' + encodeURIComponent(model) })).text), list[0]);
+assert.equal((await ask(undefined, { path: '/v1/models/unknown' })).status, 404);
+const metrics = async () => JSON.parse((await ask(undefined, { path: '/_antseed/status' })).text);
 console.log('ok   native buyer authentication, health and catalog');
 const first = await ask(chat('hello'));
 assert.equal(first.status, 200, first.text);
@@ -93,9 +105,21 @@ assert.equal((await ask(chat('no'), { headers: policy({ allowedPeerIds: [] }) })
 assert.equal((await ask(chat('no'), { headers: policy({ requireTee: true }) })).status, 404);
 assert.equal((await ask(chat('no'), { headers: policy({ requireVerified: true }) })).status, 404);
 assert.equal((await ask(chat('no'), { headers: { ...auth, 'x-antseed-routing-policy': '???' } })).status, 400);
-assert.equal((await ask(chat('no'), { headers: { ...auth, 'x-antseed-pin-peer': wrong } })).status, 502);
 assert.equal((await ask(chat('yes'), { headers: policy({ allowedPeerIds: [peerId] }) })).status, 200);
 assert.equal((await ask(chat('no'), { headers: { ...auth, 'x-antseed-buyer-identity': 'other' } })).status, 403);
+const preview = '/_antseed/route-preview';
+assert.equal((await ask(undefined, { path: preview })).status, 400);
+const headers = policy({ allowedPeerIds: [second.peerId] });
+const plan = JSON.parse((await ask(undefined, { path: preview + '?model=' + encodeURIComponent(model), headers })).text);
+assert.deepEqual(plan.candidates.filter(c => c.eligible).map(c => c.peerId), [second.peerId]);
+assert.equal(plan.candidates[0].rank, 1);
+assert.equal(plan.candidates[1].rank, null);
+assert.equal((await ask(chat('route'), { headers })).headers['x-antseed-peer-id'], second.peerId);
+assert.equal((await ask(undefined, { path: '/v1/models/' + model, headers: policy({ allowedPeerIds: [] }) })).status, 404);
+const connected = await metrics();
+assert.equal(connected.connectionsOpened, 2);
+assert.equal(connected.peerCount, 2);
+assert.equal(connected.failures, 1);
 console.log('ok   encrypted response, pre-dispatch failover, pins and routing policy');
 const eventText = res => res.text.split('\n').filter(s => s.startsWith('data: {'))
   .map(s => JSON.parse(s.slice(6)).choices[0].delta.content ?? '').join('');
@@ -105,16 +129,25 @@ assert.ok(result.text.endsWith('data: [DONE]\n\n'));
 const simultaneous = { ...auth, 'x-antseed-pin-peer': peerId };
 const many = await Promise.all(Array.from({ length: 60 }, (_, i) => ask(chat('parallel ' + i, true), { headers: simultaneous })));
 for (const [i, reply] of many.entries()) assert.equal(eventText(reply), 'You said: parallel ' + i);
-console.log('ok   60 simultaneous streams');
+assert.equal((await metrics()).connectionsOpened, connected.connectionsOpened);
+console.log('ok   60 simultaneous streams reuse the same link');
 const large = await ask(chat('a'.repeat(800000)), { chunked: true });
 assert.equal(JSON.parse(large.text).choices[0].message.content, '800000 characters');
 assert.equal((await ask(chat('wait 2', true), { cancel: true })).status, 200);
 assert.equal((await ask(chat('still running'))).status, 200);
+const after = await metrics();
+assert.equal(after.active, 0);
+assert.equal(after.cancelled, 1);
 console.log('ok   split upload, cancelled stream and following request');
 const kib = Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8' }));
 console.log('native buyer resident KiB', kib);
+// A second handshake to the same address can supersede its previous TCP link.
+assert.equal((await ask(chat('no'), { headers: { ...auth, 'x-antseed-pin-peer': wrong } })).status, 502);
 const exited = once(child, 'exit');
-child.kill();
+const draining = await ask(chat('wait 1', true), { headers, onFirst: () => child.kill() });
+assert.equal(eventText(draining), 'You said: wait 1');
+assert.ok(draining.text.endsWith('data: [DONE]\n\n'));
 assert.deepEqual(await exited, [0, null]);
 console.log('ok   clean shutdown');
 seller.kill();
+second.seller.kill();

@@ -5,7 +5,7 @@
 namespace shared.json
 
 /// The fields of an object: each name, and where its value is in the text.
-pub struct Fields { pub names: Vec<str>, priv from: Vec<u64>, priv to: Vec<u64> }
+pub struct Fields { pub names: Vec<str>, priv from: Vec<u64>, priv to: Vec<u64>, pub duplicate: bool = false }
 
 /// A string's text. Broken UTF-8 turns into replacement characters, as in JavaScript.
 pub fn text(raw: [u8]) -> Option<str> {
@@ -60,6 +60,7 @@ priv fn Fields.place(f: Fields, name: str) -> Option<u64> {
 
 priv fn Fields.put(mut f: Fields, move name: str, from: u64, to: u64) {
     if f.place(name) is .Some(i) {
+        f.duplicate = true
         f.from[i] = from
         f.to[i] = to
         return

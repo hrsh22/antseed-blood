@@ -31,35 +31,11 @@ fn priority(rule: shared.policy.Policy, seller: str, model: str) -> Option<u64> 
     .Some(0)
 }
 
-fn catalog(sellers: Vec<Seller>, rule: shared.policy.Policy) -> str {
-    let models: Vec<str> = Vec.new()
-    let out = std.json.Writer.new()
-    out.begin_object()
-    out.field_str("object", "list")
-    out.key("data")
-    out.begin_array()
-    for seller in sellers {
-        for service in seller.services {
-            if models.contains(service.model) || priority(rule, seller.peerId, service.model) is .None { continue }
-            models.push(service.model.clone())
-            out.begin_object()
-            out.field_str("object", "model")
-            out.field_str("id", service.model)
-            out.field_str("owned_by", "antseed")
-            out.field_u64("created", 0)
-            out.end_object()
-        }
-    }
-    out.end_array()
-    out.end_object()
-    out.finish()
-}
-
 priv fn Client.resolve(mut c: Client) -> Option<str> {
     let src = c.body.view_of()
     let fields = shared.json.fields(src) ?? return .None
     // This buyer cannot execute an account's router, proofs or pricing rules.
-    if fields.get(src, "routing") is .Some(_) || fields.get(src, "service") is .Some(_) { return .None }
+    if fields.duplicate || fields.get(src, "routing") is .Some(_) || fields.get(src, "service") is .Some(_) { return .None }
     let name = fields.text(src, "model") ?? return .None
     if name.is_empty() { return .None }
     let .Some(pin) = shared.models.pinned(name) else { c.model = name; return .Some("") }
@@ -80,16 +56,11 @@ fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: 
         return
     }
     if c.method == "GET" {
+        if c.path == "/v1/models" || c.path.starts_with("/v1/models/") { c.catalog(cfg.sellers, rule); return }
         match c.path {
-            "/v1/models" => c.answer(200u16, catalog(cfg.sellers, rule)),
-            "/_antseed/status" | "/healthz" => {
-                let n: u64 = 0
-                for p in peers.view_linear() { if p.link is .Some(_) { n = n + 1 } }
-                let ms = (std.sys.Clock.now() - since) / 1_000_000
-                c.answer(200u16, "{\"peerCount\":$n,\"dhtNodeCount\":0,\"uptimeMs\":$ms}")
-            }
+            "/_antseed/status" | "/healthz" => c.answer(200u16, status(peers, since)),
             "/_antseed/attributed-spend" => c.answer(200u16, "{\"bootId\":\"$boot\",\"cursor\":0,\"oldestSeq\":0,\"events\":[],\"capabilities\":[\"free-only-routing\"]}"),
-            "/_antseed/route-preview" => c.answer(200u16, "{\"candidates\":[]}"),
+            "/_antseed/route-preview" => c.preview(cfg.sellers, rule, peers),
             _ => c.error(404u16, "not_found", "Unsupported buyer operation"),
         }
         return

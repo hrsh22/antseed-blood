@@ -9,6 +9,8 @@ linear struct Peer {
     link: Option<antseed.link.Link>,
     started: u64 = 0,
     active: u64 = 0,
+    connections: u64 = 0,
+    cancelled: u64 = 0,
     completed: u64 = 0,
     failures: u64 = 0,
     first_ms: u64 = 0,
@@ -87,6 +89,7 @@ fn Peer.read(mut p: Peer, id: antseed.eth.Identity, seller: Seller)
         let keys = intro.accept(id, expected, std.text.trim(line), antseed.dial.now_ms()) ?? fail Problem.Offline
         let opened = antseed.link.Link.new(keys) ?? fail Problem.Offline
         p.restore(move opened)
+        p.connections = p.connections + 1
         p.wire.rx.consume(end + 1)
     }
     let .Some(l) = move p.take() else { fail Problem.Offline }
@@ -104,6 +107,7 @@ fn Peer.tick(mut p: Peer, now: u64) needs { crypto.Crypto } fails { Problem } {
 fn Peer.cancel(mut p: Peer, token: u64) needs { crypto.Crypto } fails { Problem } {
     let .Some(l) = move p.take() else { return }
     defer p.restore(move l)
+    p.cancelled = p.cancelled + 1
     let bytes = antseed.httpmsg.encode_chunk("$token", false, []) ?? fail Problem.Offline
     l.send(antseed.frame.HTTP_REQUEST_CANCEL, bytes.view_of()) ?? fail Problem.Offline
 }

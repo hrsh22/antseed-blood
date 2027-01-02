@@ -10,6 +10,7 @@ linear struct Client {
     intake: shared.pipe.Body,
     path: str = "",
     method: str = "",
+    query: str = "",
     headers: Vec<shared.http1.Header> = Vec.new(),
     body: std.bytes.Bytes = std.bytes.Bytes.new(),
     slot: u64 = std.u64.MAX,
@@ -62,6 +63,12 @@ fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Err
         let .Some(n) = shared.http1.head_end(c.socket.rx.view_of())? else { return }
         let req = shared.http1.read_request(c.socket.rx.view_range(0, n))?
         c.socket.rx.consume(n)
+        let controls: Vec<str> = Vec.new()
+        for h in req.headers {
+            if !h.name.starts_with("x-antseed-") { continue }
+            if controls.contains(h.name) { fail shared.http1.Error.Bad }
+            controls.push(h.name.clone())
+        }
         if shared.http1.value(req.headers, "x-antseed-gateway-auth") != secret {
             c.error(403u16, "forbidden", "Gateway authentication required")
             return
@@ -72,6 +79,7 @@ fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Err
         }
         let end = req.target.find("?") ?? req.target.len
         c.path = req.target[0..end].clone()
+        c.query = req.target[end..req.target.len].clone()
         c.method = req.method.clone()
         c.headers = req.headers.clone()
         c.intake = shared.pipe.Body.of(req.framing)

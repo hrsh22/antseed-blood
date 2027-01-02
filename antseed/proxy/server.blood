@@ -157,7 +157,7 @@ priv fn Loop.sweep(mut g: Loop) needs { Os, crypto.Crypto } {
         let slot = g.clients[i].slot
         if slot < g.peers.len_linear() {
             g.release(i)
-            g.peers[slot].cancel(token) catch { e => g.drop_peer(slot, e) }
+            if g.clients[i].phase != .Queued { g.peers[slot].cancel(token) catch { e => g.drop_peer(slot, e) } }
         }
         let _ = g.positions.remove(token)
         let gone = g.clients.swap_remove(i) ?? return
@@ -171,14 +171,15 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let second: u64 = 1_000_000_000
     let tick = g.start + second
+    let stopping = false
     while true {
         let now = std.sys.Clock.now()
         let delay = if tick > now { tick - now } else { 0 }
         let _ = std.sys.Poll.wait(mut g.poll, mut events, .Some(delay))?
         for event in events {
             let token = event.token.raw
-            if token == 0 { g.accept(listener); continue }
-            if token == 1 { return }
+            if token == 0 { if !stopping { g.accept(listener) }; continue }
+            if token == 1 { continue }
             let i = g.positions.get(token) ?? std.u64.MAX
             if i < g.clients.len_linear() {
                 if event.readable || event.hangup || event.error {
@@ -196,7 +197,14 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
                 break
             }
         }
-        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        while std.sys.Signals.try_recv(signals)? is .Some(_) {
+            if stopping { return }
+            stopping = true
+            std.sys.Poll.deregister_fd(mut g.poll, listener.borrow())?
+            for i in 0..g.clients.len_linear() {
+                if g.clients[i].phase == .Head || g.clients[i].phase == .Body { g.clients[i].phase = .Gone }
+            }
+        }
         let after = std.sys.Clock.now()
         if after >= tick {
             for i in 0..g.peers.len_linear() {
@@ -206,6 +214,7 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
         }
         for i in 0..g.clients.len_linear() { g.pump(i, cfg, id) }
         g.sweep()
+        if stopping && g.clients.len_linear() == 0 { return }
         for slot in 0..g.peers.len_linear() {
             if g.peers[slot].wire.is_open() {
                 g.peers[slot].flush(mut g.poll) catch { e => g.drop_peer(slot, e) }
