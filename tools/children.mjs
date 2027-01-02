@@ -246,7 +246,10 @@ async function main() {
           t.packets.push({ path: req.url, headers: req.headers, data: JSON.parse(Buffer.concat(bytes)) });
           res.end('{}');
         });
-        await new Promise(ok => t.collector.listen(0, '127.0.0.1', ok));
+        await new Promise((ok, fail) => {
+          t.collector.once('error', fail);
+          t.collector.listen(logContent ? collectors.port : collectors.buyer, '127.0.0.1', ok);
+        });
         t.settings = { logContent, otlpHeaders: { 'x-collector': 'private-value' },
           otlpEndpoint: 'http://127.0.0.1:' + t.collector.address().port + (logContent ? '/v1/traces/' : '/') };
         const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
@@ -374,7 +377,11 @@ async function main() {
       assert.match(t.log, /version 99/);
     }),
   ];
-  const ports = await portPairs(cases.length);
+  // Reserve both trace collectors in the SAME batch. A late listen(0)
+  // can otherwise take a port assigned to a still-starting buyer or
+  // gateway, causing its health probes to arrive at the OTLP receiver.
+  const ports = await portPairs(cases.length + (process.env.BLOOD_OTLP ? 1 : 0));
+  const collectors = ports[cases.length];
   const failures = await Promise.all(cases.map((check, i) => check(ports[i])));
   const failed = failures.reduce((a, b) => a + b, 0);
   console.log(`${failures.length - failed} of ${failures.length} passed`);
