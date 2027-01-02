@@ -27,6 +27,8 @@ pub linear struct Gateway {
     /// Milliseconds since 1970, for the log and the caps.
     wall: u64,
     next_token: u64,
+    claims_pending: bool = false,
+    session_due: u64 = NEVER,
     /// A token is unique across client, upstream and control sockets.
     positions: Map<u64, u64> = Map.new(),
     /// One socket read runs at a time. Incomplete headers and pending
@@ -281,7 +283,7 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
     let asking: Vec<Asking> = Vec.new_linear()
     let events: Vec<std.sys.PollEvent> = Vec.new()
     while true {
-        let wait = g.wait(sessions, asking)
+        let wait = g.wait(asking)
         let _ = std.sys.Poll.wait(mut g.poll, mut events, .Some(wait * 1_000_000)) catch {
             e => {
                 // Slowly, so a lasting problem doesn't keep the processor busy.
@@ -292,11 +294,19 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
         }
         g.look()
         for e in events { g.handle(mut sessions, mut asking, e.token.raw, e.readable || e.hangup || e.error, e.writable || e.hangup || e.error) }
-        g.claims(mut sessions, mut asking)
+        if g.claims_pending {
+            g.claims_pending = false
+            g.claims(mut sessions, mut asking)
+        }
         g.hear(mut sessions, mut asking)
-        g.chores(mut asking, sessions)
-        for i in 0..sessions.len_linear() { g.wake(mut sessions[i], mut asking) }
-        g.catalogues(mut sessions)
+        if g.chores(mut asking, sessions) {
+            let lists = false
+            for i in 0..sessions.len_linear() {
+                g.wake(mut sessions[i], mut asking)
+                if sessions[i].stage == .List || sessions[i].stage == .Publish { lists = true }
+            }
+            if lists { g.catalogues(mut sessions) }
+        }
         g.sweep(mut sessions)
         if g.is_over(mut sessions, asking) { break }
     }
@@ -306,9 +316,9 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
 }
 
 /// How long nothing has to be done, in milliseconds.
-fn Gateway.wait(g: Gateway, sessions: Vec<Session>, asking: Vec<Asking>) -> u64 {
+fn Gateway.wait(g: Gateway, asking: Vec<Asking>) -> u64 {
     let due = std.num.min(g.now + 1_000, g.spend_at)
-    for s in sessions.view_linear() { due = std.num.min(due, s.due) }
+    due = std.num.min(due, g.session_due)
     for a in asking.view_linear() { due = std.num.min(due, a.call.due()) }
     if g.official.state == .Starting { due = std.num.min(due, g.ready_at) }
     if due > g.now { due - g.now } else { 0 }
@@ -379,9 +389,13 @@ fn Sockets.update(mut old: Sockets, mut positions: Map<u64, u64>, next: Sockets)
 /// Publish socket moves after all events and call completions, before
 /// polling again. A swapped-in session is checked at its new position.
 fn Gateway.sweep(mut g: Gateway, mut sessions: Vec<Session>) needs { gateway.Os } {
+    // This is the last pass before polling. Compute the exact earliest
+    // deadline here, including any connections moved by swap_remove.
+    g.session_due = NEVER
     let i: u64 = 0
     while i < sessions.len_linear() {
         if sessions[i].stage != .Gone {
+            g.session_due = std.num.min(g.session_due, sessions[i].due)
             let next = Sockets { slot: i, client: sessions[i].client.token, up: sessions[i].up.token }
             sessions[i].indexed.update(mut g.positions, next)
             i = i + 1
@@ -581,13 +595,16 @@ priv fn is_policy(w: What) -> bool { w is .Policy }
 priv fn is_knock(w: What) -> bool { w is .Knock }
 priv fn is_ready(w: What) -> bool { w is .Ready }
 
-/// Everything that happens by the clock.
-fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session>) needs { gateway.Os, sqlite.Native } {
+/// Check work due on this tick. Only deadlines, pending control decisions
+/// and model lists can require a session transition without a socket event.
+fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session>) -> bool needs { gateway.Os, sqlite.Native } {
+    let wake = false
     let handed = false
     let hurry = false
     for s in sessions.view_linear() {
         if s.handed { handed = true }
         if s.stage == .Feed { hurry = true }
+        if s.due <= g.now || s.stage == .Official || s.stage == .List || s.stage == .Publish { wake = true }
     }
     if hurry && !g.hurry { g.spend_at = g.now }
     g.hurry = hurry
@@ -622,6 +639,7 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
         g.holds.expire(g.now)
         g.housekeep() catch { e => say("could not read the database: $e") }
     }
+    wake || hurry
 }
 
 priv const DAY: u64 = 86_400_000

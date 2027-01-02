@@ -243,6 +243,7 @@ fn Gateway.prepare(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) need
     if !paid || s.req.method != "POST" { g.go_on(mut s, mut asking)?; return }
     s.print = gateway.keep.print_of(s.who.key.id, s.route.path, s.demands(), s.body.view_of())
     s.stage = .Claim
+    g.claims_pending = true
 }
 
 /// What the request asks of whoever answers it. What a client changes between tries isn't part of it.

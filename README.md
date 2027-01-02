@@ -58,18 +58,21 @@ additional reads can still be in flight. The helper launched on all three visits
 on the owner's visit after. The last four rows are medians of 31 requests per case after five
 warmups, including the HTTP client.
 
-The stream fixture verifies that every client gets each event in order. The entries below are
+The stream fixture compares the same baseline with the subsequent event loop changes.
+It verifies that every client gets each event in order. The entries below are
 medians of three runs per binary, each with 100 measured rounds. Memory and CPU cover the gateway
 process alone. Round times include the local client, simulated buyer and the slowest connection.
 
 | Streams | RSS before → after (MiB) | CPU before → after (s) | Round p50 (ms) | Round p95 (ms) |
 |---:|---:|---:|---:|---:|
-| 64 | 8.1 → 6.0 | 0.03 → 0.02 | 0.69 → 0.59 | 1.34 → 0.96 |
-| 512 | 29.9 → 13.8 | 0.20 → 0.22 | 4.98 → 6.24 | 5.88 → 7.92 |
-| 1024 | 54.7 → 22.3 | 0.44 → 0.41 | 10.94 → 10.80 | 13.66 → 14.17 |
-| 2048 | 104.1 → 39.9 | 1.16 → 0.94 | 22.67 → 23.16 | 30.13 → 35.08 |
+| 64 | 8.1 → 6.2 | 0.03 → 0.03 | 0.69 → 0.72 | 1.34 → 1.21 |
+| 512 | 29.9 → 13.8 | 0.20 → 0.21 | 4.98 → 5.95 | 5.88 → 7.83 |
+| 1024 | 54.7 → 21.9 | 0.44 → 0.40 | 10.94 → 10.80 | 13.66 → 13.24 |
+| 2048 | 104.1 → 39.8 | 1.16 → 0.83 | 22.67 → 21.76 | 30.13 → 30.69 |
 
-The reduction in resident memory was consistent. Timing varied between runs. See [Tests](#tests)
+At 2,048 streams, removing redundant session scans brought CPU time down from the intermediate
+0.94 s to 0.83 s. Memory fell consistently across the tested loads. Latency varied. At 512 streams
+both the median and the 95th percentile were higher than the original baseline. See [Tests](#tests)
 for the fixtures and their sample sizes.
 
 ## Try it
