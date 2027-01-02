@@ -26,6 +26,22 @@ test "values come back as they went in" {
     }
 }
 
+test "one-off queries bind values and propagate bind and step errors" {
+    provide { sqlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite")?
+        defer dir.close_quiet()
+        let db = fresh(dir)?
+        defer db.close()
+        let rows = db.rows_once("SELECT ?2,?1", [sqlite.int(7), sqlite.text("key")])?
+        assert rows.len() == 1 && rows[0].text(0) == .Some("key") && rows[0].count(1) == .Some(7)
+        let short: Result<Vec<sqlite.Row>, sqlite.Error> = try db.rows_once("SELECT ?", [])
+        assert short is .Err(.Failed { .. })
+        let overflow: Result<Vec<sqlite.Row>, sqlite.Error> = try db.rows_once("SELECT abs(-9223372036854775808)", [])
+        assert overflow is .Err(.Failed { .. })
+        assert db.run("INSERT INTO t (name) VALUES ('ok')", [])? == 1
+    }
+}
+
 test "a refused change says why and leaves the connection usable" {
     provide { sqlite.Native, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("sqlite")?

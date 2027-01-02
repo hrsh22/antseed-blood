@@ -23,6 +23,42 @@ priv fn before_page(raw: str) -> Option<(u64, str)> {
     .Some((at, tag))
 }
 
+/// Seek once per visible key, then merge the page candidates. An IN over
+/// many keys cannot use (key_id, started_at) for global time order. The
+/// first limit + 1 matches on each key include every possible match on
+/// the combined page and its lookahead. All filters go inside the seek.
+priv fn history_source(args: [sqlite.Value]) -> str {
+    let filters = """
+        r.started_at>=?7 AND r.started_at<?8
+          AND (r.started_at<?9 OR (r.started_at=?9 AND r.tag<?10))
+          AND (?11 IS NULL OR (?11='ok' AND r.status<400) OR r.status=?11
+                 OR (?11='error' AND r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)))
+        """
+    if args[11] is .Text(_) {
+        filters.push("""
+             AND (r.model LIKE ?12 ESCAPE '\\' OR r.served_model LIKE ?12 ESCAPE '\\'
+                 OR k.label LIKE ?12 ESCAPE '\\' OR r.end_user LIKE ?12 ESCAPE '\\'
+                 OR r.tag LIKE ?12 ESCAPE '\\' OR r.seller_peer_id LIKE ?12 ESCAPE '\\'
+                 OR r.router_peer_id LIKE ?12 ESCAPE '\\' OR r.path LIKE ?12 ESCAPE '\\'
+                 OR r.error_code LIKE ?12 ESCAPE '\\' OR r.error_message LIKE ?12 ESCAPE '\\')
+            """)
+    }
+    let table = "gateway_requests r LEFT JOIN api_keys k ON k.id=r.key_id"
+    if args[0] is .Null || args[1] is .Text(_) {
+        let scope = report_scope("r", args)
+        return "FROM $table WHERE $scope AND $filters"
+    }
+    let extra = report_filters("r", args)
+    """
+    FROM json_each(?1) visible CROSS JOIN $table
+    WHERE r.rowid IN (
+      SELECT r.rowid FROM $table
+      WHERE r.key_id=visible.value $extra AND $filters
+      ORDER BY r.started_at DESC, r.tag DESC LIMIT ?13
+    )
+    """
+}
+
 fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some((at, tag)) = before_page(param(q, "before")) else { return .None }
     let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
@@ -45,9 +81,11 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
     args.push(sqlite.int(at))
     args.push(sqlite.text(tag))
     args.push(code)
-    args.push(filter_value(search))
+    // SQLite LIKE folds ASCII directly. Escape the search text once.
+    let literal = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    args.push(if search.is_empty() { .Null } else { .Text("%$literal%") })
     args.push(sqlite.int(limit + 1))
-    let scope = report_scope("r")
+    let source = history_source(args.view_of())
     let sql = """
         WITH page AS (
           SELECT r.tag, r.started_at, r.finished_at, r.key_id, k.label, COALESCE(r.workspace_id,k.workspace_id),
@@ -55,16 +93,7 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
             r.first_token_ms, r.tokens_per_second, r.error_code, r.error_message, r.served_free,
             r.usage_input_tokens, r.usage_cached_input_tokens, r.usage_output_tokens, r.video_action,
             r.video_job_id, r.router_peer_id, r.router_service, r.router_rank, r.served_model
-          FROM gateway_requests r LEFT JOIN api_keys k ON k.id=r.key_id
-          WHERE $scope AND r.started_at>=?7 AND r.started_at<?8
-            AND (r.started_at<?9 OR (r.started_at=?9 AND r.tag<?10))
-            AND (?11 IS NULL OR (?11='ok' AND r.status<400) OR r.status=?11
-                 OR (?11='error' AND r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)))
-            AND (?12 IS NULL OR instr(lower(r.model),lower(?12)) OR instr(lower(r.served_model),lower(?12))
-                 OR instr(lower(k.label),lower(?12)) OR instr(lower(r.end_user),lower(?12))
-                 OR instr(lower(r.tag),lower(?12)) OR instr(lower(r.seller_peer_id),lower(?12))
-                 OR instr(lower(r.router_peer_id),lower(?12)) OR instr(lower(r.path),lower(?12))
-                 OR instr(lower(r.error_code),lower(?12)) OR instr(lower(r.error_message),lower(?12)))
+          $source
           ORDER BY r.started_at DESC,r.tag DESC LIMIT ?13
         ), spend AS (
           SELECT l.request_tag AS tag, -SUM(l.amount_usdc) AS spent,

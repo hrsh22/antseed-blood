@@ -5,6 +5,7 @@
 //
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
 //   Use "uploads" as the last argument to check memory with a slow buyer.
+//   Use "reports" to measure console reads on a large, shared request log.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -241,7 +242,7 @@ class Buyer {
 
 // --- the client ---
 
-function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, chunked = false }) {
+function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, chunked = false, hashOver = 20_000 }) {
   return new Promise((done) => {
     const req = http.request({
       host: '127.0.0.1', port, path, method, agent: false,
@@ -254,7 +255,7 @@ function send(port, { method = 'POST', path = '/v1/chat/completions', key, heade
       const finish = (whole) => {
         clearTimeout(left);
         const data = Buffer.concat(chunks);
-        done({ status: res.statusCode, headers: res.headers, whole, body: data.length > 20_000 ? `${data.length} bytes, ${createHash('sha256').update(data).digest('hex')}` : data.toString('utf8') });
+        done({ status: res.statusCode, headers: res.headers, whole, body: data.length > hashOver ? `${data.length} bytes, ${createHash('sha256').update(data).digest('hex')}` : data.toString('utf8') });
       };
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => finish(true));
@@ -362,6 +363,10 @@ if (!['catalogues', 'uploads'].includes(only)) {
     return invite.memberId;
   };
   const personal = member('personal', 'member');
+  if (only === 'reports') {
+    auth.busy = session({ kind: 'key', keyId: keys.capped.key.id });
+    store.setWorkspaceMember(keys.capped.key.workspaceId, member('busyAdmin'), 'admin');
+  }
   auth.teamAdminId = member('teamAdmin', 'admin');
   member('empty');
   member('disabled', 'admin', 'disabled');
@@ -387,7 +392,7 @@ if (!['catalogues', 'uploads'].includes(only)) {
   const own = store.createKey({ label: 'Personal', workspaceId: teamId, ownerMemberId: personal, limits: none, expiresAt: null }).key;
   for (const [key, tag, status] of [[keys.team.key, 'other', 429], [own, 'own', 200]]) {
     store.startRequest({ keyId: key.id, buyerIdentity: key.buyerIdentity, startedAt: reportTo - 10_000,
-      method: 'POST', path: '/v1/responses', model: 'model-a', endUser: 'user_%', tag });
+      method: 'POST', path: '/v1/responses', model: 'model-a', endUser: 'user_%\\', tag });
     store.finishRequest(tag, { status, buyerRequestId: null });
   }
   store.close();
@@ -416,7 +421,7 @@ class Side {
     const options = ['--no-buyer', '--port', String(this.port), '--buyer-port', String(this.buyer.port)];
     const [command, args] = this.name === 'official'
       ? [process.execPath, [cli, ...shared, 'gateway', 'start', ...options]]
-      : [resolve(program), [...shared, ...options, '--antseed', official]];
+      : [resolve(this.binary ?? program), [...shared, ...options, '--antseed', official]];
     const env = { ...process.env, HOME: this.home, ANTSEED_TELEMETRY_DISABLED: '1', ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', NO_UPDATE_NOTIFIER: '1', DO_NOT_TRACK: '1' };
     env.ANTSEED_COMPARABLE_PRICES_URL = `http://127.0.0.1:${this.buyer.port}/retail`;
     env.ANTSEED_X402_FACILITATOR_URL = 'network';
@@ -453,6 +458,12 @@ class Side {
 const chat = (body, extra = {}) => ({ headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(body) });
 const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
+
+if (only === 'reports') {
+  const { measureReports } = await import('./report-bench.mjs');
+  await measureReports({ reportSeed, auth, keys, Side, send, until });
+  process.exit(0);
+}
 
 // Unlike the parity cases below, the buyer deliberately sees fewer reads here.
 if (!only || only === 'catalogues') {
@@ -564,6 +575,20 @@ const groups = { consoleReads: {
   'console router, routing fees and speed': consoleRead('requests?router=' + ROUTER),
   'console video charges': consoleRead('requests?model=clip-1'),
   'console literal wildcards': consoleRead('requests?q=%25&status=error'),
+  'console literal underscore percent and backslash': consoleRead('requests?q=_%25%5C', auth.teamAdmin),
+  'console scoped search by key label': consoleRead('requests?limit=1&q=PERSONAL', auth.teamAdmin),
+  'console scoped history rejects an invisible key': consoleRead('requests?key=' + keys.team.key.id, auth.personal),
+  'console scoped ties across keys': async side => {
+    const path = 'requests?limit=1&workspace=' + teamId;
+    const page = await consoleRead(path, auth.teamAdmin)(side);
+    const { nextBefore, requests } = JSON.parse(page.body);
+    assert.ok(nextBefore);
+    const next = await consoleRead(path + '&before=' + nextBefore, auth.teamAdmin)(side);
+    const last = JSON.parse(next.body);
+    assert.equal(last.nextBefore, null);
+    assert.deepEqual([...requests, ...last.requests].map(r => r.tag), ['own', 'other']);
+    return { ...next, page };
+  },
   'console numeric status': consoleRead('requests?status=429&workspace=' + teamId, auth.teamAdmin),
   'console totals': consoleRead(stats),
   'console key labels and split': consoleRead(stats + '&groupBy=key&splitBy=model', auth.token),
@@ -573,6 +598,12 @@ const groups = { consoleReads: {
   'console router filter': consoleRead(stats + '&router=' + ROUTER + '&groupBy=router'),
   'console partial hour starts inside activity': consoleRead(stats + '&from=' + (reportTo - 5_000) + '&groupBy=model'),
   'console partial hour ends inside activity': consoleRead('usage?from=0&to=' + (reportTo - 5_000) + '&groupBy=model'),
+  'console partial hour scoped totals': consoleRead('usage?from=0&to=' + (reportTo - 5_000), auth.teamAdmin),
+  'console partial hour and rollup combine': consoleRead('usage?from=0&groupBy=day,user&to=' + (reportTo - 5_000)),
+  'console time split': consoleRead(stats + '&groupBy=model,hour'),
+  'console member filter': consoleRead(stats + '&member=' + keys.team.key.ownerMemberId + '&groupBy=member'),
+  'console admin workspace with split': consoleRead(stats + '&workspace=' + teamId + '&groupBy=key,model'),
+  'console filtered usage for one permitted key': consoleRead(stats + '&key=' + keys.team.key.id + '&workspace=' + teamId + '&groupBy=day,model', auth.teamAdmin),
   'console single key': consoleRead('requests', auth.report),
   'console single key denies another key': consoleRead(stats + '&key=' + keys.report.key.id, auth.open),
   'console single key workspace outside scope': consoleRead('requests?workspace=' + teamId, auth.report),

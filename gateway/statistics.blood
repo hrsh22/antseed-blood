@@ -54,24 +54,132 @@ fn Store.statistics(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.V
     args.push(sqlite.int(end))
     args.push(sqlite.text(group))
     args.push(sqlite.text(split))
-    // Two disjoint raw ranges, or just one when both ends are in the same hour.
-    args.push(sqlite.int(lo))
-    args.push(sqlite.int(std.num.min(start, hi)))
-    args.push(sqlite.int(std.num.max(start, end)))
-    args.push(sqlite.int(hi))
-    let rows = s.db.rows(usage_sql(), args.view_of())?
+    let edges = start > lo || end < hi
+    if edges {
+        // Disjoint ranges. If both ends fall inside one hour only one is nonempty.
+        args.push(sqlite.int(lo))
+        args.push(sqlite.int(std.num.min(start, hi)))
+        args.push(sqlite.int(std.num.max(start, end)))
+        args.push(sqlite.int(hi))
+    }
+    let sql = usage_sql(args.view_of(), group, split, edges)
+    let rows = s.db.rows_once(sql, args.view_of())?
     if rows.len() > 4096 { return .None }
     usage_body(rows, group, split, lo, hi)
 }
 
-/// SQL fragments are fixed here. Even the grouping names are bound parameters,
-/// so arbitrary filters share one prepared statement.
-priv fn dimension_sql(arg: str) -> str {
+/// Only fixed column names enter the SQL. A missing dimension in the
+/// rollup is the empty string, in the log and ledger it is NULL.
+priv fn axis(name: str, alias: str) -> str {
+    let column = match name {
+        "model" => "model", "key" => "key_id", "member" => "member_id",
+        "workspace" => "workspace_id", "peer" => "seller_peer_id",
+        "router" => "router_peer_id", "user" => "end_user",
+        "hour" | "day" => {
+            let stamp = match alias { "h" => "hour_start", "r" => "started_at", _ => "created_at" }
+            let fmt = if name == "day" { "%Y-%m-%d" } else { "%Y-%m-%dT%H" }
+            return "strftime('$fmt',$alias.$stamp/1000,'unixepoch')"
+        }
+        _ => return "NULL",
+    }
+    "$alias.$column"
+}
+
+/// The rollup is a WITHOUT ROWID table ordered by (hour_start, key_id, ...).
+/// With a key filter, seek those prefixes directly. The secondary key index
+/// otherwise does a second B-tree lookup for *every* matched counter row.
+/// Find the next populated hour, even for dates years apart.
+priv fn hourly_source(args: [sqlite.Value]) -> str {
+    // Schema 24. ANALYZE can favor a non-covering secondary index even
+    // for an exact (hour_start,key_id) prefix. Read the primary B-tree.
+    let table = "usage_hourly h INDEXED BY sqlite_autoindex_usage_hourly_1"
+    let scope = report_scope("h", args)
+    if args[0] is .Null && args[1] is .Null && args[2] is .Null {
+        return "FROM $table WHERE h.hour_start>=?7 AND h.hour_start<?8 AND $scope"
+    }
+    if args[0] is .Null && args[1] is .Null {
+        // The workspace index covers key ids. Keep the workspace predicate
+        // too, since a key can move between workspaces.
+        scope.push(" AND h.key_id IN (SELECT DISTINCT key_id FROM usage_hourly INDEXED BY usage_hourly_workspace WHERE workspace_id=?3 AND hour_start>=?7 AND hour_start<?8)")
+    }
+    // IN drives the primary index in hour order. A join to the same
+    // sequence makes SQLite sort all matching rows for a time series.
     """
-    CASE $arg WHEN 'hour' THEN strftime('%Y-%m-%dT%H',stamp/1000,'unixepoch')
-      WHEN 'day' THEN strftime('%Y-%m-%d',stamp/1000,'unixepoch') WHEN 'model' THEN model
-      WHEN 'key' THEN key_id WHEN 'member' THEN member_id WHEN 'workspace' THEN workspace_id
-      WHEN 'peer' THEN seller_peer_id WHEN 'router' THEN router_peer_id WHEN 'user' THEN end_user END
+    FROM $table WHERE h.hour_start IN (
+      WITH RECURSIVE hours(t) AS (
+        SELECT MIN(hour_start) FROM usage_hourly WHERE hour_start>=?7 AND hour_start<?8
+        UNION ALL
+        SELECT (SELECT MIN(hour_start) FROM usage_hourly WHERE hour_start>t AND hour_start<?8)
+        FROM hours WHERE t IS NOT NULL
+      ) SELECT t FROM hours
+    ) AND $scope
+    """
+}
+
+/// Aggregate the main window before adding the partial hours. Totals need
+/// no sort. For time series use hour_start in storage order, formatting
+/// the date once per hour and combining hours of the same day below.
+priv fn usage_sql(args: [sqlite.Value], group: str, split: str, edges: bool) -> str {
+    let source = hourly_source(args)
+    let sums = """
+        SUM(h.requests) AS req,SUM(h.failed_requests) AS failed,SUM(h.spent_usdc) AS spent,
+        SUM(h.input_tokens) AS inputs,SUM(h.cached_input_tokens) AS cached,SUM(h.output_tokens) AS outputs
+        """
+    if !edges && group.is_empty() {
+        return "SELECT NULL,NULL,?9,?10,$sums $source HAVING COUNT(*)>0"
+    }
+    let main = axis(group, "h")
+    let part = axis(split, "h")
+    let by = ""
+    if !group.is_empty() {
+        by = if group == "day" || group == "hour" { "GROUP BY h.hour_start" } else { "GROUP BY $main" }
+        if !split.is_empty() {
+            by.push(if split == "day" || split == "hour" { ",h.hour_start" } else { ",$part" })
+        }
+    }
+    let extra = if edges { boundary_sql(args, group, split) } else { "" }
+    let ranges = if edges { "edges(lo,hi) AS (VALUES (?11,?12),(?13,?14))," } else { "" }
+    let select = group_output()
+    """
+    WITH $ranges buckets AS (
+      SELECT NULLIF($main,'') AS g,NULLIF($part,'') AS part,$sums
+      $source $by
+      HAVING req<>0 OR failed<>0 OR spent<>0 OR inputs<>0 OR cached<>0 OR outputs<>0
+        OR SUM(h.billed_requests)<>0 OR SUM(h.credited_usdc)<>0
+      $extra
+    ), grouped AS (
+      SELECT g,part,SUM(req) AS req,SUM(failed) AS failed,SUM(spent) AS spent,
+        SUM(inputs) AS inputs,SUM(cached) AS cached,SUM(outputs) AS outputs
+      FROM buckets GROUP BY g,part
+    )
+    $select
+    """
+}
+
+priv fn boundary_sql(args: [sqlite.Value], group: str, split: str) -> str {
+    let requests = report_scope("r", args)
+    let ledger = report_scope("l", args)
+    let rg = axis(group, "r")
+    let rs = axis(split, "r")
+    let lg = axis(group, "l")
+    let ls = axis(split, "l")
+    // An edge is entirely inside a UTC hour. For time series, group by
+    // its start and format the date once, as for the complete hours.
+    let by = if split.is_empty() && (group.is_empty() || group == "day" || group == "hour") { "e.lo" } else { "1,2" }
+    let log = "FROM edges e CROSS JOIN gateway_requests r WHERE e.lo<e.hi AND r.started_at>=e.lo AND r.started_at<e.hi AND $requests"
+    """
+    UNION ALL
+    SELECT $rg,$rs,COUNT(*),SUM(r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)),0,0,0,0
+    $log GROUP BY $by
+    UNION ALL
+    SELECT $rg,$rs,0,0,0,SUM(r.usage_input_tokens),COALESCE(SUM(r.usage_cached_input_tokens),0),COALESCE(SUM(r.usage_output_tokens),0)
+    $log AND r.usage_input_tokens IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ledger_entries t
+        WHERE t.request_tag=r.tag AND t.kind='spend' AND t.input_tokens+t.cached_input_tokens+t.output_tokens>0)
+    GROUP BY $by
+    UNION ALL
+    SELECT $lg,$ls,0,0,-SUM(l.amount_usdc),SUM(l.input_tokens),SUM(l.cached_input_tokens),SUM(l.output_tokens)
+    FROM edges e CROSS JOIN ledger_entries l WHERE e.lo<e.hi AND l.created_at>=e.lo AND l.created_at<e.hi AND l.kind='spend' AND $ledger
+    GROUP BY $by
     """
 }
 
@@ -84,41 +192,10 @@ priv fn label_sql(arg: str, column: str) -> str {
     """
 }
 
-priv fn usage_sql() -> str {
-    let hourly = report_scope("h")
-    let requests = report_scope("r")
-    let ledger = report_scope("l")
-    let group = dimension_sql("?9")
-    let split = dimension_sql("?10")
+priv fn group_output() -> str {
     let title = label_sql("?9", "g")
     let subtitle = label_sql("?10", "part")
     """
-    WITH edges(lo,hi) AS (VALUES (?11,?12),(?13,?14)),
-    facts(stamp,key_id,workspace_id,member_id,model,seller_peer_id,router_peer_id,end_user,n,f,cost,i,c,o,other) AS (
-      SELECT h.hour_start,h.key_id,NULLIF(h.workspace_id,''),NULLIF(h.member_id,''),NULLIF(h.model,''),
-        NULLIF(h.seller_peer_id,''),NULLIF(h.router_peer_id,''),NULLIF(h.end_user,''),
-        h.requests,h.failed_requests,h.spent_usdc,h.input_tokens,h.cached_input_tokens,h.output_tokens,
-        (h.credited_usdc<>0 OR h.billed_requests<>0)
-      FROM usage_hourly h WHERE h.hour_start>=?7 AND h.hour_start<?8 AND $hourly
-      UNION ALL
-      SELECT r.started_at,r.key_id,r.workspace_id,r.member_id,r.model,r.seller_peer_id,r.router_peer_id,r.end_user,
-        1,(r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)),0,0,0,0,0
-      FROM edges e CROSS JOIN gateway_requests r WHERE e.lo<e.hi AND r.started_at>=e.lo AND r.started_at<e.hi AND $requests
-      UNION ALL
-      SELECT r.started_at,r.key_id,r.workspace_id,r.member_id,r.model,r.seller_peer_id,r.router_peer_id,r.end_user,
-        0,0,0,r.usage_input_tokens,COALESCE(r.usage_cached_input_tokens,0),COALESCE(r.usage_output_tokens,0),0
-      FROM edges e CROSS JOIN gateway_requests r WHERE e.lo<e.hi AND r.started_at>=e.lo AND r.started_at<e.hi AND $requests
-        AND r.usage_input_tokens IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ledger_entries t
-          WHERE t.request_tag=r.tag AND t.kind='spend' AND t.input_tokens+t.cached_input_tokens+t.output_tokens>0)
-      UNION ALL
-      SELECT l.created_at,l.key_id,l.workspace_id,l.member_id,l.model,l.seller_peer_id,l.router_peer_id,l.end_user,
-        0,0,-l.amount_usdc,l.input_tokens,l.cached_input_tokens,l.output_tokens,1
-      FROM edges e CROSS JOIN ledger_entries l WHERE e.lo<e.hi AND l.created_at>=e.lo AND l.created_at<e.hi AND l.kind='spend' AND $ledger
-    ), grouped AS (
-      SELECT $group AS g, $split AS part, SUM(n) AS req,SUM(f) AS failed,SUM(cost) AS spent,
-        SUM(i) AS inputs,SUM(c) AS cached,SUM(o) AS outputs
-      FROM facts GROUP BY g,part HAVING req<>0 OR failed<>0 OR spent<>0 OR inputs<>0 OR cached<>0 OR outputs<>0 OR SUM(other)<>0
-    )
     SELECT g,part,$title,$subtitle,req,failed,spent,inputs,cached,outputs,
       SUM(spent) OVER(PARTITION BY g) AS total_cost,SUM(req) OVER(PARTITION BY g) AS total_requests
     FROM grouped ORDER BY CASE WHEN ?9 IN ('day','hour') THEN g END, total_cost DESC,total_requests DESC,g,

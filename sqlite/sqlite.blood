@@ -1,6 +1,6 @@
 /// A small, safe API over SQLite: run a statement, or read its rows.
 ///
-/// Statements are prepared once and kept for the life of the connection. A [[Db]] belongs to one thread.
+/// By default statements are kept for the life of the connection. A [[Db]] belongs to one thread.
 namespace sqlite
 
 @derive(Eq, Show)
@@ -70,10 +70,15 @@ pub fn Db.close(move db: Db) needs { Native } {
 
 priv fn Db.statement(mut db: Db, sql: str) -> u64 needs { Native } fails { Error } {
     if db.statements.get_view_str(sql) is .Some(stmt) { return stmt }
+    let stmt = db.prepare(sql)?
+    db.statements.insert(sql.clone(), stmt)
+    stmt
+}
+
+priv fn Db.prepare(db: Db, sql: str) -> u64 needs { Native } fails { Error } {
     let stmt: u64 = 0
     let code = Native.prepare(db.raw, std.bytes.of_str(sql).view_of(), mut stmt)
     if code != OK { fail error_of(db.raw, code) }
-    db.statements.insert(sql.clone(), stmt)
     stmt
 }
 
@@ -108,6 +113,20 @@ priv fn read_column(stmt: u64, column: i32) -> Value needs { Native } {
 pub fn Db.rows(mut db: Db, sql: str, params: [Value]) -> Vec<Row> needs { Native } fails { Error } {
     let stmt = db.statement(sql)?
     defer reset(stmt)
+    db.read_rows(stmt, params)?
+}
+
+/// For generated reports with many possible projections. Keep the statement
+/// only while reading the result, including on a failed bind or step.
+pub fn Db.rows_once(db: Db, sql: str, params: [Value]) -> Vec<Row> needs { Native } fails { Error } {
+    let stmt = db.prepare(sql)?
+    defer finish(stmt)
+    db.read_rows(stmt, params)?
+}
+
+priv fn finish(stmt: u64) needs { Native } { let _ = Native.finalize(stmt) }
+
+priv fn Db.read_rows(db: Db, stmt: u64, params: [Value]) -> Vec<Row> needs { Native } fails { Error } {
     db.bind(stmt, params)?
     let rows: Vec<Row> = Vec.new()
     while true {

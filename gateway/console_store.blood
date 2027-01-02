@@ -81,13 +81,37 @@ priv fn Store.audience(mut s: Store, hash: str, bearer: bool, workspace: str, no
     .Some(Audience { keys: sqlite.text(keys.text(0) ?? return .None), touch })
 }
 
-fn report_scope(alias: str) -> str {
-    """
-    (?1 IS NULL OR $alias.key_id IN (SELECT value FROM json_each(?1)))
-    AND (?2 IS NULL OR $alias.key_id=?2) AND (?3 IS NULL OR $alias.workspace_id=?3)
-    AND (?4 IS NULL OR $alias.member_id=?4) AND (?5 IS NULL OR $alias.model=?5)
-    AND (?6 IS NULL OR $alias.router_peer_id=?6)
-    """
+/// Expose equality constraints to SQLite instead of wrapping each in an
+/// optional OR. Only fixed fragments enter the SQL, never user values.
+fn report_scope(alias: str, args: [sqlite.Value]) -> str {
+    let scope = if args[0] is .Null { "1" } else { "$alias.key_id IN (SELECT value FROM json_each(?1))" }
+    scope.push(report_filters(alias, args))
+    scope
+}
+
+fn report_filters(alias: str, args: [sqlite.Value]) -> str {
+    // One ordered index per scan. With a key seek the other conditions
+    // must be residual filters. Otherwise SQLite can choose the workspace
+    // index and walk an entire workspace again for each individual key.
+    let keyed = args[0] is .Text(_) || args[1] is .Text(_)
+    let filters = if args[1] is .Text(_) { " AND $alias.key_id=?2" } else { "" }
+    if alias == "h" {
+        // No potentially competing indexes on the primary rollup scan.
+        if args[2] is .Text(_) { filters.push(" AND h.workspace_id=?3") }
+        if args[3] is .Text(_) { filters.push(" AND h.member_id=?4") }
+        if args[4] is .Text(_) { filters.push(" AND h.model=?5") }
+        if args[5] is .Text(_) { filters.push(" AND h.router_peer_id=?6") }
+        return filters
+    }
+    if !keyed && args[2] is .Text(_) {
+        filters.push(" AND $alias.workspace_id=?3 AND (?4 IS NULL OR $alias.member_id=?4)")
+    } else if !keyed && args[3] is .Text(_) {
+        filters.push(" AND $alias.member_id=?4")
+    } else {
+        filters.push(" AND (?3 IS NULL OR $alias.workspace_id=?3) AND (?4 IS NULL OR $alias.member_id=?4)")
+    }
+    filters.push(" AND (?5 IS NULL OR $alias.model=?5) AND (?6 IS NULL OR $alias.router_peer_id=?6)")
+    filters
 }
 
 priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: Report, now: u64, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {

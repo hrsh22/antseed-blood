@@ -75,6 +75,9 @@ only. Blood updates the session or token activity timestamp at most once per min
 
 Usage reads combine hourly totals with the request log and ledger for partial hours. Request history
 supports filters, search and pagination and never selects stored prompts or response bodies.
+For members with several keys, the gateway seeks the newest matching rows per key and merges
+them into a page. Usage queries aggregate complete hours in the existing rollup before combining
+them with the partial hours. Both paths check permissions and read current data on each request.
 Antseed handles sign-in, passkeys, access failures, Cloudflare assertions, individual request details,
 CSV exports and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
 pruned requests, reports over 4,096 rows, and breakdowns that need the “other users” group.
@@ -145,6 +148,7 @@ node --no-warnings tools/whole.mjs ../antseed-upstream        # with Antseed's r
 EXPECT_KEY_READS=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # require the local buyer extension
 EXPECT_KEY_READS=1 COMPARE_REPORT_HELPER=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # repeat 20 reports through the helper
 node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway uploads  # memory while replies wait
+node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway reports  # console latency on 200,000 requests
 ```
 
 `compare.mjs` sends the same requests to both gateways. It compares the answers, what reaches the
@@ -152,6 +156,12 @@ buyer, the log and the recorded payments. The buyer is a fake one, so nothing is
 `~/.antseed` is never touched. The optional `uploads` check delays all replies and checks the bytes
 received by the buyer and the memory held by the gateway. The Node checks need Node 24, pnpm, and a
 built copy of Antseed next to this folder.
+
+The optional `reports` benchmark uses disposable database copies. It checks responses against
+Antseed and reports median and p90 loopback times in milliseconds, alongside plain SQLite reads.
+Set `REPORT_BASELINE` to a second gateway binary to alternate the two builds on identical data.
+For a larger run with SQLite planner statistics, use
+`REPORT_ROWS=1000000 REPORT_ROUNDS=15 REPORT_ANALYZE=1` before the command.
 
 ```sh
 git clone https://github.com/Antseed/antseed ../antseed-upstream
