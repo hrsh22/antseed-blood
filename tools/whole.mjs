@@ -26,6 +26,8 @@ if (!upstreamArg) {
   process.exit(2);
 }
 const upstream = resolve(upstreamArg);
+const nativeBuyer = process.env.BLOOD_NATIVE_BUYER && resolve(process.env.BLOOD_NATIVE_BUYER);
+const freeRun = !!nativeBuyer || process.env.FREE_BENCH === '1';
 const cli = process.env.BLOOD_BUYER_CLI ? resolve(process.env.BLOOD_BUYER_CLI) : join(upstream, 'apps/cli/dist/cli/index.js');
 const root = mkdtempSync(join(tmpdir(), 'antseed-blood-whole-'));
 const home = join(root, 'home');
@@ -58,7 +60,7 @@ mkdirSync(join(root, 'seller'));
 const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream],
   { env: { PATH: process.env.PATH, HOME: join(root, 'seller') }, stdio: ['ignore', 'pipe', 'ignore'] });
 children.push(seller);
-const { dhtPort, peerId, model } = await new Promise((done, fail) => {
+const { address, dhtPort, peerId, model } = await new Promise((done, fail) => {
   createInterface({ input: seller.stdout }).once('line', (line) => done(JSON.parse(line)));
   seller.once('exit', () => fail(new Error('the seller did not start')));
 });
@@ -69,6 +71,7 @@ symlinkSync(join(upstream, 'plugins/router-local'), join(plugins, 'node_modules/
 writeFileSync(join(plugins, 'package.json'), '{"private":true,"dependencies":{"@antseed/router-local":"*"}}');
 const config = join(home, 'config.json');
 writeFileSync(config, JSON.stringify({
+  ...(nativeBuyer && { buyer: { nativeSellers: [{ address, peerId, services: [{ model, protocol: 'openai-chat-completions' }] }] } }),
   network: { noOfficialBootstrap: true, bootstrapNodes: [`127.0.0.1:${dhtPort}`], bindHost: '127.0.0.1', natTraversal: false, allowPrivateIPs: true, dhtPort: 0, signalingPort: 0 },
   payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } },
 }));
@@ -94,7 +97,7 @@ await new Promise(done => retail.listen(0, '127.0.0.1', done));
 const [{ port, buyer }] = await portPairs(1);
 const log = openSync(logFile, 'a');
 const binary = [...sandbox, resolve(program)];
-const gateway = spawn(binary[0], [...binary.slice(1), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
+const gateway = spawn(binary[0], [...binary.slice(1), ...(nativeBuyer ? ['--native-buyer', nativeBuyer] : []), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
   env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
     ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
   stdio: ['ignore', log, log],
@@ -143,7 +146,7 @@ function check(name, good, got) {
 // --- the checks ---
 
 let a = await askPatiently({ body: chat('hello there') });
-check('the buyer starts and answers', a?.status === 200 && a.answer.includes('hello there'), a);
+check('the buyer starts and answers', a?.status === 200 && JSON.parse(a.answer).choices[0].message.content === 'You said: hello there', a);
 if (failed > 0) { console.log(readFileSync(logFile, 'utf8').slice(-3_000)); process.exit(1); }
 a = await ask({ body: chat('stream this please', true) });
 check('a streamed answer', a.status === 200 && a.answer.includes('please') && a.answer.includes('[DONE]'), a);
@@ -162,20 +165,27 @@ check('real buyer is reachable without disclosing the bind address to a key',
 check('public branding and owner update information', branding.status === 200 && update.status === 200 &&
   JSON.parse(update.answer).checksDisabled === true, { branding, update });
 check('all three console polls leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
-a = await ask({ method: 'GET', path: '/v1/key?fresh=1' });
-const info = a.status === 200 && JSON.parse(a.answer).data;
-check('key status includes usage from this key only', info?.label === 'open' && info.usage.requests === 2 && info.buyer_address, a);
-a = await ask({ method: 'GET', path: '/v1/key/savings' });
-const savings = a.status === 200 && JSON.parse(a.answer).data;
-check('key savings at the local retail price', savings?.matched_requests === 2 && savings.saved_usd > 0 && savings.paid_usd === 0, a);
-const repeated = await Promise.all(Array.from({ length: 20 }, (_, i) => ask({ method: 'GET', path: i % 2 ? '/v1/key' : '/v1/key/savings' })));
-check('concurrent key reads agree', repeated.every((r, i) => {
-  if (r.status !== 200) return false;
-  const data = JSON.parse(r.answer).data;
-  return i % 2 ? data?.usage.requests === 2 : data?.matched_requests === 2;
-}), repeated.find(r => r.status !== 200));
-if (process.env.EXPECT_KEY_READS === '1') check('key reads leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
-console.log(`     memory after key reads: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+if (freeRun) {
+  // Free-only runs deliberately have no account, wallet or retail price service.
+  // Only a configured catalog guarantees an entry. A pinned request may precede discovery.
+  if (nativeBuyer) check('configured free seller lists the selected model', JSON.parse(a.answer).data.some(m => m.id === model), a);
+  check('one gateway and one buyer', running().length === 2, running());
+} else {
+  a = await ask({ method: 'GET', path: '/v1/key?fresh=1' });
+  const info = a.status === 200 && JSON.parse(a.answer).data;
+  check('key status includes usage from this key only', info?.label === 'open' && info.usage.requests === 2 && info.buyer_address, a);
+  a = await ask({ method: 'GET', path: '/v1/key/savings' });
+  const savings = a.status === 200 && JSON.parse(a.answer).data;
+  check('key savings at the local retail price', savings?.matched_requests === 2 && savings.saved_usd > 0 && savings.paid_usd === 0, a);
+  const repeated = await Promise.all(Array.from({ length: 20 }, (_, i) => ask({ method: 'GET', path: i % 2 ? '/v1/key' : '/v1/key/savings' })));
+  check('concurrent key reads agree', repeated.every((r, i) => {
+    if (r.status !== 200) return false;
+    const data = JSON.parse(r.answer).data;
+    return i % 2 ? data?.usage.requests === 2 : data?.matched_requests === 2;
+  }), repeated.find(r => r.status !== 200));
+  if (process.env.EXPECT_KEY_READS === '1') check('key reads leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
+  console.log(`     memory after key reads: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+}
 const lists = await Promise.all(Array.from({ length: 20 }, () => ask({ method: 'GET', path: '/v1/models' })));
 check('concurrent model lists from the buyer', lists.every(r => r.status === 200 && Array.isArray(JSON.parse(r.answer).data)), lists[0]);
 const reportEnd = Date.now() + 1;

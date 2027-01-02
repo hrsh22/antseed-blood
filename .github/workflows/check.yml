@@ -98,7 +98,9 @@ jobs:
           BLOOD_BUYER_CLI=build/buyer-cli/dist/cli/index.js node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Test the native buyer against a loopback seller
-        run: node --no-warnings tools/native-buyer.mjs antseed-upstream
+        run: |
+          node --no-warnings tools/native-buyer.mjs antseed-upstream
+          BLOOD_NATIVE_BUYER=build/antseed node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Test against the official seller
         run: node tools/live.mjs antseed-upstream --slow

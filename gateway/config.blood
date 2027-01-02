@@ -7,6 +7,8 @@ pub struct Config {
     pub buyer_port: u16,
     /// Keep a buyer running. Without it, someone else does.
     pub runs_buyer: bool = true,
+    /// A supervised native buyer can only use the configured free peers.
+    pub native_buyer: Option<str> = .None,
     /// Antseed's management pages are reachable under `/console`.
     pub console: bool = true,
     pub data_dir: str,
@@ -41,6 +43,7 @@ pub const USAGE: str = r#"antseed-blood gateway: an unofficial, small Antseed ga
     --host ADDRESS        IPv4 address to listen on (default: 127.0.0.1, 0.0.0.0 for the whole network)
     --buyer-port N        Port of the buyer (default: buyer.proxyPort from the config)
     --no-buyer            Don't start a buyer. Use one you run yourself on the buyer port
+    --native-buyer FILE   Run this Blood binary for configured free sellers instead of the CLI buyer
     --no-console          Serve only the API, without the console
     --public-url URL      Where the console is reached (env: ANTSEED_GATEWAY_PUBLIC_URL)
     --data-dir DIR        Antseed's data directory (default: ~/.antseed, env: ANTSEED_DATA_DIR)
@@ -145,6 +148,10 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
             "--data-dir" => { data_dir = value }
             "--config" | "-c" => { file = value }
             "--antseed" => { c.antseed = value }
+            "--native-buyer" => {
+                if shared.models.trim(value).is_empty() { fail usage("missing native buyer executable") }
+                c.native_buyer = .Some(path_of(value, "", home)?)
+            }
             "--x402-facilitator" | "--topup-min-usd" | "--topup-max-usd" => {
                 if name == "--x402-facilitator" { facilitator = .Some(value.clone()) }
                 c.passed.push(name)
@@ -158,6 +165,18 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
     let text = std.sys.Fs.read_text(c.file) catch {
         std.sys.IoError { kind, .. } => if kind is .NotFound { "{}" } else { fail .Other { why: "can't read ${c.file}: $kind" } }
         std.Malformed => "not text"
+    }
+    if c.native_buyer is .Some(executable) {
+        if !c.runs_buyer { fail usage("--native-buyer and --no-buyer cannot be used together") }
+        if !(std.sys.Fs.exists(executable) ?? false) { fail usage("native buyer executable not found") }
+        let bytes = std.bytes.of_str(text)
+        let src = bytes.view_of()
+        let root = shared.json.fields(src) ?? fail usage("invalid native buyer config")
+        let buyer = root.get(src, "buyer") ?? fail usage("missing buyer.nativeSellers")
+        let settings = shared.json.fields(buyer) ?? fail usage("invalid buyer configuration")
+        let peers = settings.get(buyer, "nativeSellers") ?? fail usage("missing buyer.nativeSellers")
+        let list = shared.json.items(peers) ?? fail usage("expected buyer.nativeSellers array")
+        if list.is_empty() { fail usage("no configured free sellers") }
     }
     let found = from_file(text)
     if found is .None { std.sys.Stdio.eprintln("[gateway] WARNING: can't read ${c.file} as JSON. Using the defaults.") }

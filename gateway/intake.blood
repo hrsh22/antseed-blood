@@ -365,6 +365,9 @@ fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os
         g.answer(mut s, 200u16, [header("x-antseed-gateway-tag", s.tag)], body.view_of())
         return
     }
+    if g.config.native_buyer is .Some(_) && shared.http1.find(s.orders, "x-antseed-gateway-auth") is .None {
+        s.orders.push(g.pass())
+    }
     s.head = s.buyer_head(g.config.buyer_port, g.secret)
     s.since = 0
     if s.route.prefix == gateway.shape.MODELS && (s.route.path == "/v1/models" || s.route.path.starts_with("/v1/models?")) && s.body.is_empty() {

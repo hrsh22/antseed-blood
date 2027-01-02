@@ -115,6 +115,23 @@ priv fn Buyer.give_up(b: Buyer) needs { std.sys.Stdio } {
 }
 
 priv fn Buyer.start(mut b: Buyer, c: gateway.config.Config) needs { gateway.Os } fails { std.sys.IoError } {
+    if c.native_buyer is .Some(executable) {
+        let port = c.buyer_port
+        let args = ["buyer", "start", "--port", "$port", "--config",
+            c.file.clone(), "--data-dir", c.data_dir.clone()].to_vec()
+        // Never pass the wallet passphrase, desktop identity or provider
+        // environment to a process that only needs a control credential.
+        let env: Vec<str> = Vec.new()
+        if std.sys.Env.var_non_empty("ANTSEED_GATEWAY_CONTROL_SECRET") is .Some(secret) {
+            env.push("ANTSEED_GATEWAY_CONTROL_SECRET=$secret")
+        }
+        let command = std.sys.Command { program: executable.clone(), args, cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+        })?
+        put(mut b.io, move child)
+        return
+    }
     let args = globals(c)
     args.push("buyer")
     args.push("start")

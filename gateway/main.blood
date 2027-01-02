@@ -63,6 +63,9 @@ priv fn listen(c: gateway.config.Config) -> std.os.Fd needs { std.sys.Net } fail
 priv fn run() needs { gateway.Os, sqlite.Native, std.os.Libc } fails { gateway.config.Problem } {
     let c = gateway.config.read(std.os.args())?
     std.sys.Process.ignore_sigpipe()
+    if c.native_buyer is .Some(_) && answers(c.buyer_port) {
+        fail other("native buyer port is already in use")
+    }
     let secret = c.secret()?
     let store = database(c)?
     let wall = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
@@ -73,7 +76,7 @@ priv fn run() needs { gateway.Os, sqlite.Native, std.os.Libc } fails { gateway.c
         fail other("No active API keys. Create one with `antseed gateway key create --label <name>`.")
     }
     let listener = listen(c) catch { e => { store.close(); fail e } }
-    let found = c.runs_buyer && answers(c.buyer_port)
+    let found = c.native_buyer is .None && c.runs_buyer && answers(c.buyer_port)
     c.note_buyer_port()
     say("listening on http://${c.host.text()}:${c.port}/v1")
     if c.console { say("console: ${c.public_url}/console") }
