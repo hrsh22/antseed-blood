@@ -257,21 +257,27 @@ the CLI version and expected call sites and leaves the source and installed CLI 
 The optional build calls Blood from the CLI through Node-API. It uses the original Antseed
 implementation when an input falls outside a supported case.
 
-- Blood reads and edits compact JSON, strips routing options, recognizes ordinary user turns
-  and title instructions, and computes first-turn session keys. Antseed handles ambiguous JSON,
-  markup and Unicode normalization. Later turns use the short prefix Antseed already parsed.
-- Blood converts text requests in all six directions between Chat Completions, Responses and
-  Anthropic Messages. It encodes single-text replies after Antseed determines usage, errors and
-  finish reasons. Chat Completions to Responses also supports image URLs, parallel function
-  calls and outputs, tool definitions and named JSON schemas. Antseed decides whether the
-  destination supports structured output. Other rich conversions use the original adapter.
-- Blood finds SSE boundaries, so the CLI can accumulate split events as bytes and decode
-  UTF-8 once a block closes. It checks common text, completion and error events, encodes
-  supported deltas, checks partial tool arguments and removes adapter-generated thinking.
-  Antseed handles the initial feed, invalid UTF-8, unfinished tails and ambiguous events.
+- Blood records field positions while validating compact requests. Alias and peer rewrites
+  update those positions. A different body invalidates them. With the original bytes it can
+  derive a session key from the first genuine user turn. Explicit session identifiers still
+  take priority. Antseed handles ambiguous spellings, markup and Unicode normalization.
+- Blood converts text, common image blocks, function calls and results, tool definitions and
+  named schemas in all six directions between Chat Completions, Responses and Messages. The
+  CLI decides whether the destination supports structured output. Antseed handles complex
+  strict schemas, groups that need merging and ambiguous cache breakpoints. Chat to
+  Responses also handles parallel calls and tool choices.
+- Blood reads successful single-text replies and writes either JSON or an event stream.
+  The adapter supplies usage and finish metadata. The Node bridge copies the original quoted
+  text straight into its final positions. Errors, refusals, mixed blocks and incomplete
+  answers still go through Antseed.
+- Blood finds SSE boundaries and tracks text, tools, first terminal event and premature EOF
+  for all six conversions. Once the stream is established, complete runs of Messages or
+  Responses text deltas can go straight to Chat. The original normalizers and renderers
+  still handle mixed events, reasoning, tool state and protocol-specific endings.
 - The buyer collects uploads into one owned allocation. Blood reads routing estimates and
-  stream flags, writes outgoing HTTP frames and decodes complete HTTP responses and chunks.
-  Antseed handles partial or combined frames, other message types and encrypted connections.
+  stream flags, writes HTTP frames and scans split or combined incoming HTTP frames. The CLI
+  owns each partial payload and grows it only as data arrives. Mixed control traffic,
+  oversized frames and encrypted connections use Antseed's protocol implementation.
 - The CLI passes response bytes directly to Node's HTTP writer. For CLI telemetry, Blood
   locates usage objects in JSON and SSE, including a separate opening frame. Antseed still
   interprets the reports and calculates costs. Missing or zero counts and unsupported event
@@ -288,8 +294,15 @@ time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 wit
 
 | Operation | Antseed, µs | Optional buyer, µs |
 |---|---:|---:|
-| Messages to Chat, 100 KB prompt | 102.63 | 10.88 |
-| Messages to Chat, 100 KB reply | 216.92 | 112.21 |
+| Route and rewrite a 1 MB prompt | 4,223.67 | 160.33 |
+| Derive session identity after routing, 1 MB first turn | 2,001.92 | 572.42 |
+| Messages to Chat, 100 KB prompt | 133.46 | 14.46 |
+| Messages to Chat, 100 KB reply | 316.54 | 12.75 |
+| Chat reply to Responses SSE, 100 KB text | 1,488.33 | 28.88 |
+| Messages to Chat, 64 text events in one batch | 100.92 | 11.79 |
+| Chat to Messages, 100 KB image with tools and schema | 370.79 | 35.38 |
+| Decode 64 HTTP frames together, 256 bytes each | 47.58 | 13.67 |
+| Decode a 64 KiB payload in 1 KiB fragments | 146.04 | 12.75 |
 | Messages to Chat, one text delta | 1.727 | 0.588 |
 | Check incomplete tool arguments, 10 KB | 13.42 | 4.59 |
 | Encode an HTTP request frame, 64 KiB body | 5.93 | 3.01 |
@@ -303,6 +316,11 @@ time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 wit
 | Chat to Responses, 100 KB inline image | 136.88 | 21.67 |
 | Chat to Responses, 65 pairs of tool calls and results | 143.13 | 89.21 |
 | Read telemetry from an opening frame and 1,000 deltas | 519.83 | 10.63 |
+
+The identity measurement starts with a parsed object for Antseed and the validated offsets
+from routing for the optional build. The SSE measurement starts with a complete JSON reply.
+These operations overlap and their savings cannot be added. For the proposed process split
+and how to measure its memory cost, see [Native buyer design](docs/native-buyer.md).
 
 ## Tests
 
