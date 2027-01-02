@@ -27,7 +27,7 @@ priv fn valid_address(address: str) -> bool {
     true
 }
 
-pub fn Store.workspace_view(mut s: Store, hash: str, bearer: bool, now: u64, id: str, src: [u8]) -> Option<str> needs { sqlite.Native, std.sys.Random } fails { sqlite.Error } {
+pub fn Store.workspace_view(mut s: Store, hash: str, bearer: bool, now: u64, id: str, src: [u8]) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let book = std.json.decode_bytes<AddressBook>(src) ?? return .None
     let addresses: Map<str, str> = Map.new()
     for entry in book.identities {

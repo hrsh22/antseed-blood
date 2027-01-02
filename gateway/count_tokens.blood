@@ -143,6 +143,7 @@ priv fn estimate(text: [u8]) -> u64 {
     total + scalar(text[at..text.len])
 }
 
+@derive(Copy)
 priv struct UseBuyer {}
 
 /// JSON.stringify compacts tool arguments and schemas. Leave ambiguous
