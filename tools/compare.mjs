@@ -72,6 +72,18 @@ const ANSWERS = {
     for (const part of SSE) { res.write(part); await sleep(5); }
     res.end();
   },
+  escapedJson(res) {
+    res.writeHead(200, { 'content-type': 'application/json', ...served });
+    res.end('{"\\u0075sage":{"output_tokens":42}}');
+  },
+  async sparseUsage(res) {
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...served });
+    res.write('data: {"usage":null,"choices":[{"delta":{"content":"literal usage"}}]}\n\n'.repeat(1000));
+    res.write('data: {"usage":null,"message":{"usage" : {"input_tokens":71}}}\n\n');
+    res.write('data: {"\\u0075s');
+    await sleep(5);
+    res.end('age":{"output_tokens":42}}\r\n\r\ndata: [DONE]\n\n');
+  },
   /** Every answer is another one, so it shows whether a client that asks again gets the same. */
   async numbered(res, buyer) {
     const n = (buyer.numbered += 1);
@@ -947,6 +959,8 @@ const groups = { consoleFiles: {
   }),
   'speech': one({ key: keys.open.secret, path: '/v1/audio/speech', ...chat({ model: 'voice', input: 'hi' }, { 'x-test': 'audio' }) }),
   'streamed': one({ key: keys.open.secret, ...chat({ ...ask, stream: true }, { 'x-test': 'sse' }) }),
+  'plain JSON with escaped usage': one({ key: keys.open.secret, ...chat(ask, { 'x-test': 'escapedJson' }) }),
+  'streamed with sparse nested and escaped usage': one({ key: keys.open.secret, ...chat({ ...ask, stream: true }, { 'x-test': 'sparseUsage' }) }),
   'streamed with a late error': one({ key: keys.open.secret, ...chat({ ...ask, stream: true }, { 'x-test': 'trailer' }) }),
   'stream that breaks': one({ key: keys.open.secret, ...chat({ ...ask, stream: true, n: 2 }, { 'x-test': 'broken' }) }),
   'answer that is too short': one({ key: keys.open.secret, ...chat(ask, { 'x-test': 'short' }) }),

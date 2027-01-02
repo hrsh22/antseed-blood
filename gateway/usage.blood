@@ -64,6 +64,8 @@ priv fn Reader.push_events(mut r: Reader, chunk: [u8]) {
                 let whole = std.mem.replace(mut r.held, std.bytes.Bytes.new())
                 whole.push_bytes(chunk[at..end])
                 r.line(whole.view_of())
+                whole.clear()
+                r.held = whole
             }
         }
         r.skipping = false
@@ -79,8 +81,8 @@ priv fn Reader.push_events(mut r: Reader, chunk: [u8]) {
 
 priv fn Reader.line(mut r: Reader, raw: [u8]) {
     let line = std.bytes.trim_ascii(raw)
-    if !std.bytes.starts_with(line, std.bytes.of_str("data:").view_of()) { return }
-    let .Some(now) = tokens_of(line[5..line.len]) else { return }
+    if !std.bytes.starts_with(line, ['d', 'a', 't', 'a', ':']) { return }
+    let .Some(now) = tokens_of(line[5..line.len], true) else { return }
     // Anthropic's format reports the input first and the output later. The counts only grow.
     let before = r.seen ?? Tokens {}
     r.seen = .Some(Tokens {
@@ -117,10 +119,33 @@ priv fn count(raw: Option<[u8]>) -> u64 {
     if n >= 1.0 && n < 9.0e15 { n.to_u64() } else { 0 }
 }
 
-/// Reads the usage of a body or an event: its own, or the one of the `response` or `message` inside it.
-priv fn tokens_of(src: [u8]) -> Option<Tokens> {
-    let word = std.bytes.of_str("\"usage\"")
-    if std.bytes.find(src, 0, src.len, word.view_of()) == src.len { return .None }
+priv const USAGE: [u8; 7] = ['"', 'u', 's', 'a', 'g', 'e', '"']
+
+/// Most deltas omit usage or send a literal null. Only an object can
+/// contribute counts. Check every occurrence, including nested ones.
+/// The CLI first requires a literal "usage" on event lines. Plain JSON
+/// has no such restriction and an escaped name can still count.
+priv fn may_report(src: [u8], event: bool) -> bool {
+    let at: u64 = 0
+    while true {
+        let hit = std.bytes.find(src, at, src.len, USAGE)
+        if hit == src.len {
+            if event && at == 0 { return false }
+            let slash = std.bytes.find_byte(src, 0, src.len, '\\')
+            return slash < src.len && std.bytes.find(src, slash, src.len, ['\\', 'u']) < src.len
+        }
+        at = hit + 7
+        let colon = std.json.skip_ws(src, at)
+        if colon >= src.len || src[colon] != ':' { continue }
+        let open = std.json.skip_ws(src, colon + 1)
+        if open < src.len && src[open] == '{' { return true }
+    }
+    false
+}
+
+/// Reads the usage of a body or an event: its own, or the one of the response or message inside it.
+priv fn tokens_of(src: [u8], event: bool = false) -> Option<Tokens> {
+    if !may_report(src, event) { return .None }
     let .Some(root) = gateway.json.fields(src) else { return .None }
     let own = root.span("usage")
     let response = inner_usage(root, src, "response")
@@ -175,13 +200,12 @@ priv fn read(src: [u8]) -> Tokens {
 
 /// The last `"usage": {…}` in the end of a body too long to keep.
 priv fn last_usage(tail: [u8]) -> Option<Tokens> {
-    let word = std.bytes.of_str("\"usage\"")
     let found: Option<u64> = .None
     let at: u64 = 0
     while true {
-        let hit = std.bytes.find(tail, at, tail.len, word.view_of())
+        let hit = std.bytes.find(tail, at, tail.len, USAGE)
         if hit == tail.len { break }
-        at = hit + word.len()
+        at = hit + 7
         let colon = std.json.skip_ws(tail, at)
         if colon >= tail.len || tail[colon] != ':' { continue }
         let open = std.json.skip_ws(tail, colon + 1)
