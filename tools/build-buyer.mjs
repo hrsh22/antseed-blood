@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
@@ -54,6 +54,34 @@ function identity(source) {
             ${before}`);
 }
 
+function streams() {
+  const adapter = join(upstream, 'packages/api-adapter');
+  if (JSON.parse(read(join(adapter, 'package.json'))).version !== '0.1.83') throw new Error('Expected api-adapter 0.1.83');
+  const entry = join(modules, 'service-api-adapter.js');
+  const exports = replace(read(entry), 'export { createStreamingAdapter, ', 'export { ');
+  writeFileSync(entry, "export { createStreamingAdapter } from './blood-stream.js';\n" + exports);
+
+  let source = read(join(adapter, 'dist/stream-transform.js'));
+  source = replace(source, "from './utils.js'", 'from ' + JSON.stringify(pathToFileURL(join(adapter, 'dist/utils.js')).href));
+  source = replace(source, 'const chunks = [];', `if (events.length === 1) {
+                const data = chatDelta(events[0], responseId || fallbackId, responseModel, createdTimestamp, options.includeReasoning);
+                if (data) return [{ requestId: chunk.requestId, data, done: chunk.done }];
+            }
+            const chunks = [];`);
+  source = replace(source, 'data: encodeSseEvents(emitted)', 'data: streamDelta(emitted) ?? encodeSseEvents(emitted)', 2);
+  const boundary = 'function createResponsesStreamNormalizer(options) {';
+  const parts = source.split(boundary);
+  if (parts.length !== 2) throw new Error('Unexpected stream normalizer layout');
+  source = parts.map((part, i) => {
+    part = replace(part, 'const event = parseSseBlock(block);',
+      `const token = textBlock(block, ${i === 0});\n                const event = token || parseSseBlock(block);`);
+    return replace(part, 'const parsed = parseJsonSafe(event.data);', 'const parsed = token ?? parseJsonSafe(event.data);');
+  }).join(boundary);
+  const file = join(modules, 'blood-stream.js');
+  writeFileSync(file, "import { chatDelta, streamDelta, textBlock } from './blood.mjs';\n" + source);
+  run(process.execPath, ['--check', file]);
+}
+
 function proxy(source) {
   return replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
     'extractConversationIdentity(serializedReq.headers, conversationBody, serializedReq.body)');
@@ -90,6 +118,7 @@ try {
     run(process.execPath, ['--check', file]);
   }
   copyFileSync(join(root, 'tools/buyer/bridge.mjs'), join(modules, 'blood.mjs'));
+  streams();
   const lib = join(stage, 'libbuyer.a');
   run('blood', ['--frozen', 'build', 'buyer', '--emit', 'staticlib', '--emit-header', join(stage, 'buyer.h'), '-o', lib]);
   const include = process.env.NODE_INCLUDE_DIR ?? resolve(dirname(process.execPath), '../include/node');

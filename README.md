@@ -256,7 +256,12 @@ the CLI version and expected call sites and leaves the source and installed CLI 
 Blood reads compact JSON, edits the model and service, strips client routing options and computes
 synthetic conversation keys for first turns. Antseed still chooses the target and the genuine user
 turn. Ambiguous JSON encodings go through the original serializer. Later turns use the original
-short prefix without scanning the rest of the conversation. Add `BENCH=1` to the buyer test command
+short prefix without scanning the rest of the conversation.
+
+For Chat Completions, Responses and Anthropic Messages, Blood encodes individual text deltas
+and supported reasoning and tool argument deltas. It reads simple Messages and Responses text
+events after Antseed assembles the SSE lines. Antseed handles stream state, multi-event output,
+errors, usage and completion. Add `BENCH=1` to the buyer test command
 for alternating timings that include Node-API overhead. The fixtures run locally without a provider.
 
 ## Tests

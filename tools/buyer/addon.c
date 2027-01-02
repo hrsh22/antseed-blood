@@ -111,6 +111,76 @@ static napi_value session(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value render(napi_env env, uint32_t kind, const text *id, const text *model,
+                         int64_t number, int64_t index, const text *value) {
+    if (number < 0 || index < 0 || id->len > SIZE_MAX / 4 || model->len > SIZE_MAX / 4 ||
+        value->len > SIZE_MAX / 4) return invalid(env);
+    size_t capacity = 256 + id->len + model->len + value->len;
+    napi_value buffer;
+    void *out;
+    CHECK(napi_create_arraybuffer(env, capacity, &out, &buffer));
+    uint64_t n = antseed_delta(kind, id->data, id->len, model->data, model->len,
+                               number, index, value->data, value->len, out, capacity);
+    // Escaped controls can expand a delta. Blood reports its exact encoded
+    // length, so common events need no sizing pass or worst-case allocation.
+    if (n > capacity) {
+        if (n > SIZE_MAX) return invalid(env);
+        capacity = n;
+        CHECK(napi_create_arraybuffer(env, capacity, &out, &buffer));
+        n = antseed_delta(kind, id->data, id->len, model->data, model->len,
+                          number, index, value->data, value->len, out, capacity);
+    }
+    return byte_view(env, buffer, n, capacity);
+}
+
+static napi_value delta(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6], result = NULL;
+    uint32_t kind;
+    int64_t number, index;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 6) return invalid(env);
+    CHECK(napi_get_value_uint32(env, args[0], &kind));
+    CHECK(napi_get_value_int64(env, args[3], &number));
+    CHECK(napi_get_value_int64(env, args[4], &index));
+    text id = {0}, model = {0}, value = {0};
+    if (read_text(env, args[1], &id) && read_text(env, args[2], &model) && read_text(env, args[5], &value))
+        result = render(env, kind, &id, &model, number, index, &value);
+    else
+        result = invalid(env);
+    release(&id);
+    release(&model);
+    release(&value);
+    return result;
+}
+
+static napi_value event(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], result;
+    uint64_t span[2];
+    bool anthropic;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2) return invalid(env);
+    CHECK(napi_get_value_bool(env, args[1], &anthropic));
+    text block = {0};
+    if (!read_text(env, args[0], &block)) {
+        release(&block);
+        return invalid(env);
+    }
+    if (!antseed_event(block.data, block.len, anthropic, span, 2)) {
+        release(&block);
+        return miss(env);
+    }
+    if (span[0] > block.len || span[1] > block.len - span[0]) {
+        release(&block);
+        return invalid(env);
+    }
+    napi_status status = napi_create_string_utf8(env, (const char *)block.data + span[0], span[1], &result);
+    release(&block);
+    CHECK(status);
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -123,7 +193,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(delta), METHOD(event) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

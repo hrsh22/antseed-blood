@@ -16,3 +16,42 @@ export function session(src, input, last) {
 }
 
 export const serviceName = native.service;
+
+// Node's UTF-8 conversion replaces unpaired surrogates. JSON.stringify
+// preserves them as escapes, so leave those particular strings to the CLI.
+function delta(kind, id, model, number, index, text) {
+  if (typeof text !== 'string' || !text.isWellFormed() ||
+      typeof id !== 'string' || !id.isWellFormed() || typeof model !== 'string' || !model.isWellFormed() ||
+      !Number.isSafeInteger(index) || index < 0 || !Number.isSafeInteger(number) || number < 0) return null;
+  return native.delta(kind, id, model, number, index, text);
+}
+
+export function chatDelta(event, id, model, created, reasoning) {
+  if (event.type === 'text_delta') return delta(0, id, model, created, 0, event.delta);
+  if (event.type === 'reasoning_delta' && reasoning) return delta(1, id, model, created, 0, event.delta);
+  if (event.type === 'tool_call_delta') return delta(2, id, model, created, event.index, event.argumentsDelta);
+  return null;
+}
+
+export function streamDelta(events) {
+  if (events.length !== 1) return null;
+  const { event, data } = events[0];
+  if (event === 'content_block_delta') {
+    const d = data.delta;
+    if (d.type === 'text_delta') return delta(3, '', '', 0, data.index, d.text);
+    if (d.type === 'thinking_delta') return delta(4, '', '', 0, data.index, d.thinking);
+    if (d.type === 'input_json_delta') return delta(5, '', '', 0, data.index, d.partial_json);
+  }
+  if (event === 'response.output_text.delta') return delta(6, data.item_id, '', data.sequence_number, data.output_index, data.delta);
+  return null;
+}
+
+// A decoder-produced block is well-formed Unicode. Pass ambiguous,
+// multiline, escaped or error events to the original SSE/JSON parser.
+export function textBlock(block, anthropic) {
+  const text = native.event(block, anthropic);
+  if (text === null) return null;
+  return anthropic
+    ? { type: 'content_block_delta', delta: { type: 'text_delta', text } }
+    : { type: 'response.output_text.delta', delta: text };
+}

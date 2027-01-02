@@ -4,7 +4,7 @@
 namespace buyer
 
 @derive(Copy)
-priv struct UseJS {}
+struct UseJS {}
 
 priv fn name_of(raw: [u8]) -> str fails { std.json.Bad, UseJS } {
     // JS enumerates integer property names before other properties.

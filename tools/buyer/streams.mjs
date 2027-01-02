@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+
+const chat = 'openai-chat-completions';
+const messages = 'anthropic-messages';
+const responses = 'openai-responses';
+const frame = (data, event = '') => Buffer.from((event ? 'event: ' + event + '\n' : '') + 'data: ' + JSON.stringify(data) + '\n\n');
+const block = (type, data) => frame({ type, ...data }, type);
+const info = { id: 'id"α', model: 'test\\model' };
+const choice = (delta, finish_reason = null) => frame({ ...info, choices: [{ index: 0, delta, finish_reason }] });
+const text = {
+  [chat]: content => choice({ content }),
+  [messages]: text => block('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }),
+  [responses]: delta => block('response.output_text.delta', { output_index: 0, content_index: 0, delta }),
+};
+const start = {
+  [chat]: choice({ role: 'assistant', content: '' }),
+  [messages]: block('message_start', { message: { ...info, usage: { input_tokens: 123 } } }),
+  [responses]: block('response.created', { response: info }),
+};
+const end = {
+  [chat]: [choice({}, 'stop'), Buffer.from('data: [DONE]\n\n')],
+  [messages]: [block('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 91 } }), block('message_stop', {})],
+  [responses]: [block('response.completed', { response: { ...info, output: [], usage: { input_tokens: 123, output_tokens: 91 } } })],
+};
+const tools = {
+  [messages]: [
+    block('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'why?' } }),
+    block('content_block_start', { index: 1, content_block: { type: 'tool_use', id: 'call_1', name: 'weather' } }),
+    ...['{"city":', '"Zürich"}'].map(partial_json => block('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json } })),
+    block('content_block_stop', { index: 1 }),
+  ],
+  [chat]: [
+    choice({ reasoning_content: 'one' }), choice({ reasoning_content: 'two' }),
+    choice({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'weather', arguments: '' } }] }),
+    ...['{"city":', '"Zürich"}'].map(args => choice({ tool_calls: [{ index: 0, function: { arguments: args } }] })),
+  ],
+};
+const chunk = (data, done = false) => ({ requestId: 'fixture', data, done });
+
+function collect(create, options, frames, fail = false) {
+  const adapter = create(options);
+  const result = [adapter.adaptStart({ requestId: 'fixture', status: 200, headers: {}, body: frames[0] })];
+  for (const data of frames.slice(1)) result.push(adapter.adaptChunk(chunk(data)));
+  if (fail) result.push(adapter.failStream('fixture', 'provider limited', 'rate_limit_error'));
+  result.push(adapter.adaptChunk(chunk(Buffer.alloc(0), true)), adapter.outcome());
+  return result;
+}
+
+export function streams(original, migrated, native, compare) {
+  // Prove the native encoder accepts the fast cases, independently of fallback.
+  const escaped = '\n\r"\\\b\t\f' + String.fromCharCode(...Array.from({ length: 32 }, (_, i) => i)) + '😀'.repeat(500);
+  const input = { type: 'text_delta', delta: escaped };
+  assert.ok(native.chatDelta(input, info.id, info.model, 1, true));
+  assert.equal(native.chatDelta({ ...input, delta: '\ud800' }, info.id, info.model, 1, true), null);
+  for (const from of [messages, responses]) {
+    const line = text[from]('hi').toString().trimEnd();
+    const anthropic = from === messages;
+    assert.ok(native.textBlock(line, anthropic));
+    assert.equal(native.textBlock(line.replace('{', '{"error":true,'), anthropic), null);
+    assert.equal(native.textBlock(line.replace('{', '{"type":"error",'), anthropic), null);
+    assert.equal(native.textBlock(line.replace('{', '{"err\\u006fr":true,'), anthropic), null);
+    assert.equal(native.textBlock(line.replace(/^event: .*/, 'event: error'), anthropic), null);
+    assert.equal(native.textBlock(line + '\ndata: {}', anthropic), null);
+  }
+  for (const from of [chat, messages, responses]) {
+    for (const to of [chat, messages, responses]) {
+      const options = { from, to, includeReasoning: true };
+      if (to === from) { assert.equal(migrated(options), null); continue; }
+      const tokens = ['hello', ' ', '€😀', '\ud800', escaped, 'last'].map(text[from]);
+      const frames = [start[from], ...tokens, ...end[from]];
+      const check = (items, settings = options, fail = false) => assert.deepEqual(
+        collect(migrated, settings, items, fail), collect(original, settings, items, fail), from + ' -> ' + to);
+      check(frames);
+      check([Buffer.concat(frames)]);
+      check(frames.map(data => Buffer.from(data.toString().replaceAll('\n', '\r\n'))));
+      check([start[from], Buffer.from('data: {bogus}\n\n'), ...tokens, ...end[from]]);
+      check([start[from], Buffer.from(tokens[0].toString().replace('{', '{"error":{"message":"stop"},')), ...end[from]]);
+      const bytes = Buffer.concat([start[from], ...tokens.slice(0, 3), ...end[from]]);
+      check([...bytes].map(b => Buffer.from([b])));
+      check([start[from], tokens[0]]);
+      check([start[from], tokens[0]], options, true);
+      check([start[from], block('error', { error: { type: 'rate_limit_error', message: 'limited' } }), ...tokens, ...end[from]]);
+      if (tools[from]) {
+        const calls = [start[from], ...tools[from], ...end[from]];
+        check(calls);
+        check(calls, { ...options, includeReasoning: false });
+      }
+      const token = chunk(text[from](' Δ'));
+      function steady(create) {
+        const adapter = create(options);
+        adapter.adaptChunk(chunk(start[from]));
+        adapter.adaptChunk(token);
+        return () => adapter.adaptChunk(token);
+      }
+      compare(from + ' → ' + to, steady(original), steady(migrated), 100);
+    }
+  }
+  console.log('ok   six stream conversions, splits, usage, tools, errors and cutoffs');
+}

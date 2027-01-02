@@ -1,5 +1,6 @@
 // Differential tests against a built Antseed checkout. Use BENCH=1 for times.
 import assert from 'node:assert/strict';
+import { streams } from './buyer/streams.mjs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -97,4 +98,15 @@ for (const n of [32, 100000, 1000000]) {
   compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
 }
 console.log('ok   request transformations and conversation identities');
+const adapters = await Promise.all([stock, buyer].map(dir => load(dir, 'service-api-adapter.js')));
+const { now } = Date;
+const { random } = Math;
+try {
+  Date.now = () => 1700000000000;
+  Math.random = () => 0.125;
+  streams(adapters[0].createStreamingAdapter, adapters[1].createStreamingAdapter, native, compare);
+} finally {
+  Date.now = now;
+  Math.random = random;
+}
 if (timings.length) console.log(['µs/op\tJS p50\tBlood p50\tJS p95\tBlood p95\tspeedup', ...timings].join('\n'));
