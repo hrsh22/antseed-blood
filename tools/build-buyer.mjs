@@ -66,7 +66,11 @@ function adapterCopy(adapter, name, imports, patch) {
 }
 
 function conversions(adapter, entry) {
-  adapterCopy(adapter, 'request-transform', 'convertRequest', source => {
+  adapterCopy(adapter, 'request-transform', 'convertRequest, stripHistory', source => {
+    for (const [name, messages] of [['ReasoningItems', false], ['ThinkingBlocks', true]]) {
+      const signature = `export function withoutAdapter${name}(request) {`;
+      source = replace(source, signature, `${signature}\n    const clean = stripHistory(request, ${messages});\n    if (clean) return clean;`);
+    }
     const line = 'const normalized = normalize(body);';
     const parse = 'const body = parseJsonObject(request.body);';
     if (!source.includes(parse) || source.indexOf(parse) > source.indexOf(line)) throw new Error('Unexpected request adapter');
@@ -78,8 +82,8 @@ function conversions(adapter, entry) {
     const before = 'headers: jsonHeaders(response.headers),\n            body: encodeJson(body),';
     return replace(source, before, before.replace('encodeJson(body)', 'encodeAnswer(options.to, body, canonical) ?? encodeJson(body)'));
   });
-  const source = replace(read(entry), 'transformRequest, transformResponse, transformResponseWithOutcome, ', '');
-  writeFileSync(entry, "export { transformResponse, transformResponseWithOutcome } from './blood-response-transform.js';\nexport { transformRequest } from './blood-request-transform.js';\n" + source);
+  const source = replace(read(entry), 'transformRequest, transformResponse, transformResponseWithOutcome, withoutAdapterReasoningItems, withoutAdapterThinkingBlocks, ', '');
+  writeFileSync(entry, "export { transformResponse, transformResponseWithOutcome } from './blood-response-transform.js';\nexport { transformRequest, withoutAdapterReasoningItems, withoutAdapterThinkingBlocks } from './blood-request-transform.js';\n" + source);
 }
 
 function streams() {
@@ -112,6 +116,9 @@ function streams() {
             }
             const chunks = [];`);
   source = replace(source, 'data: encodeSseEvents(emitted)', 'data: streamDelta(emitted) ?? encodeSseEvents(emitted)', 2);
+  const whole = source.match(/const isWholeJson = \(text\) => \{[\s\S]*?\n    \};/)?.[0];
+  if (!whole?.includes('JSON.parse(text)')) throw new Error('Unexpected tool validation');
+  source = replace(source, whole, 'const isWholeJson = wholeArguments;');
   const boundary = 'function createResponsesStreamNormalizer(options) {';
   const parts = source.split(boundary);
   if (parts.length !== 2) throw new Error('Unexpected stream normalizer layout');
@@ -122,7 +129,7 @@ function streams() {
     return replace(part, 'const parsed = parseJsonSafe(event.data);', 'const parsed = token ?? parseJsonSafe(event.data);');
   }).join(boundary);
   const file = join(modules, 'blood-stream.js');
-  writeFileSync(file, "import { chatDelta, streamDelta, readEvents } from './blood.mjs';\n" + source);
+  writeFileSync(file, "import { chatDelta, streamDelta, readEvents, wholeArguments } from './blood.mjs';\n" + source);
   run(process.execPath, ['--check', file]);
 }
 

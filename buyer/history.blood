@@ -1,0 +1,110 @@
+/// packages/api-adapter/src/request-transform.ts. Strip only items the
+/// adapter made. Preserve the provider's own thinking and all tool blocks.
+namespace buyer
+
+priv fn generated(mut p: std.json.Pull, messages: bool) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { p.skip_value()?; return false }
+    p.enter_object()?
+    let matches = false
+    let tagged = false
+    while p.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, "type") && p.peek_kind()? is .Str {
+            matches = std.bytes.eq(p.read_str_raw()?, if messages { "thinking" } else { "reasoning" })
+        } else if std.bytes.eq(key, if messages { "signature" } else { "encrypted_content" }) && p.peek_kind()? is .Str {
+            tagged = std.bytes.starts_with(p.read_str_raw()?, "antseed.reasoning.v1:")
+        } else { p.skip_value()? }
+    }
+    matches && tagged
+}
+
+priv fn filter_items(mut p: std.json.Pull, src: [u8], messages: bool, mut dst: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    p.enter_array()?
+    dst.push_byte('[')
+    let removed = false
+    let kept = false
+    while p.next_elem_kind()? is .Some(_) {
+        let pos = p.offset()
+        if generated(mut p, messages)? { removed = true; continue }
+        if kept { dst.push_byte(',') }
+        dst.push_bytes(src[pos..p.offset()])
+        kept = true
+    }
+    dst.push_byte(']')
+    removed && !kept
+}
+
+priv fn history_messages(mut p: std.json.Pull, src: [u8], mut dst: std.bytes.Bytes) fails { std.json.Bad } {
+    p.enter_array()?
+    dst.push_byte('[')
+    let kept = false
+    while p.next_elem_kind()? is .Some(kind) {
+        let written = dst.len()
+        if kept { dst.push_byte(',') }
+        let pos = p.offset()
+        let drop = false
+        if kind is .Object {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(key) {
+                if std.bytes.eq(key, "content") && p.peek_kind()? is .Array {
+                    dst.push_bytes(src[pos..p.offset()])
+                    drop = filter_items(mut p, src, true, mut dst)?
+                    pos = p.offset()
+                } else { p.skip_value()? }
+            }
+        } else { p.skip_value()? }
+        if drop { dst.truncate(written); continue }
+        dst.push_bytes(src[pos..p.offset()])
+        kept = true
+    }
+    dst.push_byte(']')
+}
+
+priv fn strip_history(src: [u8], anthropic: bool) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
+    let check = std.json.Pull.with_surrogates(src, .Reject)
+    if size(mut check, src)? != src.len || !check.at_end() { fail UseJS {} }
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    let dst = std.bytes.Bytes.with_capacity(src.len)
+    p.enter_object()?
+    let pos: u64 = 0
+    while p.next_field_key()? is .Some(key) {
+        if std.bytes.eq(key, if anthropic { "messages" } else { "input" }) && p.peek_kind()? is .Array {
+            dst.push_bytes(src[pos..p.offset()])
+            if anthropic { history_messages(mut p, src, mut dst)? }
+            else { let _ = filter_items(mut p, src, false, mut dst)? }
+            pos = p.offset()
+        } else { p.skip_value()? }
+    }
+    dst.push_bytes(src[pos..src.len])
+    dst
+}
+
+@export("antseed_strip_history")
+pub fn strip(src: [u8], anthropic: bool, dest: u64) -> bool needs { Output } {
+    if std.bytes.find(src, 0, src.len, "antseed.reasoning.v1:") == src.len { return true }
+    let output = strip_history(src, anthropic) ?? return false
+    if output.len() == src.len { return true }
+    Output.send(dest, output.view_of())
+}
+
+/// stream-transform.ts isWholeJson. A partial tool call must stay open.
+/// Return 0 for ambiguous errors (depth or Unicode) for a JS decision.
+@export("antseed_arguments")
+pub fn arguments(src: [u8]) -> u32 {
+    let start = std.json.skip_ws(src, 0)
+    if start == src.len { return 2u32 }
+    if src[start] == '{' || src[start] == '[' {
+        let end = src.len
+        while end > start && (src[end - 1] == ' ' || src[end - 1] == 9 || src[end - 1] == 10 || src[end - 1] == 13) {
+            end = end - 1
+        }
+        if src[end - 1] != (if src[start] == '{' { '}' } else { ']' }) { return 2u32 }
+    }
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.skip_value() catch {
+        std.json.Bad { found, .. } => {
+            if found is .End { return 2u32 }
+            return 0u32
+        }
+    }
+    if p.at_end() { 1u32 } else { 2u32 }
+}

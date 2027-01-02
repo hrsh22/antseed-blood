@@ -104,3 +104,19 @@ export function readEvents(scanner, decoder, bytes, done, source, parse) {
   scanner.aligned = aligned;
   return scanner.push(decoded).map(parse);
 }
+
+export function stripHistory(request, messages) {
+  if (!(request.body instanceof Uint8Array)) return null;
+  const body = native.stripHistory(request.body, messages);
+  if (!body) return null;
+  if (body === request.body) return request;
+  const headers = { ...request.headers };
+  for (const key in headers) if (key.toLowerCase() === 'content-length') headers[key] = String(body.length);
+  return { ...request, headers, body };
+}
+
+export function wholeArguments(text) {
+  const result = native.wholeArguments(text);
+  if (result !== null) return result;
+  try { JSON.parse(text); return true; } catch { return false; }
+}

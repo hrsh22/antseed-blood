@@ -72,3 +72,37 @@ export function answers(stock, buyer, compare) {
   }
   console.log('ok   complete replies, usage, empty answers and provider errors');
 }
+
+export function history(stock, buyer, native, compare) {
+  const tag = 'antseed.reasoning.v1:fixture#answer';
+  const generated = { type: 'thinking', signature: tag, thinking: 'old' };
+  const retained = { ...generated, signature: 'provider' };
+  const tool = { type: 'tool_use', name: 'tool', id: 'id', input: { arg: '😀' } };
+  for (const messages of [true, false]) {
+    const name = messages ? 'withoutAdapterThinkingBlocks' : 'withoutAdapterReasoningItems';
+    for (const count of [0, 1, 200]) {
+      const text = { type: 'text', text: 'text '.repeat(100) };
+      const item = { type: 'reasoning', encrypted_content: tag };
+      const obj = messages
+        ? { model: 'a', messages: [{ role: 'assistant', content: [generated] }, ...Array.from({ length: count }, () => ({
+          role: 'assistant', content: [generated, retained, tool, text],
+        })), { role: 'user', content: 'go' }] }
+        : { input: [item, ...Array.from({ length: count }, () => [text, item, { ...item, encrypted_content: 'provider' }, tool]).flat()] };
+      const req = { body: encode(obj), headers: { 'Content-Length': '0', other: 'keep' } };
+      assert.deepEqual(native.stripHistory(req, messages), stock[name](req));
+      compare(name + ' ' + count, () => stock[name](req), () => buyer[name](req), count < 10 ? 30 : 1);
+    }
+    const ordinary = { body: encode({ messages: [{ content: 'text '.repeat(20000) }] }), headers };
+    compare(name + ' ordinary', () => stock[name](ordinary), () => buyer[name](ordinary));
+    assert.equal(buyer[name](ordinary), ordinary);
+  }
+  function valid(text) {
+    try { JSON.parse(text); return true; } catch { return false; }
+  }
+  for (const text of ['', '{', '  ', 'false', '{"a":1}', 'null', '[1,]', 'truex', '1e', '{"x":"\\ud800"}', '['.repeat(500) + ']'.repeat(500)]) {
+    assert.equal(native.wholeArguments(text), valid(text));
+  }
+  const partial = '{"text":"' + 'a'.repeat(10000);
+  compare('partial tool arguments', () => valid(partial), () => native.wholeArguments(partial), 20);
+  console.log('ok   partial tool arguments, reasoning items and provider thinking signatures');
+}
