@@ -176,6 +176,7 @@ for (const n of [32, 100000, 1000000]) {
   migrated.takeRoutingOptions(request(raw), plan);
   assert.ok(native.firstTurn(plan, raw));
   compare('raw identity ' + n, () => migrated.extractConversationIdentity(headers, obj, raw), () => migrated.extractConversationIdentity(headers, obj, raw, plan), runs);
+  compare('identify routed ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw, plan), runs);
   compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
 }
 console.log('ok   request transformations and conversation identities');

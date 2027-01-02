@@ -147,7 +147,7 @@ export function convertRequest(request, options, path, headersForTargetProtocol)
 // The adapter interprets reported counts and maps them to the target's
 // usage object. Only these small values cross into JS as strings.
 export function plainAnswer(response, options, extractUsage, render, messageId) {
-  if (options.streamRequested || response.statusCode < 200 || response.statusCode >= 300) return null;
+  if (response.statusCode < 200 || response.statusCode >= 300) return null;
   const from = protocols.indexOf(options.from), to = protocols.indexOf(options.to);
   if (from < 0 || to < 0 || from === to) return null;
   const src = response.body;
@@ -160,8 +160,20 @@ export function plainAnswer(response, options, extractUsage, render, messageId) 
   // fields, including cached and reasoning counts. Text stays in Blood.
   const metadata = render({ id, model, usage, stopReason: 'stop', output: [] });
   const finish = to === 0 ? metadata.choices[0].finish_reason : to === 1 ? metadata.stop_reason : messageId(id);
-  return native.answer(to, id, model, src.subarray(spans[4], spans[5]), finish,
-    JSON.stringify(metadata.usage), metadata.created ?? metadata.created_at ?? 0, from === 0 ? 2 : 0);
+  // Stream usage differs from JSON even for the same set of tokens.
+  // Chat omits its cache breakdown. Messages reports the total input at
+  // the start and output plus reasoning at the end.
+  let counts = metadata.usage;
+  if (options.streamRequested && to === 0) {
+    const { prompt_tokens_details, ...streamUsage } = counts;
+    counts = streamUsage;
+  } else if (options.streamRequested && to === 1) {
+    const { input_tokens, cache_read_input_tokens, ...end } = counts;
+    counts = { start: { input_tokens: usage.inputTokens, output_tokens: 0 }, end };
+  }
+  const tag = to | (options.streamRequested ? 8 : 0);
+  return native.answer(tag, id, model, src.subarray(spans[4], spans[5]), finish,
+    JSON.stringify(counts), metadata.created ?? metadata.created_at ?? 0, from === 0 ? 2 : 0);
 }
 
 export function encodeAnswer(protocol, body, canonical) {

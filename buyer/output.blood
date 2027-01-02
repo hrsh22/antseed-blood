@@ -4,4 +4,5 @@ namespace buyer
 
 extern service Output {
     fn send(destination: u64, data: [u8]) -> bool = "antseed_output"
+    fn interleave(destination: u64, framing: [u8], text: [u8], offsets: [u64]) -> bool = "antseed_interleave"
 }

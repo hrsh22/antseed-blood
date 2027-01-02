@@ -248,6 +248,30 @@ bool antseed_output(uint64_t address, const uint8_t *data, size_t length) {
     return napi_create_typedarray(dest->env, napi_uint8_array, length, buffer, 0, &dest->value) == napi_ok;
 }
 
+// Insert the same borrowed answer span at the byte positions selected by
+// Blood. Only the final ArrayBuffer ever contains a copy of the text.
+bool antseed_interleave(uint64_t address, const uint8_t *framing, size_t length,
+                        const uint8_t *text, size_t size, const uint64_t *offsets, size_t count) {
+    if (count && size > (SIZE_MAX - length) / count) return false;
+    const size_t total = length + count * size;
+    destination *dest = (destination *)(uintptr_t)address;
+    void *data;
+    napi_value buffer;
+    if (napi_create_arraybuffer(dest->env, total, &data, &buffer) != napi_ok) return false;
+    uint8_t *out = data;
+    size_t previous = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (offsets[i] < previous || offsets[i] > length) return false;
+        const size_t n = offsets[i] - previous;
+        if (n) memcpy(out, framing + previous, n);
+        if (size) memcpy(out + n, text, size);
+        out += n + size;
+        previous = offsets[i];
+    }
+    if (previous < length) memcpy(out, framing + previous, length - previous);
+    return napi_create_typedarray(dest->env, napi_uint8_array, total, buffer, 0, &dest->value) == napi_ok;
+}
+
 static napi_value advance(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3], result;

@@ -146,7 +146,7 @@ function conversions(adapter, entry) {
     const call = 'const source = errorEventStreamAsJson(response, options.from);';
     source = `import { extractReportedUsage, openAIResponsesMessageId } from ${JSON.stringify(utils)};\n` +
       replace(source, call, `const bytes = plainAnswer(response, options, extractReportedUsage, render, openAIResponsesMessageId);
-    if (bytes) return { response: { ...response, headers: jsonHeaders(response.headers), body: bytes }, noAnswer: false };
+    if (bytes) return { response: { ...response, headers: options.streamRequested ? streamHeaders(response.headers) : jsonHeaders(response.headers), body: bytes }, noAnswer: false };
     ${call}`);
     const before = 'headers: jsonHeaders(response.headers),\n            body: encodeJson(body),';
     return replace(source, before, before.replace('encodeJson(body)', 'encodeAnswer(options.to, body, canonical) ?? encodeJson(body)'));
