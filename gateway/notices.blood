@@ -1,0 +1,45 @@
+/// Local, read-only observations. No webhook credentials, wallet address,
+/// message contents or user-controlled error strings enter this stream.
+namespace gateway.server
+
+priv fn notice(event: str, at: u64) -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", event)
+    w.field_u64("at", at)
+    w
+}
+
+priv fn publish(move w: std.json.Writer) needs { std.sys.Stdio } {
+    w.end_object()
+    std.sys.Stdio.eprintln("[gateway:alert] ${w.finish()}")
+}
+
+fn Gateway.notify_feed(g: Gateway, prior: gateway.feed.State) needs { std.sys.Stdio } {
+    if !g.config.local_alerts || prior == g.feed.state { return }
+    let current = match g.feed.state {
+        .Reporting => "reporting", .Unsupported => "unsupported", .Unreachable => "unreachable", .Unauthorized => "unauthorized",
+    }
+    let w = notice("spend_feed.changed", g.wall)
+    w.field_str("state", current)
+    publish(move w)
+}
+
+fn Gateway.notify_limit(g: Gateway, key: gateway.store.Key, breach: gateway.limits.Breach) needs { std.sys.Stdio } {
+    // A reservation can temporarily exhaust the room without a breach.
+    if !g.config.local_alerts || breach.spent < breach.cap { return }
+    let w = notice("limit.reached", g.wall)
+    w.field_str("workspaceId", key.workspace)
+    w.field_str("keyId", key.id)
+    w.field_str("level", breach.level.name())
+    w.field_str("period", breach.period.name())
+    w.field("resetsAt", breach.resets_at)
+    publish(move w)
+}
+
+fn Gateway.notify_credits(g: Gateway, workspace: str) needs { std.sys.Stdio } {
+    if !g.config.local_alerts { return }
+    let w = notice("balance.exhausted", g.wall)
+    w.field_str("workspaceId", workspace)
+    publish(move w)
+}

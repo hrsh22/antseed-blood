@@ -19,6 +19,7 @@ pub struct Config {
     pub data_dir: str,
     pub file: str,
     pub verbose: bool = false,
+    pub local_alerts: bool = false,
     /// Antseed's own program.
     pub antseed: str = "antseed",
     /// Where people reach the gateway, for links in the console.
@@ -57,6 +58,7 @@ pub const USAGE: str = r#"antseed-blood gateway: an unofficial, small Antseed ga
     --data-dir DIR        Antseed's data directory (default: ~/.antseed, env: ANTSEED_DATA_DIR)
     -c, --config FILE     Antseed's config (default: ~/.antseed/config.json, env: ANTSEED_CONFIG)
     --antseed PROGRAM     Antseed's own program (default: antseed, env: ANTSEED_PROGRAM)
+    --local-alerts        Emit structured gateway notifications to stderr
     -v, --verbose         Let the buyer say more
     -h, --help            Show this
 
@@ -133,6 +135,7 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
         match arg {
             "--no-buyer" => { c.runs_buyer = false; continue }
             "--no-console" => { c.console = false; continue }
+            "--local-alerts" => { c.local_alerts = true; continue }
             "--verbose" | "-v" => { c.verbose = true; continue }
             "--help" | "-h" => { fail .Help }
             _ => (),

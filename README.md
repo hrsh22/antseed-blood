@@ -280,13 +280,25 @@ applies the configured retention period directly in SQLite, committing each dele
 with the same pruning watermark used by Antseed. A `+` joins tasks found together. These lines contain no URLs, query strings or
 credentials.
 
+### Local notifications
+
+Pass `--local-alerts` to emit one JSON object per event on stderr after the
+`[gateway:alert] ` prefix. This is off by default. The events are spend feed state
+changes, a refusal when actual spend reaches a limit, and an insufficient-credit
+reply for the workspace's own buyer identity. Temporary holds, generic HTTP 402s and
+provider rate limits do not trigger balance alerts. No prompts, wallet addresses,
+API secrets or webhook credentials appear in these events.
+
+Local listeners receive each qualifying refusal. Antseed still owns the external channels,
+their credentials, reminder policy and delivery retries.
+
 ### What is different
 
 - Supported token counts can finish without contacting the buyer, even while it restarts.
 - It accepts one Antseed database version, 24. It refuses a newer one, so update both together.
 - If a stored routing rule can't be read, the request fails. Antseed's gateway ignores the rule.
 - It listens on IPv4 only. HTTP/1.1 clients may reuse connections sequentially.
-- Alerts about refused requests or missing credits aren't sent for requests it answers itself. Other alerts can come a little later.
+- Request-path alerts from Blood are local only. Antseed's background checks may notify external channels later.
 - Open video jobs and open chats don't see each other's reserved amounts, so together they can go slightly over a cap.
 
 ## Native buyer

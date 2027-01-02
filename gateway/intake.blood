@@ -341,6 +341,7 @@ fn Gateway.admit(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nati
         .Pricing => g.answer(mut s, 429u16, [header("retry-after", "5")], error_body("rate_limit_error", "video_pricing_in_progress",
             "A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.").view_of()),
         .Reached { breach } => {
+            g.notify_limit(s.who.key, breach)
             say("gateway spend limit reached: key=${s.who.key.id} level=${breach.level.name()} period=${breach.period.name()}")
             g.answer(mut s, 402u16, [], std.bytes.of_str(breach.body()).view_of())
         }

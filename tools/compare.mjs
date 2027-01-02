@@ -485,6 +485,7 @@ class Side {
   async launch() {
     const shared = ['--data-dir', this.dir, '--config', join(this.dir, 'config.json')];
     const options = ['--no-buyer', '--port', String(this.port), '--buyer-port', String(this.buyer.port)];
+    if (this.name === 'blood' && ['caps', 'rules'].includes(this.group)) options.push('--local-alerts');
     if (this.group === 'consoleRefresh') {
       writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.1.293', checkedAt: 1 }));
     }
@@ -1449,6 +1450,23 @@ async function runGroup(group, cases, names, ports) {
     lines.push(`${wrong ? 'FAIL' : 'ok  '} ${name}${onPurpose[name] ? ' (differs on purpose)' : ''}${took > 2_000 ? ` (${(took / 1000).toFixed(1)} s)` : ''}`);
   }
   if (!only && differ(group, 'the ledger', sides.map((side) => tidy(side.rows(LEDGER), side)))) failed += 1;
+  if ((!only || only === group) && ['rules', 'caps', 'requests'].includes(group)) {
+    const alerts = readFileSync(sides[1].log, 'utf8').split('\n').filter(line => line.startsWith('[gateway:alert] '))
+      .map(line => JSON.parse(line.slice('[gateway:alert] '.length)));
+    if (group === 'requests') assert.deepEqual(alerts, []);
+    else {
+      assert.ok(alerts.some(a => a.event === 'spend_feed.changed' && a.state === 'reporting'));
+      const events = alerts.filter(a => a.event !== 'spend_feed.changed').map(({ at, ...event }) => event);
+      if (group === 'caps') {
+        assert.deepEqual(events, [{ event: 'limit.reached', workspaceId: keys.small.key.workspaceId, keyId: keys.small.key.id, level: 'key', period: 'total', resetsAt: null }]);
+      } else {
+        const { resetsAt, ...zero } = events.pop();
+        assert.equal(new Date(resetsAt).getUTCDate(), 1);
+        assert.deepEqual(zero, { event: 'limit.reached', workspaceId: keys.zero.key.workspaceId, keyId: keys.zero.key.id, level: 'key', period: 'monthly' });
+        assert.deepEqual(events, [keys.open, keys.team].map(k => ({ event: 'balance.exhausted', workspaceId: k.key.workspaceId })));
+      }
+    }
+  }
   if (group === 'consoleReads' && (!only || only === group)) {
     const blood = sides[1];
     assert.doesNotMatch(readFileSync(blood.log, 'utf8'), /helper started/);

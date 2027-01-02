@@ -516,14 +516,18 @@ fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Ask
     let good = call.progress == .Done
     match what {
         .Spend => {
+            let prior = g.feed.state
             let more = false
             if good {
                 more = g.feed.take(mut g.store, call.status, call.body.view_of()) catch { e => { say("could not record payments: $e"); false } }
             } else { g.feed.silent() }
+            g.notify_feed(prior)
             g.settled(more)
         }
         .Abilities => {
+            let prior = g.feed.state
             if good { g.feed.saw(call.status, call.body.view_of()) } else { g.feed.silent() }
+            g.notify_feed(prior)
             g.settled(false)
         }
         .Policy => {

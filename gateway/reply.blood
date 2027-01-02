@@ -401,6 +401,7 @@ fn Gateway.completed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
             let same = workspace.identity == s.who.key.identity
             s.who.workspace = .Some(workspace)
             if !same { g.credited(mut s, .None); return }
+            g.notify_credits(s.who.key.workspace)
             s.stage = .Wallet
             g.ask(mut asking, .Wallet(s.client.token), gateway.call.Question { port: g.config.buyer_port, path: "/_antseed/buyer-identities", wait: 1_000 })
         }
