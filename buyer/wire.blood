@@ -1,0 +1,50 @@
+/// packages/protocol/src/{request-codec,framing}.ts. Write the 9-byte
+/// frame, HTTP fields and body into one Node-owned allocation.
+namespace buyer
+
+priv fn word(mut dst: [u8], mut pos: u64, value: u64, width: u64) fails { UseJS } {
+    if pos > dst.len || width > dst.len - pos { fail UseJS {} }
+    for i in 0..width {
+        dst[pos + width - i - 1] = ((value >> (8 * i)) & 255).to_u8()
+    }
+    pos = pos + width
+}
+
+priv fn label(mut dst: [u8], mut pos: u64, fields: [u8], mut next: u64, width: u64) fails { UseJS } {
+    if next > fields.len { fail UseJS {} }
+    let end = std.bytes.find_byte(fields, next, fields.len, 0)
+    let n = end - next
+    if n > 65535 || (width == 1 && n > 255) { fail UseJS {} }
+    word(mut dst, mut pos, n, width)?
+    put(mut dst, mut pos, fields[next..end])?
+    next = end + 1
+}
+
+priv fn frame(kind: u32, tag: u32, id: u32, status: u32, count: u32, fields: [u8], body: [u8], mut dst: [u8]) -> u64 fails { UseJS } {
+    if dst.len < 9 || count > 65535u32 || kind > 3u32 { fail UseJS {} }
+    let pos: u64 = 0
+    let next: u64 = 0
+    let payload = dst.len - 9
+    word(mut dst, mut pos, tag.to_u64(), 1)?
+    word(mut dst, mut pos, id.to_u64(), 4)?
+    word(mut dst, mut pos, payload, 4)?
+    label(mut dst, mut pos, fields, mut next, 2)?
+    if kind < 2u32 {
+        if kind == 0u32 {
+            label(mut dst, mut pos, fields, mut next, 1)?
+            label(mut dst, mut pos, fields, mut next, 2)?
+        } else { word(mut dst, mut pos, status.to_u64(), 2)? }
+        word(mut dst, mut pos, count.to_u64(), 2)?
+        for _ in 0..(count.to_u64() * 2) { label(mut dst, mut pos, fields, mut next, 2)? }
+    } else { word(mut dst, mut pos, status.to_u64(), 1)? }
+    if next != fields.len + 1 { fail UseJS {} }
+    word(mut dst, mut pos, body.len, 4)?
+    if dst.len - pos != body.len { fail UseJS {} }
+    put(mut dst, mut pos, body)?
+    pos
+}
+
+@export("antseed_frame")
+pub fn http_frame(kind: u32, tag: u32, id: u32, status: u32, count: u32, fields: [u8], body: [u8], mut dst: [u8]) -> u64 {
+    frame(kind, tag, id, status, count, fields, body, mut dst) ?? 0
+}

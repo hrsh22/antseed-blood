@@ -319,6 +319,34 @@ static napi_value wholeArguments(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value wire(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8], buffer;
+    uint32_t kind, tag, id, status, count, max;
+    bytes body;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 8 || !read_bytes(env, args[6], &body)) return invalid(env);
+    CHECK(napi_get_value_uint32(env, args[0], &kind));
+    CHECK(napi_get_value_uint32(env, args[1], &tag));
+    CHECK(napi_get_value_uint32(env, args[2], &id));
+    CHECK(napi_get_value_uint32(env, args[3], &status));
+    CHECK(napi_get_value_uint32(env, args[4], &count));
+    CHECK(napi_get_value_uint32(env, args[7], &max));
+    text labels = {0};
+    if (!read_text(env, args[5], &labels)) { release(&labels); return invalid(env); }
+    // A separator becomes a two-byte length. The request method has
+    // a one-byte length. Never wrap the protocol's payload length.
+    uint64_t n = (uint64_t)body.len + labels.len + 2ULL * count + (kind == 0 ? 9 : kind == 1 ? 10 : 7);
+    if (n > max || n > SIZE_MAX - 9) { release(&labels); return miss(env); }
+    size_t len = (size_t)n + 9;
+    void *out;
+    napi_status rc = napi_create_arraybuffer(env, len, &out, &buffer);
+    if (rc == napi_ok) n = antseed_frame(kind, tag, id, status, count, labels.data, labels.len, body.data, body.len, out, len);
+    release(&labels);
+    CHECK(rc);
+    return byte_view(env, buffer, n, len);
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -331,7 +359,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

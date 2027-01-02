@@ -120,3 +120,20 @@ export function wholeArguments(text) {
   if (result !== null) return result;
   try { JSON.parse(text); return true; } catch { return false; }
 }
+
+// ProxyMux passes its body by reference until the frame is written.
+// Fields containing NUL cannot use the packed label representation.
+// Blood checks the exact field count and asks for the original codec.
+export function httpFrame(kind, type, id, value, max) {
+  if (kind >= 2) return native.wire(kind, type, id, +!!value.done, 0, value.requestId, value.data, max);
+  let labels = value.requestId;
+  if (!kind) labels += '\0' + value.method + '\0' + value.path;
+  const headers = value.headers;
+  let count = 0;
+  for (const name of Object.keys(headers)) {
+    if (typeof headers[name] !== 'string') return null;
+    labels += '\0' + name + '\0' + headers[name];
+    count++;
+  }
+  return native.wire(kind, type, id, kind ? value.statusCode : 0, count, labels, value.body ?? new Uint8Array(), max);
+}

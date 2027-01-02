@@ -1,7 +1,7 @@
 // Build an optional buyer from a built checkout. Never patch the checkout,
 // installed packages, or the gateway's default CLI.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -133,6 +133,45 @@ function streams() {
   run(process.execPath, ['--check', file]);
 }
 
+// The CLI uses the workspace's shared dependency graph. Interpose only
+// the resolved ProxyMux URL, only in this process, and remove the hook
+// once Node has loaded that module. No package on disk is patched.
+function wire() {
+  const core = join(upstream, 'packages/buyer-core');
+  const protocol = join(upstream, 'packages/protocol');
+  if (JSON.parse(read(join(core, 'package.json'))).version !== '0.1.77' ||
+      JSON.parse(read(join(protocol, 'package.json'))).version !== '0.1.30') throw new Error('Unexpected buyer wire protocol');
+  const original = realpathSync(join(core, 'dist/proxy-mux.js'));
+  let mux = read(original);
+  mux = replace(mux, 'encodeHttpRequest(', 'packet(0, ', 2);
+  mux = replace(mux, 'encodeHttpResponse(', 'packet(1, ', 2);
+  mux = replace(mux, 'encodeHttpRequestChunk(', 'packet(2, ');
+  mux = replace(mux, 'encodeHttpResponseChunk(', 'packet(3, ', 4);
+  mux = replace(mux, 'encodeFrame(', 'wireFrame(', 9);
+  mux = replace(mux, 'data: body.slice(offset, end)', 'data: body.subarray(offset, end)');
+  const bridge = pathToFileURL(join(target, 'dist/proxy/blood.mjs')).href;
+  const source = `import { httpFrame } from ${JSON.stringify(bridge)};
+import { MAX_PAYLOAD_SIZE } from '@antseed/protocol/messages';
+${read(join(root, 'tools/buyer/mux.mjs'))}
+${mux}`;
+  const patched = join(modules, 'blood-mux.js');
+  writeFileSync(patched, source);
+  run(process.execPath, ['--check', patched]);
+  writeFileSync(join(modules, 'blood-loader.mjs'), `import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+const hook = registerHooks({ load(url, context, next) {
+  if (url !== ${JSON.stringify(pathToFileURL(original).href)}) return next(url, context);
+  hook.deregister();
+  return { format: 'module', shortCircuit: true, source: readFileSync(new URL('./blood-mux.js', import.meta.url), 'utf8') };
+} });
+`);
+  const entry = join(dist, 'cli/index.js');
+  // Static imports link before evaluation. Register the hook before
+  // linking even the stock CLI's eager dependency graph.
+  renameSync(entry, join(dist, 'cli/blood-entry.js'));
+  writeFileSync(entry, "#!/usr/bin/env node\nimport '../proxy/blood-loader.mjs';\nawait import('./blood-entry.js');\n");
+}
+
 function proxy(source) {
   source = "import { rankBuyerRoutes } from './blood-ranking.mjs';\n" +
     replace(source, 'rankModelRoutes(', 'rankBuyerRoutes(', 2);
@@ -174,6 +213,7 @@ try {
   if (JSON.parse(read(join(upstream, 'packages/node/package.json'))).version !== '0.2.216') throw new Error('Expected @antseed/node 0.2.216');
   copyFileSync(join(root, 'tools/buyer/ranking.mjs'), join(modules, 'blood-ranking.mjs'));
   streams();
+  wire();
   const lib = join(stage, 'libbuyer.a');
   run('blood', ['--frozen', 'build', 'buyer', '--emit', 'staticlib', '--emit-header', join(stage, 'buyer.h'), '-o', lib]);
   const include = process.env.NODE_INCLUDE_DIR ?? resolve(dirname(process.execPath), '../include/node');

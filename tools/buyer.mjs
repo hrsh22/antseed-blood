@@ -1,3 +1,4 @@
+import { wire } from './buyer/wire-tests.mjs';
 import { answers, conversions, history as checkHistory } from './buyer/conversions.mjs';
 // Differential tests against a built Antseed checkout. Use BENCH=1 for times.
 import assert from 'node:assert/strict';
@@ -31,6 +32,7 @@ function compare(name, original, migrated, iterations = 1) {
   timings.push([name, a[50], b[50], a[95], b[95], a[50] / b[50]].map(n => typeof n === 'number' ? n.toFixed(3) : n).join('\t'));
 }
 
+await wire(upstream, buyer, native, compare);
 const [original, migrated] = await Promise.all([stock, buyer].map(async dir => ({
   ...await load(dir, 'request-utils.js'), ...await load(dir, 'conversation-identity.js'),
 })));
