@@ -128,6 +128,12 @@ export function history(stock, buyer, native, compare) {
         : { input: [item, ...Array.from({ length: count }, () => [text, item, { ...item, encrypted_content: 'provider' }, tool]).flat()] };
       const req = { body: encode(obj), headers: { 'Content-Length': '0', other: 'keep' } };
       assert.deepEqual(native.stripHistory(req, messages), stock[name](req));
+      for (const body of [{ ...obj, temperature: 0.75 }, { messages: [{ content: tag }], input: [tag] }]) {
+        const pretty = { ...req, body: new TextEncoder().encode(JSON.stringify(body, null, 2)) };
+        const stripped = native.stripHistory(pretty, messages);
+        assert.deepEqual(stripped, stock[name](pretty));
+        if (body.input?.[0] === tag) assert.equal(stripped, pretty);
+      }
       compare(name + ' ' + count, () => stock[name](req), () => buyer[name](req), count < 10 ? 30 : 1);
     }
     const ordinary = { body: encode({ messages: [{ content: 'text '.repeat(20000) }] }), headers };

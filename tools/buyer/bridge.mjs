@@ -18,23 +18,25 @@ export function openRoute(plan, body) {
   if (!plan) return null;
   plan.body = null;
   const spans = new Uint32Array(14);
-  if (!native.route(body, spans)) return null;
+  const packed = native.route(body, spans);
+  if (!packed) return null;
   const fields = {};
   for (const [i, key] of ['model', 'service', 'routing'].entries()) {
     const start = spans[i*2];
-    if (start) fields[key] = JSON.parse(utf8.decode(body.subarray(start, spans[i*2+1])));
+    if (start) fields[key] = JSON.parse(utf8.decode(packed.subarray(start, spans[i*2+1])));
   }
   plan.body = body;
+  plan.packed = packed;
   plan.spans = spans;
   plan.fields = fields;
   return { ...fields };
 }
 
 export function editRoute(plan, obj, strip, headers, withContentLength, completionBodies) {
-  const body = native.rewrite(plan.body, strip ? empty : quoted(obj, 'model'),
+  const body = native.rewrite(plan.packed, strip ? empty : quoted(obj, 'model'),
     strip ? empty : quoted(obj, 'service'), strip, plan.spans);
   if (!body) throw new Error('Inconsistent buyer route offsets');
-  plan.body = body;
+  plan.packed = plan.body = body;
   plan.fields = { ...obj };
   completionBodies?.set(body, {});
   return { body, headers: withContentLength(headers, body.length) };
@@ -46,8 +48,8 @@ export function identityFields(plan, raw, read) {
   if (!plan || plan.body !== raw) return read();
   const s = plan.spans;
   const fields = {};
-  if (s[10]) fields.metadata = JSON.parse(utf8.decode(raw.subarray(s[10], s[11])));
-  if (s[12]) fields.prompt_cache_key = JSON.parse(utf8.decode(raw.subarray(s[12], s[13])));
+  if (s[10]) fields.metadata = JSON.parse(utf8.decode(plan.packed.subarray(s[10], s[11])));
+  if (s[12]) fields.prompt_cache_key = JSON.parse(utf8.decode(plan.packed.subarray(s[12], s[13])));
   return fields;
 }
 
@@ -56,7 +58,7 @@ export function firstTurn(plan, raw) {
   const s = plan.spans;
   const slot = s[6] ? 6 : 8;
   if (!s[slot]) return null;
-  return native.firstTurn(raw.subarray(s[slot], s[slot + 1]));
+  return native.firstTurn(plan.packed.subarray(s[slot], s[slot + 1]));
 }
 
 export function session(src, input, last) {

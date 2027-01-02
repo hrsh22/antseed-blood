@@ -80,10 +80,14 @@ static napi_value route(napi_env env, napi_callback_info info) {
     uint32_t spans[14], *table;
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
     if (argc != 2 || !read_bytes(env, args[0], &src) || !(table = route_table(env, args[1]))) return miss(env);
-    if (!antseed_route(src.data, src.len, spans, 14)) return miss(env);
+    const uint64_t n = antseed_route(src.data, src.len, spans, 14);
+    if (!n || n > src.len) return miss(env);
     memcpy(table, spans, sizeof spans);
-    CHECK(napi_get_boolean(env, true, &result));
-    return result;
+    if (n == src.len) return args[0];
+    void *out;
+    CHECK(napi_create_arraybuffer(env, n, &out, &result));
+    if (!antseed_compact(src.data, src.len, out, n)) return miss(env);
+    return byte_view(env, result, n, n);
 }
 
 static napi_value rewrite(napi_env env, napi_callback_info info) {
@@ -103,7 +107,9 @@ static napi_value rewrite(napi_env env, napi_callback_info info) {
         src.len <= SIZE_MAX / 4 && model.len <= SIZE_MAX / 4 && service.len <= SIZE_MAX / 4) {
         void *out;
         capacity = src.len + model.len + service.len + 24;
-        if (napi_create_arraybuffer(env, capacity, &out, &buffer) == napi_ok) {
+        napi_value backing;
+        if (napi_create_buffer(env, capacity, &out, &backing) == napi_ok &&
+            napi_get_typedarray_info(env, backing, NULL, NULL, NULL, &buffer, NULL) == napi_ok) {
             if (table) {
                 memcpy(spans, table, sizeof spans);
                 n = antseed_route_edit(src.data, src.len, model.data, model.len, service.data, service.len, strip, spans, 14, out, capacity);
@@ -112,6 +118,9 @@ static napi_value rewrite(napi_env env, napi_callback_info info) {
                 n = antseed_rewrite(src.data, src.len, model.data, model.len, service.data, service.len, strip, out, capacity);
             }
         }
+        // The Uint8Array exposes its entire backing store to JavaScript.
+        // Clear every unused byte, including space reclaimed by a splice.
+        if (n && n < capacity) memset((uint8_t *)out + n, 0, capacity - n);
     }
     release(&model);
     release(&service);

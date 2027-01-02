@@ -5,7 +5,7 @@ namespace buyer
 
 // Start/end pairs for model, service, routing, messages and input. A missing value
 // starts at zero. Reject spellings that would change in JSON.stringify.
-priv fn locate_route(src: [u8], mut spans: [u32]) fails { std.json.Bad, UseJS } {
+priv fn locate_route(src: [u8], mut spans: [u32]) -> u64 fails { std.json.Bad, UseJS } {
     if spans.len != 14 || src.len > 4_294_967_295 { fail UseJS {} }
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_object()?
@@ -21,21 +21,52 @@ priv fn locate_route(src: [u8], mut spans: [u32]) fails { std.json.Bad, UseJS } 
         if compact > 2 { compact = compact + 1 }
         compact = compact + key.len + 3
         keys.insert(key, true)
-        let start = p.offset()
+        let start = compact - 1
         if slot < 4 && !(p.peek_kind()? is .Str) { fail UseJS {} }
         compact = compact + size(mut p, src)?
         if slot < spans.len {
             spans[slot] = start.to_u32()
-            spans[slot+1] = p.offset().to_u32()
+            spans[slot+1] = (compact - 1).to_u32()
         }
     }
-    if !p.at_end() || compact != src.len { fail UseJS {} }
+    if !p.at_end() || compact > src.len { fail UseJS {} }
+    compact
 }
 
 @export("antseed_route")
-pub fn route_offsets(src: [u8], mut spans: [u32]) -> bool {
-    locate_route(src, mut spans) ?? return false
-    true
+pub fn route_offsets(src: [u8], mut spans: [u32]) -> u64 {
+    locate_route(src, mut spans) ?? 0
+}
+
+/// Compact only JSON that passed the serialization checks above. Copy
+/// uninterrupted spans, including all spaces and escapes in strings.
+@export("antseed_compact")
+pub fn compact_route(src: [u8], mut dst: [u8]) -> bool { pack(src, mut dst) }
+
+fn pack(src: [u8], mut dst: [u8]) -> bool {
+    let start: u64 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < src.len {
+        if src[i] == '"' {
+            i += 1
+            while i < src.len {
+                i = std.bytes.find_byte(src, i, src.len, '"')
+                if i == src.len { return false }
+                let j = i
+                while j > 0 && src[j-1] == '\\' { j -= 1 }
+                let end = (i - j) % 2 == 0
+                i += 1
+                if end { break }
+            }
+        } else if src[i] <= 32u8 {
+            put(mut dst, mut at, src[start..i]) ?? return false
+            while i < src.len && src[i] <= 32u8 { i += 1 }
+            start = i
+        } else { i += 1 }
+    }
+    put(mut dst, mut at, src[start..src.len]) ?? return false
+    at == dst.len
 }
 
 priv fn strip_options(src: [u8], mut spans: [u32], mut dst: [u8]) -> u64 fails { UseJS } {

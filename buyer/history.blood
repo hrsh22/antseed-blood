@@ -61,7 +61,18 @@ priv fn history_messages(mut p: std.json.Pull, src: [u8], mut dst: std.bytes.Byt
 
 priv fn strip_history(src: [u8], anthropic: bool) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
     let check = std.json.Pull.with_surrogates(src, .Reject)
-    if size(mut check, src)? != src.len || !check.at_end() { fail UseJS {} }
+    let n = size(mut check, src)?
+    if n > src.len || !check.at_end() { fail UseJS {} }
+    if n == src.len { return strip_packed(src, anthropic)? }
+    let packed = Vec.filled(n, 0u8)
+    if !pack(src, mut packed.view_of_mut()) { fail UseJS {} }
+    let result = strip_packed(packed.view_of(), anthropic)?
+    // When the tag was merely quoted in text, keep the original spelling.
+    if result.len() == n { return std.bytes.Bytes.new() }
+    result
+}
+
+priv fn strip_packed(src: [u8], anthropic: bool) -> std.bytes.Bytes fails { std.json.Bad } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     let dst = std.bytes.Bytes.with_capacity(src.len)
     p.enter_object()?
@@ -82,7 +93,7 @@ priv fn strip_history(src: [u8], anthropic: bool) -> std.bytes.Bytes fails { std
 pub fn strip(src: [u8], anthropic: bool, dest: u64) -> bool needs { Output } {
     if std.bytes.find(src, 0, src.len, "antseed.reasoning.v1:") == src.len { return true }
     let output = strip_history(src, anthropic) ?? return false
-    if output.len() == src.len { return true }
+    if output.is_empty() || output.len() == src.len { return true }
     Output.send(dest, output.view_of())
 }
 

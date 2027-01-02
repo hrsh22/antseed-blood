@@ -56,18 +56,16 @@ pub fn size(mut p: std.json.Pull, src: [u8]) -> u64 fails { std.json.Bad, Unsupp
             n
         }
         .Number => {
-            let v = p.read_i64()?
-            if v < -9_007_199_254_740_991i64 || v > 9_007_199_254_740_991i64 || (v == 0i64 && src[start] == '-') { fail Unsupported {} }
-            p.offset() - start
+            p.skip_value()?
+            let raw = src[start..p.offset()]
+            if !stable_number(raw) { fail Unsupported {} }
+            raw.len
         }
         .Str => {
             p.skip_value()?
             let end = p.offset()
-            let i = std.bytes.find_byte(src, start, end, '\\')
-            while i < end {
-                if i + 1 >= end || src[i + 1] == 'u' || src[i + 1] == '/' { fail Unsupported {} }
-                i = std.bytes.find_byte(src, i + 2, end, '\\')
-            }
+            let first = std.bytes.find_byte(src, start, end, '\\')
+            if first < end && (unstable_escape(src, first, end, 'u') || unstable_escape(src, first, end, '/')) { fail Unsupported {} }
             end - start
         }
         .Bool => if p.read_bool()? { 4 } else { 5 },
@@ -89,6 +87,44 @@ pub fn visible(raw: [u8]) -> bool fails { Unsupported } {
             if c > 32 { return true }
             pos = pos + 1
         }
+    }
+    false
+}
+
+/// Called only on a validated JSON number. Up to 15 significant decimal
+/// digits round-trip through binary64. Stay in JS's fixed-point range,
+/// reject exponent notation, negative zero and redundant trailing zeroes.
+priv fn stable_number(raw: [u8]) -> bool {
+    let start: u64 = if raw[0] == '-' { 1 } else { 0 }
+    let point = raw.len
+    for i in start..raw.len {
+        if raw[i] == '.' { point = i }
+        else if !std.text.is_ascii_digit(raw[i]) { return false }
+    }
+    if point == raw.len {
+        if start == 1 && raw[1] == '0' { return false }
+        if raw.len - start <= 15 { return true }
+        let v = std.json.Cursor.new(raw).as_i64() ?? return false
+        return v >= -9_007_199_254_740_991i64 && v <= 9_007_199_254_740_991i64
+    }
+    if raw[raw.len - 1] == '0' { return false }
+    if raw[start] != '0' { return raw.len - start <= 16 }
+    let first = point + 1
+    while first < raw.len && raw[first] == '0' { first += 1 }
+    first - point <= 6 && raw.len - first <= 15
+}
+
+/// Only unicode and solidus escapes change on JSON.stringify. A literal
+/// backslash before a 'u' or slash is ordinary user text.
+priv fn unstable_escape(src: [u8], start: u64, end: u64, c: u8) -> bool {
+    let pos = start
+    while pos < end {
+        pos = std.bytes.find(src, pos, end, ['\\', c])
+        if pos == end { return false }
+        let i = pos
+        while i > start && src[i - 1] == '\\' { i -= 1 }
+        if (pos - i) % 2 == 0 { return true }
+        pos += 2
     }
     false
 }

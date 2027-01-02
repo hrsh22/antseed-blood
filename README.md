@@ -317,10 +317,12 @@ the CLI version and expected call sites and leaves the source and installed CLI 
 The optional build calls Blood from the CLI through Node-API. It uses the original Antseed
 implementation when an input falls outside a supported case.
 
-- Blood records field positions while validating compact requests. Alias and peer rewrites
-  update those positions. A different body invalidates them. With the original bytes it can
-  derive a session key from the first genuine user turn. Explicit session identifiers still
-  take priority. Antseed handles ambiguous spellings, markup and Unicode normalization.
+- Blood validates request fields and records their positions in compact JSON. It accepts
+  whitespace and fixed decimals that survive JavaScript serialization. It preserves the
+  original body when no rewrite is needed. A different body invalidates the positions.
+  Blood can derive a session key from the first genuine user turn, including Unicode text.
+  Explicit session identifiers still take priority. Antseed handles ambiguous spellings,
+  complex markup and noncanonical numbers.
 - Blood converts text, common image blocks, function calls and results, tool definitions and
   named schemas in all six directions between Chat Completions, Responses and Messages. The
   CLI decides whether the destination supports structured output. Antseed handles complex

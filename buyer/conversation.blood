@@ -1,6 +1,6 @@
 /// apps/cli/src/proxy/conversation-identity.ts. Identify ordinary turns
 /// without allocating lowercased or whitespace-normalized message copies.
-/// Delegate markup, Cursor wrappers and Unicode normalization to Antseed.
+/// Delegate complex markup and Cursor environment normalization to Antseed.
 namespace buyer
 
 priv fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
@@ -50,17 +50,35 @@ priv fn helper(text: [u8]) -> bool {
 @export("antseed_turn")
 pub fn classify(text: [u8], instruction: bool) -> u32 { classify_text(text, instruction) }
 
+// String.trimStart includes FEFF and excludes NEXT LINE. Only the
+// leading run can affect the ASCII prefix tests. Leave content untouched.
+priv fn leading(text: [u8], start: u64) -> u64 {
+    let i = start
+    while i < text.len {
+        if text[i] < 128 {
+            if !space(text[i]) { break }
+            i += 1
+        } else {
+            let d = std.bytes.decode_utf8_at(text, i) ?? return i
+            if d.c == 0x85u32 || (d.c != 0xFEFFu32 && !std.text.is_whitespace(d.c)) { break }
+            i += d.len
+        }
+    }
+    i
+}
+
 priv fn classify_text(text: [u8], instruction: bool) -> u32 {
-    if !std.bytes.is_ascii(text) { return 0u32 }
-    if instruction { return if helper(text) { 1u32 } else { 2u32 } }
+    if instruction {
+        if !std.bytes.is_ascii(text) { return 0u32 }
+        return if helper(text) { 1u32 } else { 2u32 }
+    }
     if std.bytes.find_byte(text, 0, text.len, '<') != text.len { return 0u32 }
-    let i: u64 = 0
-    while i < text.len && space(text[i]) { i = i + 1 }
+    let i = leading(text, 0)
     if i == text.len { return 2u32 }
     if begins(text, i, "os") || begins(text, i, "here") { return 0u32 }
     if title(text, i) { return 2u32 }
     while i < text.len && text[i] == '#' { i = i + 1 }
-    while i < text.len && space(text[i]) { i = i + 1 }
+    i = leading(text, i)
     if doc(text, i, "agents.md") || doc(text, i, "claude.md") || doc(text, i, "gemini.md") { return 2u32 }
     1u32
 }

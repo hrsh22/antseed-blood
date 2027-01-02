@@ -81,6 +81,13 @@ for (const fields of [
     const actual = route(migrated, input, plan);
     assert.deepEqual(actual, route(original, input));
     assert.equal(plan.body, actual[2].body);
+    for (const part of [actual[0].request, actual[1], actual[2]]) {
+      if (part?.body && part.body !== input) {
+        const view = part.body;
+        assert.equal(view.byteOffset, 0);
+        assert.equal(new Uint8Array(view.buffer, view.byteLength).every(value => value === 0), true);
+      }
+    }
     assert.equal(Object.hasOwn(JSON.parse(new TextDecoder().decode(plan.body)), 'routing'), false);
     const other = json({ model: target, ...rest });
     assert.deepEqual(migrated.rewritePeerPinnedServiceInBody(other, headers, plan), original.rewritePeerPinnedServiceInBody(other, headers));
@@ -101,7 +108,27 @@ for (const model of [{ model: 'antseed' }, { service: target }, { model: target,
     checkBody(json({ ...model, messages: [first], extra }));
   }
 }
-for (const extra of ['1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '{"z":0,"2":true}', '"\\u0061"', '"\\ud800"', '"\\/"', '[1, 2]']) {
+// Offsets are relative to the exact bytes that JSON.stringify emits, even
+// when the original input has tabs, spaces and escaped quotes in strings.
+for (const t of [0.000001, -0.25, 0.35, 12.123, 12345678901234.5, 0.123456789012345]) {
+  for (const space of ['\t', 0, 2]) {
+    const doc = { temperature: t, model: 'antseed', messages: [first],
+      metadata: { user_id: 'a\\u b \\" c\\/' }, prompt_cache_key: 'a b', routing: { mode: 'smart' } };
+    const bytes = new TextEncoder().encode(' \n' + JSON.stringify(doc, null, space) + '\r\n');
+    const plan = {};
+    assert.ok(native.openRoute(plan, bytes));
+    assert.deepEqual(plan.packed, json(doc));
+    assert.deepEqual(native.identityFields(plan, bytes, () => assert.fail()), { metadata: doc.metadata, prompt_cache_key: doc.prompt_cache_key });
+    assert.equal(native.firstTurn(plan, bytes), native.session(json(doc), false, 0));
+    assert.deepEqual(route(migrated, bytes, plan), route(original, bytes));
+  }
+}
+for (const space of [0, 2]) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ model: 'antseed', routing: { k: 'a' }, temperature: 0.35,
+    messages: [{role: 'user', content: 'abcde '.repeat(16666)}] }, null, space));
+  compare('route decimal 100 KB indent ' + space, () => route(original, bytes), () => route(migrated, bytes));
+}
+for (const extra of ['0.0000001', '-0.0', '1.25e2', '1.12345678901234567', '1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '{"z":0,"2":true}', '"\\u0061"', '"\\ud800"', '"\\/"', '[1, 2]']) {
   const raw = Buffer.from(`{"model":"antseed","messages":[{"role":"user","content":"hello","extra":${extra}}]}`);
   assert.equal(native.rewrite(raw, { model: target }, false), null, extra);
   assert.equal(native.session(raw, false, 0), null, extra);
@@ -118,10 +145,14 @@ checkBody(broken);
 const marker = 'You are a helper that generates concise session titles for a session picker';
 for (const content of ['  ', '### AGENTS.md instructions', 'claude.md2', '## Gemini.md!', '# claude.md', 'Write a short title for this',
   '  Generate a brief title', '<user_query>question</user_query>', '<system-reminder>x', ' OS   version: mac shell: sh',
-  'Here is a list of plugins that are available but not installed', '你好', 'genuine', '\u00a0claude.md', marker]) {
+  'Here is a list of plugins that are available but not installed', '你好', '\uFEFF\t\u3000', '\u0085', '##\u2002claude.md', '\u2028generate a title 😀', 'genuine', '\u00a0claude.md', marker]) {
   for (const field of ['messages', 'input']) {
     const body = { [field]: [{ role: 'user', content }, { role: 'user', content: 'next' }] };
     assert.deepEqual(migrated.extractConversationIdentity(headers, body, json(body)), original.extractConversationIdentity(headers, body));
+    const spaced = new TextEncoder().encode(JSON.stringify(body, null, 2));
+    const plan = {};
+    assert.ok(native.openRoute(plan, spaced));
+    assert.deepEqual(migrated.extractConversationIdentity(headers, () => body, spaced, plan), original.extractConversationIdentity(headers, body));
     for (const instructions of [content, marker.replaceAll(' ', '\n\t '), 'text ' + marker.toUpperCase(), 'prefix ' + content]) {
       const obj = { ...body, instructions };
       assert.equal(migrated.isTitleGenerationRequest(obj), original.isTitleGenerationRequest(obj));
