@@ -28,7 +28,15 @@ function requests(source) {
     source = replace(source, 'encodeRewrittenJsonBody(request.body, rest, request.headers)', 'encodeRewrittenJsonBody(request.body, rest, request.headers, true)');
   }
   source = replace(source, 'function encodeRewrittenJsonBody(original, obj, headers)', 'function encodeRewrittenJsonBody(original, obj, headers, strip = false)');
-  return "import { rewrite } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
+  const local = source.includes('const completionBodies = new WeakMap()');
+  const parsed = local ? 'const parsed = requestFields(request);' : 'const parsed = extractRequestBodyFields(request.headers, request.body);';
+  const guard = local ? '!completionBodies.has(request.body) && ' : '';
+  source = replace(source, parsed, `if (${guard}contentType.startsWith('application/json') && request.body instanceof Uint8Array) {
+        const name = serviceName(request.body);
+        if (name !== null) return name.trim() || null;
+    }
+    ${parsed}`);
+  return "import { rewrite, serviceName } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
     'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
 }
 

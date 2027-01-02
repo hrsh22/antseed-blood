@@ -1,5 +1,6 @@
 // Node-API owns the arguments and result. Blood borrows them only for the
 // duration of a synchronous call, with no callbacks into JS.
+#include <stdlib.h>
 #include <node_api.h>
 #include "buyer.h"
 
@@ -42,21 +43,56 @@ static napi_value byte_view(napi_env env, napi_value buffer, uint64_t n, size_t 
     return result;
 }
 
+// Most labels and deltas fit inline. Longer strings use their exact
+// UTF-8 size, including embedded NULs, with no truncation.
+typedef struct { uint8_t small[128]; uint8_t *data; size_t len; } text;
+
+static bool read_text(napi_env env, napi_value value, text *out) {
+    size_t len;
+    if (napi_get_value_string_utf8(env, value, NULL, 0, &len) != napi_ok || len == SIZE_MAX) return false;
+    out->data = len < sizeof out->small ? out->small : malloc(len + 1);
+    return out->data && napi_get_value_string_utf8(env, value, (char *)out->data, len + 1, &out->len) == napi_ok && out->len == len;
+}
+
+static void release(text *s) {
+    if (s->data != s->small) free(s->data);
+}
+
 static napi_value rewrite(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value args[4], buffer;
-    bytes src, model, service;
+    bytes src;
     bool strip;
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-    if (argc != 4 || !read_bytes(env, args[0], &src) || !read_bytes(env, args[1], &model) ||
-        !read_bytes(env, args[2], &service)) return invalid(env);
+    if (argc != 4 || !read_bytes(env, args[0], &src)) return invalid(env);
     CHECK(napi_get_value_bool(env, args[3], &strip));
-    if (src.len > SIZE_MAX / 4 || model.len > SIZE_MAX / 4 || service.len > SIZE_MAX / 4) return invalid(env);
-    size_t capacity = src.len + model.len + service.len + 24;
-    void *out;
-    CHECK(napi_create_arraybuffer(env, capacity, &out, &buffer));
-    uint64_t n = antseed_rewrite(src.data, src.len, model.data, model.len, service.data, service.len, strip, out, capacity);
-    return byte_view(env, buffer, n, capacity);
+    text model = {0}, service = {0};
+    uint64_t n = 0;
+    size_t capacity = 0;
+    if (read_text(env, args[1], &model) && read_text(env, args[2], &service) &&
+        src.len <= SIZE_MAX / 4 && model.len <= SIZE_MAX / 4 && service.len <= SIZE_MAX / 4) {
+        void *out;
+        capacity = src.len + model.len + service.len + 24;
+        if (napi_create_arraybuffer(env, capacity, &out, &buffer) == napi_ok) {
+            n = antseed_rewrite(src.data, src.len, model.data, model.len, service.data, service.len, strip, out, capacity);
+        }
+    }
+    release(&model);
+    release(&service);
+    return n ? byte_view(env, buffer, n, capacity) : miss(env);
+}
+
+static napi_value service(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg, result;
+    bytes src;
+    uint64_t span[2];
+    CHECK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    if (argc != 1 || !read_bytes(env, arg, &src)) return invalid(env);
+    if (!antseed_service(src.data, src.len, span, 2)) return miss(env);
+    if (span[0] > src.len || span[1] > src.len - span[0]) return invalid(env);
+    CHECK(napi_create_string_utf8(env, (const char *)src.data + span[0], span[1], &result));
+    return result;
 }
 
 static napi_value session(napi_env env, napi_callback_info info) {
@@ -87,7 +123,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

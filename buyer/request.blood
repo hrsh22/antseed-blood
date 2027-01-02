@@ -170,3 +170,37 @@ pub fn session(src: [u8], input: bool, last: u64, mut out: [u8]) -> u64 {
     }
     32
 }
+
+/// extractRequestedService only needs service ?? model. Validate everything,
+/// including duplicate field order, without building the conversation tree.
+priv fn selected(src: [u8]) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    let model: (u64, u64) = (0, 0)
+    let service: (u64, u64) = (0, 0)
+    while p.next_field_key()? is .Some(raw) {
+        let is_service = std.json.key_eq(raw, "service")
+        if !is_service && !std.json.key_eq(raw, "model") { p.skip_value()?; continue }
+        let span: (u64, u64) = (0, 0)
+        if p.peek_kind()? is .Null { p.read_null()? }
+        else {
+            let value = p.read_str_raw()?
+            if std.bytes.find_byte(value, 0, value.len, '\\') != value.len { fail UseJS {} }
+            let len = value.len
+            span = (p.offset() - 1 - len, len)
+        }
+        if is_service { service = span } else { model = span }
+    }
+    if !p.at_end() { fail UseJS {} }
+    let (start, _) = service
+    if start != 0 { service } else { model }
+}
+
+@export("antseed_service")
+pub fn service(src: [u8], mut span: [u64]) -> u64 {
+    if span.len != 2 { return 0 }
+    let (start, len) = selected(src) ?? return 0
+    span[0] = start
+    span[1] = len
+    1
+}

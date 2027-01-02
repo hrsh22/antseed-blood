@@ -46,7 +46,7 @@ function route(api, raw) {
 }
 function checkBody(raw) {
   const read = api => [
-    route(api, raw), api.rewriteRoutedServiceInBody(raw, headers, 'new\n"😀'),
+    api.extractRequestedService(request(raw)), route(api, raw), api.rewriteRoutedServiceInBody(raw, headers, 'new\n"😀'),
     api.overrideRoutedModelInBody(raw, headers, 'pinned'),
     api.extractConversationIdentity(headers, JSON.parse(new TextDecoder().decode(raw)), raw),
   ];
@@ -75,6 +75,9 @@ for (const extra of ['1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '
 }
 for (const input of ['{"model":"a","model":"antseed"}', '{"rout\\u0069ng":true,"model":"antseed"}', '{"__proto__":5,"model":"antseed"}']) checkBody(Buffer.from(input));
 for (const raw of [Buffer.from('{'), Buffer.from('null'), Buffer.from('[]')]) assert.deepEqual(route(migrated, raw), route(original, raw));
+for (const raw of ['{"model":"fallback","service":null}', '{"model":"a","service":""}', '{"service":"first","service":"second"}',
+  '{"model":"ignored","service":1}', '{"model":"x","serv\\u0069ce":"ok"}', '{"model":"x","service":"\\u00e9"}']) checkBody(Buffer.from(raw));
+assert.equal(native.serviceName(json({ model: 'x', service: 'y' })), 'y');
 const broken = Buffer.from('{"model":"antseed","messages":[{"role":"user","content":"x"}]}');
 broken[broken.indexOf('x')] = 255;
 checkBody(broken);
@@ -88,6 +91,8 @@ for (const n of [32, 100000, 1000000]) {
   const obj = { model: 'antseed', messages: [{ role: 'user', content: 'a'.repeat(n) }], stream: true };
   const raw = json(obj);
   const runs = n < 100 ? 100 : 1;
+  const lookup = request(raw.slice());
+  compare('service ' + n, () => original.extractRequestedService(lookup), () => migrated.extractRequestedService(lookup), runs);
   compare('route ' + n, () => route(original, raw), () => route(migrated, raw), runs);
   compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
 }
