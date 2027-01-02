@@ -14,6 +14,19 @@ priv fn console_cookie(headers: Vec<gateway.http1.Header>) -> str {
     ""
 }
 
+priv fn workspace_id(path: str) -> Option<str> {
+    let base = "/console/api/workspaces"
+    if path == base { return .Some("") }
+    if !path.starts_with("$base/") { return .None }
+    let id = path[base.len + 1..path.len]
+    if !id.starts_with("ws_") { return .None }
+    for i in 3..id.len {
+        let b = id.byte(i)
+        if b != '_' && b != '-' && !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b) { return .None }
+    }
+    .Some(id.clone())
+}
+
 fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
     if !g.config.console || !s.route.prefix.is_empty() || (s.req.method != "GET" && s.req.method != "HEAD") || !s.body.is_empty() { return false }
     let target = s.req.target.clone()
@@ -27,9 +40,11 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
         "/console/api/peers" => .Some(.DenyPeers),
         _ => .None,
     }
+    let seller = path == "/console/api/seller/status"
+    let workspace = workspace_id(path)
     let branding = path == "/console/api/branding"
     if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
-    if local is .None && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
+    if local is .None && workspace is .None && !seller && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
     if s.req.method != "GET" { return false }
     let auth = gateway.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
@@ -41,9 +56,23 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     }
     if secret.is_empty() || (bearer && !secret.starts_with("antseed_admin_")) { return false }
     let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
+    if workspace is .Some(id) {
+        if !g.store.may_read_workspace(hash, bearer, g.wall, id)? { return false }
+        s.handed = false
+        s.stage = .Workspace
+        g.ask(mut asking, .Workspace { client: s.client.token, hash, bearer, id: id.clone() }, gateway.call.Question {
+            port: g.config.buyer_port, path: "/_antseed/buyer-identities", headers: [g.pass()], wait: 3_000,
+        })
+        return true
+    }
     let .Some(kind) = local else {
         let .Some(admin) = g.store.console_admin(hash, bearer, g.wall)? else { return false }
         if path == "/console/api/status" { return g.read_status(mut s, mut asking, move hash, bearer) }
+        if seller {
+            if !admin || !g.no_seller() { return false }
+            g.console_reply(mut s, r#"{"available":false}"#)
+            return true
+        }
         let result: Option<str> = if branding { g.store.branding()? } else if admin { g.update_info() } else { .None }
         let .Some(body) = result else { return false }
         g.console_reply(mut s, body)
@@ -67,4 +96,13 @@ fn console_headers(cache: str) -> Vec<gateway.http1.Header> {
         header("referrer-policy", "no-referrer"), header("x-frame-options", "DENY"),
         header("content-security-policy", CONSOLE_CSP),
     ]
+}
+
+/// seller-monitor/reader.ts. When the CLI could read additional environment
+/// files, or a seller has ever run here, leave the full view to Antseed.
+priv fn Gateway.no_seller(g: Gateway) -> bool needs { gateway.Os } {
+    if std.sys.Env.var_non_empty("ANTSEED_ENV_FILE") is .Some(_) || (std.sys.Fs.exists(".env.local") ?? true) || (std.sys.Fs.exists(".env") ?? true) { return false }
+    let dir = gateway.models.trim(std.sys.Env.var("ANTSEED_SELLER_DATA_DIR") ?? "")
+    if dir.is_empty() { dir = g.config.data_dir.clone() }
+    !(std.sys.Fs.exists("$dir/daemon.state.json") ?? true) && !(std.sys.Fs.exists("$dir/seller-events.jsonl") ?? true)
 }

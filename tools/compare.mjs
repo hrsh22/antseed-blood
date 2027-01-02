@@ -222,6 +222,8 @@ class Buyer {
       return;
     }
     if (url.pathname === '/_antseed/buyer-identities') {
+      this.onIdentities?.(req);
+      if (req.headers.authorization || req.headers.cookie) return res.writeHead(401).end();
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ identities: [{ name: 'default', address: `0x${'1'.repeat(40)}` }, { name: 'team', address: `0x${'2'.repeat(40)}` }] }));
       return;
@@ -639,7 +641,22 @@ const groups = { consoleFiles: {
   'console script HEAD': consoleFile(bundle, 'HEAD'),
   ...Object.fromEntries(['css', 'svg', 'png'].map(ext => ['console ' + ext, consoleFile('/console/assets/' + files.find(name => name.endsWith('.' + ext)))])),
 }, consoleReads: {
+  'console without a local seller': consoleRead('seller/status'),
+  'console seller status as token': consoleRead('seller/status', auth.token),
   'console owner profile with passkey metadata': consoleRead('auth/me'),
+  'console workspace detail live address and counts': async side => {
+    const reply = await consoleRead('workspaces/' + teamId, auth.personal)(side);
+    const workspace = JSON.parse(reply.body);
+    assert.equal(workspace.id, teamId);
+    assert.equal(workspace.walletAddress, '0x' + '2'.repeat(40));
+    assert.equal(side.rows("SELECT wallet_address FROM workspaces WHERE buyer_identity='team'")[0].wallet_address, workspace.walletAddress);
+    return reply;
+  },
+  'console default workspace': consoleRead('workspaces/ws_default'),
+  'console all workspaces for owner': consoleRead('workspaces'),
+  'console all workspaces for token': consoleRead('workspaces', auth.cli),
+  'console member workspace list': consoleRead('workspaces', auth.personal),
+  'console no visible workspaces': consoleRead('workspaces', auth.empty),
   'console member profile': consoleRead('auth/me', auth.personal),
   'console workspace admin profile': consoleRead('auth/me', auth.teamAdmin),
   'console member with no workspaces': consoleRead('auth/me', auth.empty),
@@ -840,6 +857,30 @@ const groups = { consoleFiles: {
     return { ...read, body: info };
   },
 }, consoleFallback: {
+  'forbidden workspace if membership disappears during lookup': async side => {
+    const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
+    const remove = () => db.prepare('DELETE FROM workspace_members WHERE member_id=?').run(auth.teamAdminId);
+    try {
+      // Compare the final answer against Antseed after the change.
+      if (side.name === 'official') remove();
+      else side.buyer.onIdentities = req => {
+        assert.equal(req.headers['x-antseed-gateway-auth'], side.buyer.secret());
+        remove();
+      };
+      const reply = await consoleRead('workspaces/' + teamId, auth.teamAdmin)(side);
+      assert.equal(db.prepare("SELECT wallet_address FROM workspaces WHERE buyer_identity='team'").get().wallet_address, null);
+      return reply;
+    } finally {
+      delete side.buyer.onIdentities;
+      db.close();
+    }
+  },
+  'unsigned workspace': consoleRead('workspaces/ws_default', {}),
+  'forbidden workspace detail': consoleRead('workspaces/ws_default', auth.personal),
+  'forbidden workspace list for a key': consoleRead('workspaces', auth.open),
+  'forbidden workspace for a key': consoleRead('workspaces/' + teamId, auth.report),
+  'forbidden seller status for workspace member': consoleRead('seller/status', auth.personal),
+  'forbidden seller status for key': consoleRead('seller/status', auth.report),
   'unsigned profile': consoleRead('auth/me', {}),
   'forbidden token profile': consoleRead('auth/me', auth.token),
   'revoked profile': consoleRead('auth/me', auth.revoked),

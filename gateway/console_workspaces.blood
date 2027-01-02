@@ -1,0 +1,84 @@
+/// console-api/handlers/workspaces.ts and services/wallet-address.ts.
+/// Antseed remains the only source for live addresses. Never load a key.
+namespace gateway.store
+
+/// An empty id means the list. Do not ask the buyer until the session
+/// has access. Recheck after I/O before reading or updating anything.
+pub fn Store.may_read_workspace(mut s: Store, hash: str, bearer: bool, now: u64, id: str) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(who) = s.viewer(hash, bearer, now)? else { return false }
+    if who.key is .Some(_) { return false }
+    if id.is_empty() { return true }
+    let sql = """
+        SELECT 1 FROM workspaces w WHERE w.id=?1 AND w.deleted_at IS NULL AND
+          (?2=1 OR EXISTS (SELECT 1 FROM workspace_members wm WHERE wm.workspace_id=w.id AND wm.member_id=?3))
+        """
+    s.db.first(sql, [sqlite.text(id), sqlite.int(if who.admin { 1 } else { 0 }), sqlite.text(who.member)])? is .Some(_)
+}
+
+@derive(std.Json)
+priv struct Identity { name: str, address: str }
+
+@derive(std.Json)
+priv struct AddressBook { identities: Vec<Identity> }
+
+priv fn valid_address(address: str) -> bool {
+    if address.len != 42 || !address.starts_with("0x") { return false }
+    for i in 2..42 { if std.enc.hex_nibble(address.byte(i)) is .None { return false } }
+    true
+}
+
+pub fn Store.workspace_view(mut s: Store, hash: str, bearer: bool, now: u64, id: str, src: [u8]) -> Option<str> needs { sqlite.Native, std.sys.Random } fails { sqlite.Error } {
+    let book = std.json.decode_bytes<AddressBook>(src) ?? return .None
+    let addresses: Map<str, str> = Map.new()
+    for entry in book.identities {
+        if !valid_address(entry.address) { return .None }
+        addresses.insert(entry.name.clone(), entry.address.clone())
+    }
+    let _ = s.db.run("BEGIN", [])?
+    defer s.db.rollback()
+    let .Some(who) = s.viewer(hash, bearer, now)? else { return .None }
+    if who.key is .Some(_) { return .None }
+    let filter = if id.is_empty() { "" } else { " AND w.id=?3" }
+    let sql = """
+        SELECT w.id,w.name,w.is_default,w.buyer_identity,w.wallet_address,w.daily_limit_usdc,w.weekly_limit_usdc,
+          w.monthly_limit_usdc,w.total_limit_usdc,w.routing_policy,w.org_routing_policy,
+          (SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id=w.id),
+          (SELECT COUNT(*) FROM api_keys k WHERE k.workspace_id=w.id AND k.status='active'),w.created_at
+        FROM workspaces w WHERE w.deleted_at IS NULL AND
+          (?1=1 OR EXISTS (SELECT 1 FROM workspace_members wm WHERE wm.workspace_id=w.id AND wm.member_id=?2))
+          $filter ORDER BY w.is_default DESC,w.created_at,w.id
+        """
+    let args: Vec<sqlite.Value> = [sqlite.int(if who.admin { 1 } else { 0 }), sqlite.text(who.member)]
+    if !id.is_empty() { args.push(sqlite.text(id)) }
+    let rows = s.db.rows(sql, args)?
+    if !id.is_empty() && rows.len() != 1 { return .None }
+    let w = std.json.Writer.new()
+    if id.is_empty() { w.begin_array() }
+    let wrote = false
+    for r in rows {
+        let name = r.text(3) ?? return .None
+        let address = addresses.get(name) ?? return .None
+        if r.text(4) is .Some(previous) && !previous.is_empty() {
+            // A changed address needs Antseed's warning and reconciliation.
+            if previous.lower() != address.lower() { return .None }
+        } else {
+            let _ = s.db.run("UPDATE workspaces SET wallet_address=?1 WHERE buyer_identity=?2", [sqlite.text(address), sqlite.text(name)])?
+            wrote = true
+        }
+        w.begin_object()
+        w.field("id", r.text(0))
+        w.field("name", r.text(1))
+        w.field_bool("isDefault", r.count(2) == .Some(1))
+        w.field_str("buyerIdentity", name)
+        w.field_str("walletAddress", address)
+        if !write_limits(mut w, "limits", r, 5) || !write_policy(mut w, "routingPolicy", r.text(9)) || !write_policy(mut w, "orgRoutingPolicy", r.text(10)) { return .None }
+        w.field("memberCount", r.int(11))
+        w.field("keyCount", r.int(12))
+        w.field("createdAt", r.int(13))
+        w.end_object()
+    }
+    if id.is_empty() { w.end_array() }
+    if who.touch { s.touch_console(hash, bearer, now)? }
+    else if wrote { s.db.commit()? }
+    .Some(w.finish())
+}

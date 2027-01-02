@@ -105,6 +105,17 @@ limits and usage in one database snapshot. Key sessions see only their own key. 
 key-holder request log's peer lookup with the same 403 as Antseed, without fetching peer data.
 Signing in, changing credentials, issuing keys and recovering sessions remain with Antseed.
 
+### Workspace reads
+
+For `GET /console/api/workspaces` and individual workspace detail, Blood asks the buyer for its
+current identity addresses. It checks access before the call and again in a fresh snapshot afterward.
+An empty display address is filled from a valid buyer response. A missing or changed address still
+goes to Antseed for resolution and warnings. No signing keys are loaded by Blood.
+
+On a buyer-only installation Blood also answers the admin seller-status check when no seller state
+or event journal is present. Owners can still start the helper for alerts, operators, channels
+and balances.
+
 ### Console reports
 
 Blood can answer `GET /console/api/usage` and `GET /console/api/requests` without starting the helper.

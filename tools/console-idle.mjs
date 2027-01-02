@@ -99,7 +99,7 @@ export async function measureVisit({ Side, auth, until }) {
         console.log(role, 'first view ms', ms.toFixed(1), 'API paths', reads.size, 'helper launches', starts);
         assert.deepEqual(errors, []);
         assert.ok(reads.has('auth/me') && reads.has('usage') && reads.has(role === 'report' ? 'requests' : 'keys'));
-        if (role === 'report' && !process.env.VISIT_BASELINE) assert.equal(starts, 0);
+        if (role !== 'owner' && !process.env.VISIT_BASELINE) assert.equal(starts, 0);
       } finally {
         await context.close();
         side.child.kill('SIGTERM');

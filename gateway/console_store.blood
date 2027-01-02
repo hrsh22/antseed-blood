@@ -30,7 +30,7 @@ fn filter_value(value: str) -> sqlite.Value {
 }
 
 /// Shared by reports and polls. Status never needs to enumerate a member's keys.
-priv fn Store.viewer(mut s: Store, hash: str, bearer: bool, now: u64) -> Option<Viewer> needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.viewer(mut s: Store, hash: str, bearer: bool, now: u64) -> Option<Viewer> needs { sqlite.Native } fails { sqlite.Error } {
     let member = ""
     let admin = false
     let touch = false
@@ -181,7 +181,7 @@ pub fn Store.console_admin(mut s: Store, hash: str, bearer: bool, now: u64) -> O
     .Some(who.admin)
 }
 
-priv fn Store.touch_console(mut s: Store, hash: str, bearer: bool, now: u64) needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.touch_console(mut s: Store, hash: str, bearer: bool, now: u64) needs { sqlite.Native } fails { sqlite.Error } {
     // Match the minute touch interval without taking a write lock for every poll.
     let sql = if bearer {
         "UPDATE admin_tokens SET last_used_at=?2 WHERE token_hash=?1 AND (last_used_at IS NULL OR last_used_at<=?2-60000)"

@@ -61,7 +61,7 @@ enum Stage {
     /// Waiting for the buyer's wallet snapshot or retail prices.
     KeyRead,
     /// Waiting for live buyer counters for the console.
-    Status,
+    Status, Workspace,
     /// A model list can join an identical lookup until the buyer answers.
     List, Publish,
     /// Waiting for Antseed's own gateway to start.
@@ -204,6 +204,7 @@ enum What {
     /// For the client with this token.
     FreeOnly { client: u64 },
     Wallet { client: u64 },
+    Workspace { client: u64, hash: str, bearer: bool, id: str },
     Status { client: u64, hash: str, bearer: bool },
     KeyRead { client: u64, summary: Option<gateway.store.Summary> },
 }
@@ -476,6 +477,18 @@ fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Ask
                 if sessions[i].client.token != client || sessions[i].stage != .Wallet { continue }
                 let address = if good && call.status == 200u16 { wallet_of(call.body.view_of(), sessions[i].who.key.identity) } else { Option<str>.None }
                 g.credited(mut sessions[i], address)
+            }
+        }
+        .Workspace { client, hash, bearer, id } => {
+            for i in 0..sessions.len_linear() {
+                if sessions[i].client.token != client || sessions[i].stage != .Workspace { continue }
+                let reply = if good && call.status == 200u16 {
+                    g.store.workspace_view(hash, bearer, g.wall, id, call.body.view_of()) ?? .None
+                } else { Option<str>.None }
+                if reply is .Some(body) { g.console_reply(mut sessions[i], body) }
+                else { g.hand_over(mut sessions[i]) }
+                g.settle(mut sessions[i])
+                break
             }
         }
         .Status { client, hash, bearer } => {
