@@ -21,6 +21,19 @@ export async function accumulators(upstream, buyer, compare) {
       assert.equal(b.allocatedBytes, 0);
     }
   }
+  for (const first of [0, 1, 4095]) for (const count of [1, 2, 128]) {
+    const a = new Reference(), b = new Migrated();
+    const chunk = Buffer.alloc(65540, 42).subarray(2, 65538);
+    if (first) { a.tryAppend(chunk.subarray(0, first)); b.tryAppend(chunk.subarray(0, first)); }
+    for (let i = 0; i < count; i++) {
+      chunk.fill(i);
+      assert.equal(b.tryAppend(chunk), a.tryAppend(chunk));
+    }
+    chunk.fill(255);
+    const bytes = b.takeUint8Array();
+    assert.deepEqual(bytes, a.takeUint8Array());
+    assert.equal(bytes.byteLength, bytes.buffer.byteLength);
+  }
   for (const [n, size] of [[100000, 1], [1000, 104], [1000, 4096], [128, 65536]]) {
     const chunk = new Uint8Array(size).fill(17);
     const run = C => () => {

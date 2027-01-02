@@ -287,6 +287,13 @@ ${mux}`;
             this.totalBytes += offset;
         }
         `);
+  // A full slab can be constructed directly from its input. This is an
+  // owned copy even for a Buffer or an offset view. Only partial slabs
+  // need a zeroed tail for later appends.
+  buffer = replace(buffer, `const slab = new Uint8Array(size);
+            slab.set(offset === 0 ? chunk : chunk.subarray(offset));`, `const rest = offset === 0 ? chunk : chunk.subarray(offset);
+            const slab = size === needed ? new Uint8Array(rest) : new Uint8Array(size);
+            if (size !== needed) slab.set(rest);`);
   buffer = replace(buffer, slabs.slice(first, last), `const output = gather(prefix, this.slabs, this.tailUsed, prefix.length + this.totalBytes);
         `);
   writeFileSync(join(modules, 'blood-buffer.js'), `import { gather } from ${JSON.stringify(bridge)};\n${buffer}`);
