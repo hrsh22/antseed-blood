@@ -75,7 +75,8 @@ const protocols = ['openai-chat-completions', 'anthropic-messages', 'openai-resp
 export function convertRequest(request, options, path, headersForTargetProtocol) {
   const from = protocols.indexOf(options.from), to = protocols.indexOf(options.to);
   if (from < 0 || to < 0 || from === to || !(request.body instanceof Uint8Array)) return null;
-  const tuple = native.convert(request.body, from, to, options.streamRequested == null ? 2 : Number(options.streamRequested));
+  const stream = options.streamRequested == null ? 2 : Number(options.streamRequested);
+  const tuple = native.convert(request.body, from, to, stream | (options.structuredOutput === true ? 4 : 0));
   if (!tuple) return null;
   const [body, requestedModel, streamRequested] = tuple;
   const headers = headersForTargetProtocol(request.headers, options.to);

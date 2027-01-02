@@ -40,6 +40,7 @@ export function conversions(stock, buyer, native, compare) {
       compare('request ' + i + '→' + j + ' ' + label, () => stock.transformRequest(input, options), () => buyer.transformRequest(input, options));
     }
   }
+  richRequests(stock, buyer, native, compare);
   console.log('ok   request conversion in six directions');
 }
 
@@ -105,4 +106,73 @@ export function history(stock, buyer, native, compare) {
   const partial = '{"text":"' + 'a'.repeat(10000);
   compare('partial tool arguments', () => valid(partial), () => native.wholeArguments(partial), 20);
   console.log('ok   partial tool arguments, reasoning items and provider thinking signatures');
+}
+
+function richRequests(stock, buyer, native, compare) {
+  const schema = {
+    type: 'object', properties: { city: { type: 'string' }, units: { enum: ['C', 'F'] } },
+    required: ['city', 'units'], additionalProperties: false,
+  };
+  const tool = { type: 'function', function: { name: 'weather', strict: true, description: 'Forecast ☀', parameters: schema } };
+  const response_format = { type: 'json_schema', json_schema: { name: 'forecast', strict: true, schema } };
+  const image = (url, detail) => ({ type: 'image_url', image_url: { url, detail } });
+  const photo = { role: 'user', content: [
+    { type: 'text', text: 'What city?' }, image('data:image/png;base64,YWJj', 'high'),
+    image('https://example.invalid/a?foo=1', 'original'),
+  ] };
+  const call = id => ({ id, type: 'function', function: { name: 'weather', arguments: JSON.stringify({ city: '🌍"\\\n' }) } });
+  const round = [
+    { role: 'assistant', content: null, tool_calls: [call('abc'), call('fc_2')] },
+    { role: 'tool', tool_call_id: 'abc', content: '{"degrees":18}' },
+    { role: 'tool', tool_call_id: 'fc_2', content: 'ok' },
+  ];
+  const mixed = { ...request(0, 'hi', 'rules'), max_tokens: 22, max_completion_tokens: 31, tools: [tool],
+    response_format, parallel_tool_calls: false, tool_choice: 'required' };
+  mixed.messages.push(photo, ...round);
+  const opts = { from: protocols[0], to: protocols[2], structuredOutput: true };
+  const run = (obj, label) => {
+    const input = { method: 'POST', path: '/v1/chat/completions', headers, body: encode(obj) };
+    assert.ok(native.convertRequest(input, opts, '/', () => ({})), label);
+    compare(label, () => stock.transformRequest(input, opts), () => buyer.transformRequest(input, opts));
+  };
+  for (const structuredOutput of [true, false, undefined]) for (const streamRequested of [true, false, undefined]) {
+    const options = { ...opts, structuredOutput, streamRequested };
+    const input = { method: 'POST', headers, path: '/v1/chat/completions', body: encode(mixed) };
+    assert.ok(native.convertRequest(input, options, '/', () => ({})));
+    assert.deepEqual(buyer.transformRequest(input, options), stock.transformRequest(input, options));
+  }
+  for (const extra of [
+    { messages: [{ role: 'user', content: [image('data:image/png;base64,', 'auto')] }] },
+    { tools: [{ type: 'function', function: { name: 'clock' } }] },
+    { reasoning_effort: 'high' }, { response_format: { type: 'json_object' } },
+    { tool_choice: { type: 'function', function: { name: 'weather' } } },
+    { messages: [{ role: 'assistant', tool_calls: [call('')] }] },
+    { messages: [{ role: 'assistant', content: [photo.content[0]], tool_calls: [call('a')] }] },
+    { messages: [{ role: 'system', content: 'question' }] },
+  ]) {
+    const input = { method: 'POST', headers, path: '/v1/chat/completions', body: encode({ ...mixed, ...extra }) };
+    assert.equal(native.convertRequest(input, opts, '/', () => ({})), null);
+    assert.deepEqual(buyer.transformRequest(input, opts), stock.transformRequest(input, opts));
+  }
+  for (const content of ['', 'extra', undefined, null]) {
+    const messages = [{ role: 'developer', content: 'system' }, photo, { content, role: 'assistant', tool_calls: [call('fc_abc')] }];
+    const input = { method: 'POST', headers, path: '/', body: encode({ ...mixed, messages }) };
+    assert.ok(native.convertRequest(input, opts, '/', () => ({})));
+    assert.deepEqual(buyer.transformRequest(input, opts), stock.transformRequest(input, opts));
+  }
+  const raw = JSON.stringify(mixed);
+  for (const malformed of [
+    raw + '!', raw.slice(0, -1), raw.replace('"city":', '"city":false,"city":'),
+    raw.replace('"abc"', '"a\\u0062c"'), raw.replace('"id":', '"id":"old","id":'),
+    raw.replace('"model":', '"model":"old","model":'), JSON.stringify(mixed, null, 2),
+  ]) {
+    const input = { method: 'POST', headers, path: '/', body: new TextEncoder().encode(malformed) };
+    assert.equal(native.convertRequest(input, opts, '/', () => ({})), null);
+    assert.deepEqual(buyer.transformRequest(input, opts), stock.transformRequest(input, opts));
+  }
+  run(mixed, 'tool + image + schema');
+  run({ model: 'a', messages: [{ role: 'user', content: [image('data:image/jpeg;base64,' + 'a'.repeat(100000), 'low')] }] }, 'image 100 KB');
+  run({ model: 'a', messages: [photo, ...Array.from({ length: 65 }, () => round).flat()] }, 'parallel calls + outputs');
+  run({ ...request(0, 'answer'), tools: Array(60).fill(tool), response_format }, '60 tools + strict schema');
+  console.log('ok   Chat → Responses tool history, images and structured output policy');
 }
