@@ -29,6 +29,18 @@ export function collectBody(chunks) {
   return body;
 }
 
+// Only the proxy's telemetry uses this projection. Leave all usage
+// arithmetic to Antseed. With no reported tokens Antseed estimates from
+// actual generated text, so give it the original bytes in that case.
+export function telemetryUsage(read, requestBody, response, prefix, fullBody) {
+  const reports = prefix ? native.reports(response.body, prefix) : native.reports(response.body);
+  if (reports) {
+    const result = read(requestBody, { statusCode: response.statusCode, body: reports });
+    if (!result.estimated && (result.usage.inputTokens > 0 || result.usage.outputTokens > 0)) return result;
+  }
+  return read(requestBody, prefix ? { ...response, body: fullBody() } : response);
+}
+
 // Only for requestShape and requestWantsStreaming. Never substitute
 // these two fields for a full request in the adapter or conversation log.
 export function routingHints(body) {

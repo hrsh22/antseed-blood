@@ -1,3 +1,4 @@
+import { reports } from './buyer/report-tests.mjs';
 import { intake } from './buyer/intake-tests.mjs';
 import { quality } from './buyer/quality-tests.mjs';
 import { models } from './buyer/catalog-tests.mjs';
@@ -36,6 +37,7 @@ function compare(name, original, migrated, iterations = 1) {
 }
 
 await wire(upstream, buyer, native, compare);
+reports(await load(stock, 'telemetry.js'), await load(buyer, 'telemetry.js'), compare);
 quality(await load(stock, 'response-quality.js'), await load(buyer, 'response-quality.js'), compare);
 const [original, migrated] = await Promise.all([stock, buyer].map(async dir => ({
   ...await load(dir, 'request-utils.js'), ...await load(dir, 'conversation-identity.js'),

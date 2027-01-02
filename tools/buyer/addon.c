@@ -201,6 +201,18 @@ bool antseed_output(uint64_t address, const uint8_t *data, size_t length) {
     return napi_create_typedarray(dest->env, napi_uint8_array, length, buffer, 0, &dest->value) == napi_ok;
 }
 
+static napi_value reports(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    bytes body, prefix = { (const uint8_t *)"", 0 };
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (!argc || !read_bytes(env, args[0], &body) ||
+        (argc > 1 && !read_bytes(env, args[1], &prefix))) return miss(env);
+    destination dest = { env, NULL };
+    if (!antseed_reports(body.data, body.len, prefix.data, prefix.len, (uintptr_t)&dest)) return miss(env);
+    return dest.value;
+}
+
 static napi_value convert(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value args[4], result, model, requested;
@@ -442,7 +454,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

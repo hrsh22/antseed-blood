@@ -245,7 +245,7 @@ Run these from the repository root. Set `NODE_INCLUDE_DIR` if `node_api.h` is in
 ```sh
 node tools/build-buyer.mjs ../antseed-upstream
 node --no-warnings tools/buyer.mjs ../antseed-upstream
-node --no-warnings --test build/buyer-cli/dist/proxy/{conversation-identity,network-models,route-policy,service-api-adapter}.test.js
+node --no-warnings --test build/buyer-cli/dist/proxy/{buyer-proxy-speed,conversation-identity,network-models,route-policy,response-quality,service-api-adapter,telemetry}.test.js
 BLOOD_BUYER_CLI=build/buyer-cli/dist/cli/index.js node --no-warnings tools/whole.mjs ../antseed-upstream
 ```
 
@@ -262,12 +262,20 @@ implementation when an input falls outside a supported case.
   markup and Unicode normalization. Later turns use the short prefix Antseed already parsed.
 - Blood converts text requests in all six directions between Chat Completions, Responses and
   Anthropic Messages. It encodes single-text replies after Antseed determines usage, errors and
-  finish reasons. Multimodal requests and complex tool definitions use the original adapter.
-- Blood reads complete SSE blocks, encodes text and supported reasoning and tool deltas, checks
-  partial tool arguments and removes adapter-generated thinking from history. Antseed handles
-  the initial feed, split UTF-8, incomplete blocks and the stream's state transitions.
-- The buyer writes outgoing HTTP messages directly into protocol frames. Upload chunks need
-  one body copy. Antseed still decodes incoming frames and handles the encrypted connection.
+  finish reasons. Chat Completions to Responses also supports image URLs, parallel function
+  calls and outputs, tool definitions and named JSON schemas. Antseed decides whether the
+  destination supports structured output. Other rich conversions use the original adapter.
+- Blood finds SSE boundaries, so the CLI can accumulate split events as bytes and decode
+  UTF-8 once a block closes. It checks common text, completion and error events, encodes
+  supported deltas, checks partial tool arguments and removes adapter-generated thinking.
+  Antseed handles the initial feed, invalid UTF-8, unfinished tails and ambiguous events.
+- The buyer collects uploads into one owned allocation. Blood reads routing estimates and
+  stream flags, writes outgoing HTTP frames and decodes complete HTTP responses and chunks.
+  Antseed handles partial or combined frames, other message types and encrypted connections.
+- The CLI passes response bytes directly to Node's HTTP writer. For CLI telemetry, Blood
+  locates usage objects in JSON and SSE, including a separate opening frame. Antseed still
+  interprets the reports and calculates costs. Missing or zero counts and unsupported event
+  layouts use the full response. The receipt and payment paths always use the original bytes.
 - Blood scores and sorts routes, checks automatic seller pools with more than two candidates
   and aggregates model capabilities. The CLI groups offers once, handles ties, rotation,
   free-only checks and rejection reasons, and makes the final seller choice. Signing and
@@ -288,6 +296,13 @@ time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 wit
 | Apply routing policy, 512 sellers | 200.92 | 62.21 |
 | Find a title instruction in 96 KB of context | 210.29 | 46.13 |
 | Build a ranked catalog, 24 models from 16 sellers | 724.54 | 350.71 |
+| Check a Chat text event | 0.832 | 0.196 |
+| Decode an HTTP response chunk, 64 KiB | 7.54 | 1.85 |
+| Collect a 100 KB request in two chunks | 4.67 | 1.84 |
+| Convert a fragmented 60 KB SSE event | 119.75 | 71.83 |
+| Chat to Responses, 100 KB inline image | 136.88 | 21.67 |
+| Chat to Responses, 65 pairs of tool calls and results | 143.13 | 89.21 |
+| Read telemetry from an opening frame and 1,000 deltas | 519.83 | 10.63 |
 
 ## Tests
 

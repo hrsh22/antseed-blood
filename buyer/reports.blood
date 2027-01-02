@@ -1,0 +1,98 @@
+/// packages/buyer-core/src/response-usage.ts, packages/api-adapter/src/utils.ts.
+/// Find the reports for the CLI's response telemetry. Antseed still reads
+/// every token count, folds estimates and final reports, and applies prices.
+/// Never pass this projection to the network, receipt or payment paths.
+namespace buyer
+
+priv fn report(mut p: std.json.Pull, nested: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    p.enter_object()?
+    let seen: u32 = 0
+    let direct: (u64, u64) = (0, 0)
+    let response: (u64, u64) = (0, 0)
+    let message: (u64, u64) = (0, 0)
+    let response_object = false
+    while p.next_field_key()? is .Some(k) {
+        let key = if std.json.key_eq(k, "usage") { 1u32 }
+            else if !nested && std.json.key_eq(k, "response") { 2u32 }
+            else if !nested && std.json.key_eq(k, "message") { 4u32 }
+            else { 0u32 }
+        if key == 0u32 { p.skip_value()?; continue }
+        if (seen & key) != 0u32 { fail UseJS {} }
+        seen = seen | key
+        // Arrays count as objects in extractUsage but not in isEstimatedUsage.
+        // Preserve the original reader for such ambiguous envelopes.
+        if p.peek_kind()? is .Array { fail UseJS {} }
+        if p.peek_kind()? is .Object {
+            if key == 1u32 {
+                let start = p.offset()
+                p.skip_value()?
+                direct = (start, p.offset())
+            } else if key == 2u32 {
+                response_object = true
+                response = report(mut p, true)?
+            } else { message = report(mut p, true)? }
+        } else { p.skip_value()? }
+    }
+    let (_, end) = direct
+    if end > 0 { direct } else if response_object { response } else { message }
+}
+
+priv fn project(mut out: std.bytes.Bytes, src: [u8], stream: bool) fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    let (start, end) = report(mut p, false)?
+    if !p.at_end() { fail UseJS {} }
+    if end == 0 { return }
+    if stream { out.push_str("data: ") }
+    out.push_str("{\"usage\":")
+    out.push_bytes(src[start..end])
+    out.push_byte('}')
+    if stream { out.push_str("\n\n") }
+}
+
+// A report must be the first data line of its event. A complete object
+// there cannot become a child by joining later lines. Elsewhere a line
+// can be nested in a multi-line payload, so defer to readStreamEvents.
+priv fn event_start(src: [u8], line: u64) -> bool {
+    if line == 0 { return true }
+    let before = src[0..line]
+    if std.bytes.ends_with(before, "\n\n") || std.bytes.ends_with(before, "\n\r\n") { return true }
+    let start = if std.bytes.rfind_byte(src[0..line - 1], '\n') is .Some(n) { n + 1 } else { 0 }
+    if !std.bytes.starts_with(src[start..line], "event:") { return false }
+    start == 0 || std.bytes.ends_with(src[0..start], "\n\n") || std.bytes.ends_with(src[0..start], "\n\r\n")
+}
+
+priv fn project_stream(mut out: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJS } {
+    // Scan contiguous bytes instead of dispatching on every delta. JSON
+    // keys can spell "usage" literally or with one or more Unicode escapes.
+    // Keep the two searches independent so neither rescans a long suffix.
+    let literal = std.bytes.find(src, 0, src.len, "\"usage\"")
+    let escaped = std.bytes.find(src, 0, src.len, "\\u")
+    while literal < src.len || escaped < src.len {
+        let hit = std.num.min(literal, escaped)
+        let start = if std.bytes.rfind_byte(src[0..hit], '\n') is .Some(n) { n + 1 } else { 0 }
+        let end = std.bytes.find_byte(src, hit, src.len, '\n')
+        if !std.bytes.starts_with(src[start..end], "data:") || !event_start(src, start) { fail UseJS {} }
+        project(mut out, src[start+5..end], true)?
+        if literal < end { literal = std.bytes.find(src, end, src.len, "\"usage\"") }
+        if escaped < end { escaped = std.bytes.find(src, end, src.len, "\\u") }
+    }
+}
+
+@export("antseed_reports")
+pub fn reports(src: [u8], prefix: [u8], dest: u64) -> bool needs { Output } {
+    let out = std.bytes.Bytes.new()
+    if prefix.len > 0 {
+        // The initial frame often contains the only input-token report.
+        // A split inside an event must be read from the joined bytes.
+        if !std.bytes.ends_with(prefix, "\n\n") && !std.bytes.ends_with(prefix, "\n\r\n") { return false }
+        project_stream(mut out, prefix) ?? return false
+        project_stream(mut out, src) ?? return false
+    } else {
+        let start = std.json.skip_ws(src, 0)
+        if start >= src.len { return false }
+        if src[start] == '{' { project(mut out, src, false) ?? return false }
+        else { project_stream(mut out, src) ?? return false }
+    }
+    if out.view_of().len == 0 { return false }
+    Output.send(dest, out.view_of())
+}

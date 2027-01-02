@@ -237,7 +237,20 @@ function catalog(source) {
   return "import { aggregateOffers } from './blood-catalog.mjs';\nimport { rankBuyerRoutes } from './blood-ranking.mjs';\n" + source;
 }
 
+function telemetry(source) {
+  source = replace(source, 'function computeResponseTelemetry(request, response, selectedPeer)',
+    'function computeResponseTelemetry(request, response, selectedPeer, prefix = null, fullBody = null)');
+  return "import { telemetryUsage } from './blood.mjs';\n" + replace(source, 'usageForBilling(request.body, response)',
+    'telemetryUsage(usageForBilling, request.body, response, prefix, fullBody)');
+}
+
 function proxy(source) {
+  // ServerResponse accepts Uint8Array. Completed adapter outputs and
+  // received packet bodies remain immutable while Node drains its writes.
+  source = replace(source, 'res.write(Buffer.from(bytes));', 'res.write(bytes);');
+  source = replace(source, 'res.end(Buffer.from(response.body));', 'res.end(response.body);');
+  source = replace(source, 'computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)',
+    'computeResponseTelemetry(requestForPeer, response, selectedPeer, started.body, fullBody)');
   source = "import { collectBody, routingHints } from './blood.mjs';\n" +
     replace(source, 'const body = Buffer.concat(chunks);', 'const body = collectBody(chunks);');
   source = replace(source, 'new Uint8Array(body)', 'body', 2);
@@ -287,7 +300,7 @@ try {
     mkdirSync(dirname(local), { recursive: true });
     symlinkSync(dep, local, 'dir');
   }
-  for (const [name, patch] of [['response-quality', quality], ['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
+  for (const [name, patch] of [['telemetry', telemetry], ['response-quality', quality], ['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
     const file = join(modules, name + '.js');
     writeFileSync(file, patch(read(file)));
     run(process.execPath, ['--check', file]);
