@@ -143,7 +143,7 @@ fn Gateway.take_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
     s.client.rx = std.bytes.Bytes.new()
     if s.handed {
         if g.read_key(mut s, mut asking) ?? false { return }
-        if g.read_console(mut s) ?? false { return }
+        if g.read_console(mut s, mut asking) ?? false { return }
         g.hand_over(mut s)
     } else { g.prepare(mut s, mut asking)? }
 }
@@ -440,7 +440,10 @@ fn Gateway.wake(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs {
     match s.stage {
         .Feed => g.fed(mut s) catch { e => g.trouble(mut s, "$e") }
         .Official => match g.official.state {
-            .Ready => g.connect(mut s),
+            .Ready => {
+                if s.req.method == "POST" && s.req.target.starts_with("/console/api/update/check") { g.manual_check = true }
+                g.connect(mut s)
+            }
             // It was just stopping, or it failed to start.
             .Off => if g.now >= s.due { g.no_official(mut s) } else if s.since == 0 {
                 s.since = g.now

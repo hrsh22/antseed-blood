@@ -5,8 +5,10 @@ namespace gateway.store
 @derive(Copy, Eq)
 pub enum Report { Usage, Requests }
 
-priv struct Audience {
-    keys: sqlite.Value,
+priv struct Viewer {
+    admin: bool,
+    member: str,
+    key: Option<str> = .None,
     touch: bool,
 }
 
@@ -27,9 +29,8 @@ fn filter_value(value: str) -> sqlite.Value {
     if value.is_empty() { .Null } else { sqlite.text(value) }
 }
 
-/// Only an explicit org admin or management token gets NULL (unrestricted).
-/// All other successful results are JSON arrays, including the empty set.
-priv fn Store.audience(mut s: Store, hash: str, bearer: bool, workspace: str, now: u64) -> Option<Audience> needs { sqlite.Native } fails { sqlite.Error } {
+/// Shared by reports and polls. Status never needs to enumerate a member's keys.
+priv fn Store.viewer(mut s: Store, hash: str, bearer: bool, now: u64) -> Option<Viewer> needs { sqlite.Native } fails { sqlite.Error } {
     let member = ""
     let admin = false
     let touch = false
@@ -55,30 +56,39 @@ priv fn Store.audience(mut s: Store, hash: str, bearer: bool, workspace: str, no
         touch = row.count(4) == .Some(1)
         if row.text(0) == .Some("key") {
             let .Some(id) = row.text(3) else { return .None }
-            let ids: Vec<str> = Vec.new()
-            ids.push(id)
-            return .Some(Audience { keys: sqlite.text(std.json.encode(ids)), touch })
+            return .Some(Viewer { admin: false, member: "", key: .Some(id), touch })
         }
         if row.text(0) != .Some("member") { return .None }
         member = row.text(1) ?? return .None
         admin = row.text(2) == .Some("owner") || row.text(2) == .Some("admin")
+    }
+    .Some(Viewer { admin, member, touch })
+}
+
+/// Only an explicit org admin or management token gets NULL (unrestricted).
+/// All other successful results are JSON arrays, including the empty set.
+priv fn Store.audience(mut s: Store, viewer: Viewer, workspace: str) -> Option<sqlite.Value> needs { sqlite.Native } fails { sqlite.Error } {
+    if viewer.key is .Some(id) {
+        let ids: Vec<str> = Vec.new()
+        ids.push(id.clone())
+        return .Some(sqlite.text(std.json.encode(ids)))
     }
     if !workspace.is_empty() {
         let sql = """
             SELECT 1 FROM workspaces w WHERE w.id=?1 AND w.deleted_at IS NULL AND
               (?2=1 OR EXISTS (SELECT 1 FROM workspace_members wm WHERE wm.workspace_id=w.id AND wm.member_id=?3))
             """
-        if s.db.first(sql, [sqlite.text(workspace), sqlite.int(if admin { 1 } else { 0 }), sqlite.text(member)])? is .None { return .None }
+        if s.db.first(sql, [sqlite.text(workspace), sqlite.int(if viewer.admin { 1 } else { 0 }), sqlite.text(viewer.member)])? is .None { return .None }
     }
-    if admin { return .Some(Audience { keys: .Null, touch }) }
+    if viewer.admin { return .Some(.Null) }
     let sql = """
         SELECT json_group_array(k.id) FROM api_keys k
         JOIN workspace_members wm ON wm.workspace_id=k.workspace_id
         JOIN workspaces w ON w.id=k.workspace_id AND w.deleted_at IS NULL
         WHERE wm.member_id=?1 AND (wm.role='admin' OR k.owner_member_id=wm.member_id)
         """
-    let .Some(keys) = s.db.first(sql, [sqlite.text(member)])? else { return .None }
-    .Some(Audience { keys: sqlite.text(keys.text(0) ?? return .None), touch })
+    let .Some(keys) = s.db.first(sql, [sqlite.text(viewer.member)])? else { return .None }
+    .Some(sqlite.text(keys.text(0) ?? return .None))
 }
 
 /// Expose equality constraints to SQLite instead of wrapping each in an
@@ -137,10 +147,27 @@ priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: Report, now: u6
 
 pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryParams, kind: Report, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let _ = s.db.run("BEGIN", [])?
-    let audience = s.audience(hash, bearer, param(q, "workspace"), now) catch { e => { s.db.rollback(); fail e } }
-    let .Some(Audience { keys, touch }) = audience else { s.db.rollback(); return .None }
+    let viewer = s.viewer(hash, bearer, now) catch { e => { s.db.rollback(); fail e } }
+    let .Some(who) = viewer else { s.db.rollback(); return .None }
+    let audience = s.audience(who, param(q, "workspace")) catch { e => { s.db.rollback(); fail e } }
+    let .Some(keys) = audience else { s.db.rollback(); return .None }
     let body = s.report(q, kind, now, move keys) catch { e => { s.db.rollback(); fail e } }
-    if body is .None || !touch { s.db.rollback(); return body }
+    if body is .None || !who.touch { s.db.rollback(); return body }
+    s.touch_console(hash, bearer, now)?
+    body
+}
+
+/// None sends invalid or unsupported credentials to Antseed for its normal
+/// error or session cleanup. End the snapshot before contacting the buyer.
+pub fn Store.console_admin(mut s: Store, hash: str, bearer: bool, now: u64) -> Option<bool> needs { sqlite.Native } fails { sqlite.Error } {
+    let _ = s.db.run("BEGIN", [])?
+    let viewer = s.viewer(hash, bearer, now) catch { e => { s.db.rollback(); fail e } }
+    let .Some(who) = viewer else { s.db.rollback(); return .None }
+    if who.touch { s.touch_console(hash, bearer, now)? } else { s.db.rollback() }
+    .Some(who.admin)
+}
+
+priv fn Store.touch_console(mut s: Store, hash: str, bearer: bool, now: u64) needs { sqlite.Native } fails { sqlite.Error } {
     // Match the minute touch interval without taking a write lock for every poll.
     let sql = if bearer {
         "UPDATE admin_tokens SET last_used_at=?2 WHERE token_hash=?1 AND (last_used_at IS NULL OR last_used_at<=?2-60000)"
@@ -149,5 +176,16 @@ pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryPara
     }
     let _ = s.db.run(sql, [sqlite.text(hash), sqlite.int(now)]) catch { e => { s.db.rollback(); fail e } }
     s.db.commit() catch { e => { s.db.rollback(); fail e } }
-    body
 }
+
+/// services/branding.ts. Read the current setting even immediately after a
+/// rename. Only the three public fields of the pinned schema are exposed.
+pub fn Store.branding(mut s: Store) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT value FROM settings WHERE key='branding'", [])?
+    let .Some(value) = row else { return .Some(std.json.encode(Branding {})) }
+    let branding = std.json.decode<Branding>(value.text(0) ?? return .None) ?? return .None
+    .Some(std.json.encode(branding))
+}
+
+@derive(std.Json)
+priv struct Branding { name: Option<str> = .None, logo: Option<str> = .None, logoDark: Option<str> = .None }

@@ -16,6 +16,8 @@ pub linear struct Gateway {
     signals: std.sys.SignalWatcher,
     buyer: gateway.child.Buyer,
     official: gateway.child.Official,
+    installation: Option<Installation>,
+    manual_check: bool = false,
     feed: gateway.feed.Feed,
     policies: gateway.feed.Policies,
     holds: gateway.budget.Holds,
@@ -58,6 +60,8 @@ enum Stage {
     Probe,
     /// Waiting for the buyer's wallet snapshot or retail prices.
     KeyRead,
+    /// Waiting for live buyer counters for the console.
+    Status,
     /// A model list can join an identical lookup until the buyer answers.
     List, Publish,
     /// Waiting for Antseed's own gateway to start.
@@ -197,6 +201,7 @@ enum What {
     /// For the client with this token.
     FreeOnly { client: u64 },
     Wallet { client: u64 },
+    Status { client: u64, hash: str, bearer: bool },
     KeyRead { client: u64, summary: Option<gateway.store.Summary> },
 }
 
@@ -250,8 +255,9 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
     let now = std.sys.Clock.now() / 1_000_000
     let buyer = gateway.child.Buyer.new(config, found_buyer, now)
     let limit = std.os.nofile_soft_limit()
+    let installation = installation(config)
     let g = Gateway {
-        config, secret, store, poll, listener, listens: false, signals, buyer, official: gateway.child.Official.new(),
+        installation, config, secret, store, poll, listener, listens: false, signals, buyer, official: gateway.child.Official.new(),
         feed: gateway.feed.Feed.new(), policies: gateway.feed.Policies.new(), holds: gateway.budget.Holds.new(), shelf: gateway.keep.Shelf.new(),
         now, wall: 0, next_token: SIGNALS, room: std.num.max(16, (std.num.min(limit, 20_000) - std.num.min(limit, 64)) / 2), opens_at: now + 60_000,
         rounds: 0, hurry: false, spend_at: now, policy_at: now, knock_at: now + 5_000, ready_at: now, chores_at: now, daily_at: now, stopping_at: .None, last_round: .None,
@@ -469,6 +475,16 @@ fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Ask
                 g.credited(mut sessions[i], address)
             }
         }
+        .Status { client, hash, bearer } => {
+            for i in 0..sessions.len_linear() {
+                if sessions[i].client.token != client || sessions[i].stage != .Status { continue }
+                let reply = g.status_body(hash, bearer, call) ?? .None
+                if reply is .Some(body) { g.console_reply(mut sessions[i], body) }
+                else { g.hand_over(mut sessions[i]) }
+                g.settle(mut sessions[i])
+                break
+            }
+        }
         .KeyRead { client, summary } => {
             for i in 0..sessions.len_linear() {
                 if sessions[i].client.token != client || sessions[i].stage != .KeyRead { continue }
@@ -530,7 +546,7 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
     g.hurry = hurry
     let port = g.config.buyer_port
     if g.stopping_at is .None { g.buyer.tick(g.config, g.now) }
-    if g.official.tick(handed, g.now) { g.config.note_buyer_port() }
+    if g.official.tick(handed, g.now) { g.manual_check = false; g.config.note_buyer_port() }
 
     if g.now >= g.spend_at && !is_asked(asking, is_spend) {
         // While Antseed's own gateway runs, it records the payments, and two would get in each other's way.

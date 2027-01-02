@@ -6,10 +6,11 @@
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
 //   Use "uploads" as the last argument to check memory with a slow buyer.
 //   Use "reports" to measure console reads on a large, shared request log.
+//   Use "idle" to leave the signed-in console open in Chrome for 15 minutes.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -171,6 +172,15 @@ class Buyer {
   handle(req, res) {
     const url = new URL(req.url, 'http://buyer');
     if (url.pathname === '/retail') return json(res, 200, retail);
+    if (url.pathname.startsWith('/-/package/')) {
+      this.checks = (this.checks ?? 0) + 1;
+      return json(res, this.registryCode ?? 200, { latest: '0.2.1' });
+    }
+    if (url.pathname === '/_antseed/status') {
+      this.onStatus?.();
+      if (req.headers['x-antseed-gateway-auth'] !== this.secret() || req.headers.authorization || req.headers.cookie) return res.writeHead(401).end();
+      return json(res, this.statusCode ?? 200, { peerCount: this.peers ?? 7, dhtNodeCount: 23, uptimeMs: 123456, private: 'not for the console' });
+    }
     if (url.pathname === '/_antseed/key-wallet' || url.pathname === '/_antseed/key-prices') {
       if (req.headers['x-antseed-gateway-auth'] !== this.secret() || req.headers.authorization || req.headers.cookie) return res.writeHead(401).end();
       this.keyReads.push(req.url);
@@ -283,8 +293,7 @@ const load = (path) => import(pathToFileURL(join(upstream, path)).href);
 const { GatewayStore } = await load('apps/cli/dist/gateway/store.js');
 const cli = join(upstream, 'apps/cli/dist/cli/index.js');
 const official = join(root, 'antseed');
-writeFileSync(official, `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`);
-chmodSync(official, 0o755);
+symlinkSync(cli, official);
 
 const none = { daily: null, weekly: null, monthly: null, total: null };
 const keys = {};
@@ -419,12 +428,28 @@ class Side {
   async launch() {
     const shared = ['--data-dir', this.dir, '--config', join(this.dir, 'config.json')];
     const options = ['--no-buyer', '--port', String(this.port), '--buyer-port', String(this.buyer.port)];
+    if (this.group === 'consoleRefresh') {
+      writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.1.293', checkedAt: 1 }));
+    }
+    if (this.group === 'consoleIdle') {
+      writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.1.294', checkedAt: reportTo - 60_000 }));
+      writeFileSync(join(this.dir, 'config.json'), JSON.stringify({ payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } } }));
+    }
+    if (this.group === 'consolePolls') {
+      options.push('--public-url', 'http://Company.example:80/', '--x402-facilitator', 'OFF');
+      writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.2.0-rc.1+build', checkedAt: reportTo - 60_000 }));
+    } else if (this.group.startsWith('console')) options.push('--public-url', 'http://localhost:' + this.port);
     const [command, args] = this.name === 'official'
       ? [process.execPath, [cli, ...shared, 'gateway', 'start', ...options]]
       : [resolve(this.binary ?? program), [...shared, ...options, '--antseed', official]];
     const env = { ...process.env, HOME: this.home, ANTSEED_TELEMETRY_DISABLED: '1', ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', NO_UPDATE_NOTIFIER: '1', DO_NOT_TRACK: '1' };
     env.ANTSEED_COMPARABLE_PRICES_URL = `http://127.0.0.1:${this.buyer.port}/retail`;
     env.ANTSEED_X402_FACILITATOR_URL = 'network';
+    env.ANTSEED_NPM_REGISTRY = `http://127.0.0.1:${this.buyer.port}`;
+    if (['consoleIdle', 'consolePolls', 'consoleRefresh'].includes(this.group)) {
+      Object.assign(env, { CI: '0', NO_UPDATE_NOTIFIER: 'false', ANTSEED_NO_UPDATE_CHECK: '0',
+        ANTSEED_UPDATER_REQUEST: join(this.dir, 'request'), ANTSEED_UPDATER_STATUS: join(this.dir, 'status') });
+    }
     this.child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     children.push(this.child);
     const log = createWriteStream(this.log, { flags: 'a' });
@@ -458,6 +483,12 @@ class Side {
 const chat = (body, extra = {}) => ({ headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(body) });
 const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
+
+if (only === 'idle') {
+  const { measureIdle } = await import('./console-idle.mjs');
+  await measureIdle({ Side, auth });
+  process.exit(0);
+}
 
 if (only === 'reports') {
   const { measureReports } = await import('./report-bench.mjs');
@@ -556,6 +587,17 @@ const numbered = { get key() { return keys.open.secret; }, ...chat({ ...ask, str
 const consoleRead = (path, headers = auth.owner) => one({ method: 'GET', path: '/console/api/' + path, headers });
 const stats = 'usage?to=' + reportTo;
 const groups = { consoleReads: {
+  'console status owner': consoleRead('status'),
+  'console status read-only token': consoleRead('status', auth.token),
+  'console status hides host for a workspace admin': consoleRead('status', auth.teamAdmin),
+  'console status hides host for a key': consoleRead('status', auth.report),
+  'console status with an unavailable buyer': async side => {
+    side.buyer.statusCode = 503;
+    try { return await consoleRead('status')(side); } finally { delete side.buyer.statusCode; }
+  },
+  'console branding before login': consoleRead('branding', {}),
+  'console update owner': consoleRead('update'),
+  'console update management token': consoleRead('update', auth.cli),
   'console default 30 days': async side => {
     const result = await consoleRead('usage?groupBy=day')(side);
     const { from, to, ...rest } = JSON.parse(result.body);
@@ -624,7 +666,112 @@ const groups = { consoleReads: {
     assert.deepEqual(JSON.parse(changed.body).requests, []);
     return changed;
   },
+}, consolePolls: {
+  'console public URL, live counters and disabled top-ups': async side => {
+    const initial = await consoleRead('status')(side);
+    assert.equal(JSON.parse(initial.body).buyer.peers, 7);
+    side.buyer.peers = 12;
+    const changed = await consoleRead('status')(side);
+    const { buyer, exposure, x402 } = JSON.parse(changed.body);
+    assert.equal(buyer.peers, 12);
+    assert.equal(buyer.private, undefined);
+    assert.equal(exposure.mode, 'public');
+    assert.equal(x402, false);
+    return { ...changed, initial };
+  },
+  'console role revoked while the buyer answers': async side => {
+    const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
+    const role = db.prepare('UPDATE members SET org_role=? WHERE id=?');
+    const owner = keys.team.key.ownerMemberId;
+    try {
+      side.buyer.onStatus = () => role.run('member', owner);
+      const reply = await consoleRead('status')(side);
+      assert.equal(JSON.parse(reply.body).exposure.listenHost, null);
+      return reply;
+    } finally {
+      delete side.buyer.onStatus;
+      role.run('owner', owner);
+      db.close();
+    }
+  },
+  'console fresh installer release without a registry call': async side => {
+    const reply = await consoleRead('update')(side);
+    const info = JSON.parse(reply.body);
+    assert.equal(info.available, true);
+    assert.equal(info.checksDisabled, false);
+    assert.equal(info.apply, 'console');
+    assert.equal(side.buyer.checks ?? 0, 0);
+    return reply;
+  },
+  'console installer download visible without a helper': async side => {
+    const path = join(side.dir, 'status');
+    writeFileSync(path, JSON.stringify({ state: 'ready', action: 'download', from: '0.1.294', to: '0.2.0',
+      startedAt: reportTo - 200, finishedAt: reportTo - 100, private: 'not for the console' }));
+    try {
+      const reply = await consoleRead('update')(side);
+      const info = JSON.parse(reply.body);
+      assert.equal(info.downloaded, '0.2.0');
+      assert.equal(info.progress.private, undefined);
+      return reply;
+    } finally { rmSync(path); }
+  },
+}, consoleRefresh: {
+  'console stale result starts a real check against the local registry': async side => {
+    const read = consoleRead('update');
+    await read(side);
+    const refreshed = await until(async () => {
+      const reply = await read(side);
+      const { checkedAt, ...info } = JSON.parse(reply.body);
+      if (checkedAt > 1 && info.latest === '0.2.1') return { ...reply, body: info };
+    }, 5_000, 'a new registry result');
+    assert.ok(side.buyer.checks > 0);
+    if (side.name === 'blood') assert.match(readFileSync(side.log, 'utf8'), /helper started/);
+    return refreshed;
+  },
+  'console running installer keeps its phase': async side => {
+    const path = join(side.dir, 'status');
+    writeFileSync(path, JSON.stringify({ state: 'running', action: 'download', startedAt: reportTo - 1_000, phase: 'downloading' }));
+    try {
+      const reply = await consoleRead('update')(side);
+      const { checkedAt, ...info } = JSON.parse(reply.body);
+      assert.equal(info.progress.phase, 'downloading');
+      // When this case is run on its own the first registry check can still be in flight.
+      return { ...reply, body: info.progress };
+    } finally { rmSync(path); }
+  },
+}, consoleChanges: {
+  'console branding changes without waiting': async side => {
+    const change = async name => {
+      const logo = 'data:image/svg+xml;base64,' + Buffer.from('<svg></svg>').toString('base64');
+      const saved = await send(side.port, { method: 'PUT', path: '/console/api/settings/branding',
+        headers: { ...auth.owner, 'x-antseed-console': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({ name, logo: name ? logo : null }) });
+      assert.equal(saved.status, 200, saved.body);
+      const read = await consoleRead('branding', {})(side);
+      assert.equal(read.body, saved.body);
+      return read;
+    };
+    const first = await change('Sample "α"');
+    return { ...await change(null), first };
+  },
+  'console manual check keeps the official registry error': async side => {
+    side.buyer.registryCode = 503;
+    const checked = await send(side.port, { method: 'POST', path: '/console/api/update/check',
+      headers: { ...auth.owner, 'x-antseed-console': '1', 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(checked.status, 200, checked.body);
+    const read = await consoleRead('update')(side);
+    assert.equal(read.body, checked.body);
+    const { checkedAt, ...info } = JSON.parse(read.body);
+    assert.ok(checkedAt > 0 && info.checkError.includes('503'));
+    return { ...read, body: info };
+  },
 }, consoleFallback: {
+  'unsigned status': consoleRead('status', {}),
+  'unsigned update': consoleRead('update', {}),
+  'forbidden update for key': consoleRead('update', auth.report),
+  'forbidden update for workspace admin': consoleRead('update', auth.teamAdmin),
+  'revoked token owner on update': consoleRead('update', auth.unprivileged),
+  'bad bearer overrides status cookie': consoleRead('status', { ...auth.owner, authorization: 'Bearer invalid' }),
   'unauthenticated': consoleRead('requests', {}),
   'expired key cookie': consoleRead(stats, auth.expired),
   'revoked key cookie': consoleRead('requests', auth.revoked),
@@ -928,10 +1075,10 @@ async function runGroup(group, cases, names) {
     ].some(Boolean);
     if (group.startsWith('console')) {
       for (const answer of answers) {
-        const expected = group === 'consoleReads' ? 200 : name === 'forbidden workspace' ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
+        const expected = group !== 'consoleFallback' ? 200 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
         assert.equal(answer.status, expected, name + ' ' + (answer.thrown ?? ''));
       }
-      if (group === 'consoleReads') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
+      if (group === 'consoleReads' || group === 'consolePolls') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
     }
     if (group === 'keyReads') {
       const [official, blood] = sides;

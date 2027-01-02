@@ -10,7 +10,7 @@
 //   COMPARE_REPORT_HELPER=1 repeats the console polls through the helper.
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -53,7 +53,9 @@ const freePort = () => new Promise((done) => {
 
 const offline = join(root, 'offline.sb');
 writeFileSync(offline, '(version 1)\n(allow default)\n(deny network-outbound)\n(allow network-outbound (remote ip "localhost:*"))\n');
-const node = process.platform === 'darwin' ? ['/usr/bin/sandbox-exec', '-f', offline, process.execPath] : [process.execPath];
+// Sandbox the whole process tree so --antseed can point at the real CLI.
+const sandbox = process.platform === 'darwin' ? ['/usr/bin/sandbox-exec', '-f', offline] : [];
+const node = [...sandbox, process.execPath];
 
 mkdirSync(join(root, 'seller'));
 const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream],
@@ -73,9 +75,6 @@ writeFileSync(config, JSON.stringify({
   network: { noOfficialBootstrap: true, bootstrapNodes: [`127.0.0.1:${dhtPort}`], bindHost: '127.0.0.1', natTraversal: false, allowPrivateIPs: true, dhtPort: 0, signalingPort: 0 },
   payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } },
 }));
-const antseed = join(root, 'antseed');
-writeFileSync(antseed, `#!/bin/sh\nexec ${[...node, cli].map((part) => `"${part}"`).join(' ')} "$@"\n`);
-chmodSync(antseed, 0o755);
 
 const { GatewayStore } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/gateway/store.js')).href);
 const store = new GatewayStore(data);
@@ -83,8 +82,10 @@ const noCaps = { daily: null, weekly: null, monthly: null, total: null };
 const { secret: open, key: openKey } = store.createKey({ label: 'open', limits: noCaps, expiresAt: null });
 const capped = store.createKey({ label: 'capped', limits: { ...noCaps, daily: 90_000_000 }, expiresAt: null }).secret;
 const { AuthDb } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/gateway/auth/db.js')).href);
-const cookie = 'antseed_console=' + new AuthDb(store.database, Date.now).createSession(
-  { kind: 'key', keyId: openKey.id }, { userAgent: null, ip: null });
+const auth = new AuthDb(store.database, Date.now);
+const session = who => 'antseed_console=' + auth.createSession(who, { userAgent: null, ip: null });
+const cookie = session({ kind: 'key', keyId: openKey.id });
+const ownerCookie = session({ kind: 'member', memberId: store.createOwner({ label: 'Test owner', email: null }).id });
 store.close();
 
 // --- this gateway ---
@@ -95,7 +96,8 @@ const retail = http.createServer((_req, res) => {
 await new Promise(done => retail.listen(0, '127.0.0.1', done));
 const port = await freePort();
 const log = openSync(logFile, 'a');
-const gateway = spawn(resolve(program), ['--data-dir', data, '--config', config, '--antseed', antseed, '--port', String(port), '--buyer-port', String(await freePort())], {
+const binary = [...sandbox, resolve(program)];
+const gateway = spawn(binary[0], [...binary.slice(1), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(await freePort())], {
   env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
     ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
   stdio: ['ignore', log, log],
@@ -152,6 +154,17 @@ a = await ask({ key: capped, body: chat('with a cap') });
 check('a key with a spending cap', a.status === 200, a);
 a = await ask({ method: 'GET', path: '/v1/models' });
 check('the list of models', a.status === 200, a);
+const [status, branding, update] = await Promise.all([
+  ask({ method: 'GET', path: '/console/api/status', headers: { cookie } }),
+  ask({ method: 'GET', path: '/console/api/branding', headers: {} }),
+  ask({ method: 'GET', path: '/console/api/update', headers: { cookie: ownerCookie } }),
+]);
+const live = status.status === 200 && JSON.parse(status.answer);
+check('real buyer is reachable without disclosing the bind address to a key',
+  live?.buyer?.reachable && live.buyer.uptimeMs > 0 && live.exposure.listenHost === null, status);
+check('public branding and owner update information', branding.status === 200 && update.status === 200 &&
+  JSON.parse(update.answer).checksDisabled === true, { branding, update });
+check('all three console polls leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
 a = await ask({ method: 'GET', path: '/v1/key?fresh=1' });
 const info = a.status === 200 && JSON.parse(a.answer).data;
 check('key status includes usage from this key only', info?.label === 'open' && info.usage.requests === 2 && info.buyer_address, a);

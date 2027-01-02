@@ -31,6 +31,12 @@ that option in `NODE_OPTIONS`.
 
 On Linux, Antseed's gateway needs less than this table shows. We haven't compared the two there yet.
 
+With the signed-in overview open in Chrome for 15 minutes, the Blood gateway and its helper
+finished at 167.4 MiB before moving the console polls and 6.9 MiB afterward. The helper exited
+after two minutes and stayed down. Both local runs made 31 status reads, four branding reads
+and two update reads. This counts resident memory for the two gateway processes only. The buyer
+and browser are separate, and any other work for the helper can keep it running.
+
 ## Try it
 
 You need Antseed 0.1.294 (`npm install -g @antseed/cli@0.1.294`) and a gateway key made with it. To build,
@@ -58,6 +64,7 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Keys, routing rules, presets, spending caps, the log | This gateway |
 | `GET /v1/key`, `GET /v1/key/savings` | This gateway with the local buyer extension, otherwise Antseed's gateway |
 | Console usage reports and request history | This gateway for supported reads with a valid session or management token |
+| Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
 | Finding sellers, choosing one, paying | Antseed's buyer, always |
 
@@ -65,6 +72,26 @@ While Antseed's gateway runs, its memory counts too. The timer starts when its l
 Only requests that reach the helper reset it. The next visit after shutdown can take a few extra seconds.
 It stays up while alerts are enabled or a top-up is pending. With an OpenTelemetry endpoint set, it
 answers every request.
+
+### Leaving the console open
+
+The console asks for status every 30 seconds. Blood answers that poll, the five-minute branding
+poll and the usual ten-minute update poll without extending the helper's idle timer. The first
+page load still uses Antseed for the UI, sign-in and other API calls.
+
+- `GET /console/api/status` asks the buyer for live counts and reports the gateway's spend feed,
+  top-up setting and network exposure. It uses the gateway's actual listening address. Only
+  organization admins and management tokens see that address and the detailed reasons.
+- `GET /console/api/branding` reads the public name and logos directly from the database, including
+  on the sign-in page. Saving changes still goes through Antseed.
+- `GET /console/api/update` requires an organization admin or a management token. Blood reads the
+  installed CLI version, Antseed's existing update result and completed installer records. When a
+  registry check is due, Antseed runs it. Antseed also handles active installations, manual checks
+  and any errors held in the running helper. Blood never downloads or installs an update.
+
+For status and updates, point `--antseed` at the 0.1.294 CLI executable or its symlink. A shell
+wrapper that hides the package, an unrecognized installation or settings only the CLI can resolve
+from an environment file can send these reads to Antseed.
 
 ### Console reports
 
@@ -156,6 +183,16 @@ buyer, the log and the recorded payments. The buyer is a fake one, so nothing is
 `~/.antseed` is never touched. The optional `uploads` check delays all replies and checks the bytes
 received by the buyer and the memory held by the gateway. The Node checks need Node 24, pnpm, and a
 built copy of Antseed next to this folder.
+
+The optional `idle` test opens the real console in headless Chrome with a disposable owner session,
+a local test buyer and a local registry. It samples gateway and helper memory for 15 minutes, checks
+that all three routes keep answering, and verifies the helper exits once and stays down. It needs
+Chrome and Playwright Core. To keep that dependency in the build directory, run
+
+```sh
+npm install --prefix build/console-test --no-save playwright-core
+NODE_PATH="$PWD/build/console-test/node_modules" node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway idle
+```
 
 The optional `reports` benchmark uses disposable database copies. It checks responses against
 Antseed and reports median and p90 loopback times in milliseconds, alongside plain SQLite reads.

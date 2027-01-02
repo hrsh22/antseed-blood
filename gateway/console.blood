@@ -1,4 +1,4 @@
-/// Two read-only console API routes. Antseed still issues sessions, checks
+/// Read-only console API routes. Antseed still issues sessions, checks
 /// passkeys, handles sign-in and answers every refusal or unsupported query.
 namespace gateway.server
 
@@ -14,27 +14,46 @@ priv fn console_cookie(headers: Vec<gateway.http1.Header>) -> str {
     ""
 }
 
-fn Gateway.read_console(mut g: Gateway, mut s: Session) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
     if !g.config.console || !s.route.prefix.is_empty() || s.req.method != "GET" || !s.body.is_empty() { return false }
     let target = s.req.target.clone()
     let end = target.find("?") ?? target.len
     let path = target[0..end].clone()
-    if path != "/console/api/usage" && path != "/console/api/requests" { return false }
+    let report = path == "/console/api/usage" || path == "/console/api/requests"
+    let branding = path == "/console/api/branding"
+    if !report && !branding && path != "/console/api/status" && path != "/console/api/update" { return false }
     if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
     let auth = gateway.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
     let secret = if bearer { gateway.models.trim(auth[7..auth.len]) } else { console_cookie(s.req.headers) }
+    if branding && secret.is_empty() && !bearer {
+        let .Some(body) = g.store.branding()? else { return false }
+        g.console_reply(mut s, body)
+        return true
+    }
     if secret.is_empty() || (bearer && !secret.starts_with("antseed_admin_")) { return false }
     let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
+    if !report {
+        let .Some(admin) = g.store.console_admin(hash, bearer, g.wall)? else { return false }
+        if path == "/console/api/status" { return g.read_status(mut s, mut asking, move hash, bearer) }
+        let result: Option<str> = if branding { g.store.branding()? } else if admin { g.update_info() } else { .None }
+        let .Some(body) = result else { return false }
+        g.console_reply(mut s, body)
+        return true
+    }
     let query = if end < target.len { target[end..target.len].clone() } else { "" }
     let params = std.url.QueryParams.parse(query) ?? return false
     let kind: gateway.store.Report = if path == "/console/api/usage" { .Usage } else { .Requests }
     let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall)? else { return false }
+    g.console_reply(mut s, body)
+    true
+}
+
+fn Gateway.console_reply(mut g: Gateway, mut s: Session, body: str) needs { gateway.Os } {
     s.handed = false
     g.answer(mut s, 200u16, [
         header("cache-control", "no-store"), header("x-content-type-options", "nosniff"),
         header("referrer-policy", "no-referrer"), header("x-frame-options", "DENY"),
         header("content-security-policy", CONSOLE_CSP),
     ], std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
-    true
 }

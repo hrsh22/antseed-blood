@@ -1,0 +1,144 @@
+/// console-api/handlers/status.ts and exposure.ts. The buyer's reply can
+/// contain private fields. Only read the three counters used by the console.
+namespace gateway.server
+
+@derive(Copy, std.Json)
+priv struct BuyerStatus {
+    reachable: bool = false,
+    peers: u64 = 0,
+    dhtNodes: u64 = 0,
+    uptimeMs: Option<u64> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct Counters { peerCount: Option<u64>, dhtNodeCount: Option<u64>, uptimeMs: Option<u64> }
+
+priv fn buyer_status(ok: bool, src: [u8]) -> BuyerStatus {
+    if !ok { return BuyerStatus {} }
+    let fields = std.json.decode_bytes<Counters>(src) ?? return BuyerStatus {}
+    BuyerStatus { reachable: true, peers: fields.peerCount ?? 0, dhtNodes: fields.dhtNodeCount ?? 0, uptimeMs: fields.uptimeMs }
+}
+
+@derive(std.Json)
+priv struct Exposure {
+    mode: str,
+    publicUrl: Option<str>,
+    listenHost: Option<str>,
+    reachableFromInternet: Option<bool>,
+    personalComputer: bool,
+    reasons: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Status {
+    version: str, publicUrl: str, buyer: BuyerStatus, spendFeed: str, x402: bool, exposure: Exposure,
+}
+
+@derive(Copy, Eq)
+priv enum Scope { Local, Private, Any, Public }
+
+priv fn scope(host: str) -> Scope {
+    if host == "localhost" || host.ends_with(".localhost") || host == "[::1]" { return .Local }
+    if host.starts_with("[") {
+        if host.starts_with("[fc") || host.starts_with("[fd") || host.starts_with("[fe8") || host.starts_with("[fe9") || host.starts_with("[fea") || host.starts_with("[feb") { return .Private }
+        return .Public
+    }
+    let address = try { Option.Some(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => Option<std.sys.Ipv4Addr>.None }
+    if address is .Some(ip) {
+        let bytes = ip.octets()
+        let a = bytes[0].to_u64()
+        let b = bytes[1].to_u64()
+        if a == 127 { return .Local }
+        if a == 0 { return .Any }
+        if a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) { return .Private }
+        return .Public
+    }
+    if !host.contains(".") || host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".internal") || host.ends_with(".home.arpa") || host.ends_with(".localdomain") { .Private } else { .Public }
+}
+
+fn personal_computer() -> bool needs { gateway.Os } {
+    if std.os.macos() { return true }
+    for path in ["/run/systemd/system", "/.dockerenv", "/run/.containerenv"] {
+        if std.sys.Fs.exists(path) ?? false { return false }
+    }
+    std.sys.Env.var_non_empty("INVOCATION_ID") is .None && std.sys.Env.var_non_empty("KUBERNETES_SERVICE_HOST") is .None
+}
+
+/// Use the externally listening gateway's bind address, not the helper's private socket.
+priv fn exposure(url: std.url.Url, host: str, personal: bool, admin: bool) -> Exposure {
+    let origin = url.origin()
+    let reasons: Vec<str> = Vec.new()
+    let mode = "public"
+    let reachable = Option.Some(true)
+    let public_url = Option.Some(origin.clone())
+    match scope(url.host) {
+        .Local => {
+            public_url = .None
+            reasons.push("The public URL $origin points at this computer.")
+            mode = "lan"
+            match scope(host) {
+                .Local => {
+                    mode = "local"
+                    reachable = .Some(false)
+                    reasons.push("The gateway listens on $host, so only this computer can reach it.")
+                }
+                .Any => {
+                    reachable = .None
+                    reasons.push("The gateway listens on every network interface: other machines on your network can reach it over plain HTTP.")
+                }
+                .Private => {
+                    reachable = .Some(false)
+                    reasons.push("The gateway listens on the private address $host: only your network can reach it.")
+                }
+                .Public => reasons.push("The gateway listens on the public address $host over plain HTTP: API keys cross the internet unencrypted."),
+            }
+            if mode == "lan" { reasons.push("No public URL is set (--public-url, a domain or a tunnel).") }
+        }
+        .Private => {
+            mode = "lan"
+            reachable = .Some(false)
+            reasons.push("The console is served at $origin, a private-network address.")
+        }
+        _ => {
+            reasons.push("The console is served at $origin.")
+            if url.scheme == "http" { reasons.push("The public URL is plain HTTP: API keys cross the network unencrypted.") }
+        }
+    }
+    if personal {
+        let place = if std.os.macos() { "macOS" } else { "a machine without a service manager" }
+        reasons.push("It runs on $place: keys work only while this computer is on, awake and online.")
+    }
+    Exposure {
+        mode, publicUrl: public_url, listenHost: if admin { .Some(host.clone()) } else { .None },
+        reachableFromInternet: reachable, personalComputer: personal, reasons: if admin { reasons } else { Vec.new() },
+    }
+}
+
+fn Gateway.read_status(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, move hash: str, bearer: bool) -> bool needs { gateway.Os } {
+    if g.installation is .None || g.config.topups is .None { return false }
+    s.handed = false
+    s.stage = .Status
+    g.ask(mut asking, .Status { client: s.client.token, hash, bearer }, gateway.call.Question {
+        port: g.config.buyer_port, path: "/_antseed/status", headers: [g.pass()], wait: 2_000,
+    })
+    true
+}
+
+/// Role changes can happen while the buyer is answering. Like gatewayExposure,
+/// check the live role at disclosure time. Never hold a DB lock over I/O.
+fn Gateway.status_body(mut g: Gateway, hash: str, bearer: bool, call: gateway.call.Call) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some(cli) = g.installation else { return .None }
+    let .Some(x402) = g.config.topups else { return .None }
+    let url = std.url.parse(gateway.models.trim(g.config.public_url)) ?? return .None
+    if (url.scheme != "http" && url.scheme != "https") || url.path != "/" { return .None }
+    let .Some(admin) = g.store.console_admin(hash, bearer, g.wall)? else { return .None }
+    let details = exposure(url, g.config.host.text(), cli.personal, admin)
+    let ok = call.progress == .Done && call.status >= 200u16 && call.status < 300u16
+    let feed = match g.feed.state {
+        .Reporting => "reporting", .Unsupported => "unsupported", .Unauthorized => "unauthorized", .Unreachable => "unreachable",
+    }
+    .Some(std.json.encode(Status {
+        version: cli.version.clone(), publicUrl: url.origin(), buyer: buyer_status(ok, call.body.view_of()),
+        spendFeed: feed, x402, exposure: details,
+    }))
+}

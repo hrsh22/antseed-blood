@@ -1,0 +1,166 @@
+/// gateway/updates.ts, update/install-method.ts and update/version.ts.
+/// The CLI owns registry traffic, active updates and installs. Read its
+/// own last successful check directly when info() has no work to start.
+namespace gateway.server
+
+struct Installation { version: str, personal: bool, method: Option<Method> }
+priv struct Method { kind: str, command: str, note: str, updater: bool = false }
+
+@derive(std.Json)
+priv struct PackageInfo { name: str, version: str }
+
+fn installation(c: gateway.config.Config) -> Option<Installation> needs { gateway.Os, std.os.Libc } {
+    if !c.console { return .None }
+    let file = if c.antseed.contains("/") { c.antseed.clone() } else { std.sys.which(c.antseed, .AllowScripts) ?? return .None }
+    let script = std.sys.Fs.resolve(file) ?? return .None
+    let suffix = "/dist/cli/index.js"
+    if !script.ends_with(suffix) { return .None }
+    let dir = script[0..script.len - suffix.len]
+    let pkg = std.sys.Fs.read_text("$dir/package.json") ?? return .None
+    let info = std.json.decode<PackageInfo>(pkg) ?? return .None
+    if info.name != "@antseed/cli" || info.version != "0.1.294" { return .None }
+    .Some(Installation { version: info.version, personal: personal_computer(), method: install_method(script) })
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    gateway.models.trim(std.sys.Env.var(name) ?? "")
+}
+
+priv fn install_method(script: str) -> Option<Method> needs { gateway.Os, std.os.Libc } {
+    // Dotenv files may provide installer or update settings unknown to Blood.
+    if !env_text("ANTSEED_ENV_FILE").is_empty() || (std.sys.Fs.exists(".env.local") ?? true) || (std.sys.Fs.exists(".env") ?? true) { return .None }
+    if !env_text("ANTSEED_UPDATER_REQUEST").is_empty() {
+        if env_text("ANTSEED_UPDATER_KIND") == "desktop" { return .None }
+        return .Some(Method { kind: "installer", command: "antseed update", updater: !env_text("ANTSEED_UPDATER_STATUS").is_empty(),
+            note: "Installed by the gateway installer; its root update service installs new versions and restarts the services." })
+    }
+    if env_text("ELECTRON_RUN_AS_NODE") == "1" { return .None }
+    let latest = "@antseed/cli@latest"
+    if script.contains("/_npx/") { return .Some(Method { kind: "npx", command: "npx $latest", note: "Run through npx; ask for @latest to get the newest version." }) }
+    if script.starts_with("/nix/store/") { return .Some(Method { kind: "nix", command: "nix profile upgrade antseed", note: "Installed with Nix; update the flake input (or your profile) to get a new version." }) }
+    if script.contains("/pnpm/global/") || script.contains("/.pnpm-global/") { return .Some(Method { kind: "pnpm", command: "pnpm add -g $latest", note: "Installed globally with pnpm." }) }
+    if script.contains("/yarn/global/") { return .Some(Method { kind: "yarn", command: "yarn global add $latest", note: "Installed globally with Yarn." }) }
+    if script.contains("/.bun/install/global/") { return .Some(Method { kind: "bun", command: "bun add -g $latest", note: "Installed globally with Bun." }) }
+    if script.contains("/.volta/tools/image/packages/") { return .Some(Method { kind: "volta", command: "volta install $latest", note: "Installed with Volta." }) }
+    let i = script.find("/node_modules/@antseed/cli/") ?? script.len
+    if i < script.len {
+        let parent = script[0..i]
+        if !parent.ends_with("/lib") && !parent.ends_with("/npm") {
+            return .Some(Method { kind: "local", command: "npm install $latest", note: "A project dependency in $parent; update it in that project." })
+        }
+        let dir = std.os.DirFd.open_dir("$parent/node_modules") ?? return .None
+        defer (move dir).close() ?? ()
+        // W_OK, matching fs.accessSync on the modules directory.
+        if dir.access_bytes(std.bytes.of_str(".").view_of(), 2i32) {
+            return .Some(Method { kind: "npm", command: "npm install -g $latest", note: "Installed globally with npm." })
+        }
+        return .Some(Method { kind: "npm", command: "sudo npm install -g $latest", note: "Installed globally with npm in $parent, which needs root to change." })
+    }
+    .Some(Method { kind: "source", command: "git pull && pnpm install && pnpm run build", note: "Running from a source checkout." })
+}
+
+priv fn disabled() -> bool needs { std.sys.Env } {
+    for name in ["NO_UPDATE_NOTIFIER", "ANTSEED_NO_UPDATE_CHECK", "CI"] {
+        let value = env_text(name).lower()
+        if !value.is_empty() && value != "0" && value != "false" { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Checked { checkedAt: u64, latest: str }
+
+@derive(std.Json)
+priv struct Update {
+    product: str = "cli", current: str, latest: Option<str> = .None, available: bool = false,
+    checkedAt: Option<u64> = .None, checkError: Option<str> = .None, checksDisabled: bool,
+    apply: str, install: str, command: str, note: str, progress: Option<Finished> = .None, downloaded: Option<str> = .None,
+}
+
+/// Only completed states from update/root-updater.ts. The CLI handles
+/// requested/running phases, including detecting an abandoned update.
+@derive(std.Json)
+priv struct Finished {
+    state: str, action: str = "install", from: Option<str>, to: Option<str>,
+    startedAt: u64, finishedAt: Option<u64>, error: Option<str>,
+}
+
+/// update/version.ts permits a prerelease and build metadata. Our pinned
+/// CLI is a stable release, so only strictly larger numeric parts can win.
+priv fn suffix_ok(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b) && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn newer(latest: str, current: str) -> Option<bool> {
+    if latest.len > 64 { return .None }
+    let plus = latest.find("+") ?? latest.len
+    if plus < latest.len && !suffix_ok(latest[plus + 1..latest.len]) { return .None }
+    let dash = latest[0..plus].find("-") ?? plus
+    if dash < plus && !suffix_ok(latest[dash + 1..plus]) { return .None }
+    let release = latest[0..dash].clone()
+    let parts = release.split(".")
+    let installed = current.split(".")
+    if parts.len() != 3 || installed.len() != 3 { return .None }
+    let different = false
+    let available = false
+    for i in 0..3 {
+        let str_part = parts[i].clone()
+        if str_part.is_empty() { return .None }
+        for j in 0..str_part.len { if !std.text.is_ascii_digit(str_part.byte(j)) { return .None } }
+        let a = std.num.parse_f64(str_part) ?? return .None
+        let b = std.num.parse_f64(installed[i]) ?? return .None
+        if !different && a != b { available = a > b; different = true }
+    }
+    .Some(available)
+}
+
+fn Gateway.update_info(g: Gateway) -> Option<str> needs { gateway.Os } {
+    // A manual check can fail without updating the file. Only the live
+    // helper that ran it knows the error and the time of the last attempt.
+    if g.manual_check { return .None }
+    let .Some(cli) = g.installation else { return .None }
+    let .Some(method) = cli.method else { return .None }
+    let info = Update {
+        current: cli.version.clone(), checksDisabled: disabled(), apply: if method.updater { "console" } else { "command" },
+        install: method.kind.clone(), command: method.command.clone(), note: method.note.clone(),
+    }
+    if method.updater {
+        if std.sys.Fs.exists(env_text("ANTSEED_UPDATER_REQUEST")) ?? true { return .None }
+        let path = env_text("ANTSEED_UPDATER_STATUS")
+        if std.sys.Fs.exists(path) ?? true {
+            let meta = std.sys.Fs.stat(path) ?? return .None
+            if !(meta.kind is .File) { return .None }
+            let run = std.json.decode<Finished>(std.sys.Fs.read_text(path) ?? return .None) ?? return .None
+            if run.state != "ready" && run.state != "failed" && run.state != "succeeded" { return .None }
+            if run.action != "download" { run.action = "install" }
+            if run.error is .Some(message) && message.len > 500 { return .None }
+            if run.from is .Some(v) && newer(v, cli.version) is .None { run.from = .None }
+            if run.to is .Some(v) {
+                let ahead = newer(v, cli.version)
+                if ahead is .None { run.to = .None }
+                else if run.state == "ready" && ahead == .Some(true) { info.downloaded = run.to.clone() }
+            }
+            info.progress = .Some(run)
+        }
+    }
+    let file = std.path.join(g.config.data_dir, "update-check.json")
+    if std.sys.Fs.exists(file) ?? true {
+        let meta = std.sys.Fs.stat(file) ?? return .None
+        if !(meta.kind is .File) { return .None }
+        let last = std.json.decode<Checked>(std.sys.Fs.read_text(file) ?? return .None) ?? return .None
+        info.available = newer(last.latest, cli.version) ?? return .None
+        info.checkedAt = .Some(last.checkedAt)
+        info.latest = .Some(last.latest)
+    }
+    if !info.checksDisabled {
+        let .Some(at) = info.checkedAt else { return .None }
+        // Same strict boundary as info(). A stale read must start a registry check.
+        if g.wall > at && g.wall - at > 1_800_000 { return .None }
+    }
+    .Some(std.json.encode(info))
+}
