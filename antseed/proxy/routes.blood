@@ -1,0 +1,151 @@
+/// apps/cli/src/proxy/{network-models,route-policy,request-utils}.ts.
+/// All entries in this catalog are pinned, zero-cost routes. Unknown trust,
+/// attestation and reputation never qualify as evidence.
+namespace antseed.proxy
+
+fn policy(headers: Vec<shared.http1.Header>) -> Option<shared.policy.Policy> {
+    let .Some(raw) = shared.http1.find(headers, "x-antseed-routing-policy") else { return .Some(shared.policy.Policy {}) }
+    let json = std.enc.base64_decode_vec_with(std.bytes.of_str(raw).view_of(), .Url, .Lenient) ?? return .None
+    let text = std.bytes.Bytes.from_vec(json).to_str() ?? return .None
+    let lists = shared.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    let rule = shared.policy.read(text, lists) ?? return .None
+    // The gateway emits this exact encoding. Unknown rules must fail closed.
+    if rule.header() != raw { return .None }
+    .Some(rule)
+}
+
+fn priority(rule: shared.policy.Policy, seller: str, model: str) -> Option<u64> {
+    if rule.allowed is .Some(ids) && !ids.contains(seller) { return .None }
+    if rule.blocked is .Some(ids) && ids.contains(seller) { return .None }
+    if rule.tee || rule.verified { return .None }
+    if rule.min_trust is .Some(t) && t > 0.0 { return .None }
+    if rule.min_reputation is .Some(r) && r > 0.0 { return .None }
+    if !rule.allows_model(.Some(model.clone())) { return .None }
+    for route in rule.routes {
+        if shared.models.policy_key(route.model) != shared.models.policy_key(model) { continue }
+        let pos = route.peers.index_of(seller) ?? route.peers.len()
+        if pos < route.peers.len() { return .Some(pos) }
+        if route.strict { return .None }
+        return .Some(route.peers.len())
+    }
+    .Some(0)
+}
+
+fn catalog(sellers: Vec<Seller>, rule: shared.policy.Policy) -> str {
+    let models: Vec<str> = Vec.new()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("object", "list")
+    out.key("data")
+    out.begin_array()
+    for seller in sellers {
+        for service in seller.services {
+            if models.contains(service.model) || priority(rule, seller.peerId, service.model) is .None { continue }
+            models.push(service.model.clone())
+            out.begin_object()
+            out.field_str("object", "model")
+            out.field_str("id", service.model)
+            out.field_str("owned_by", "antseed")
+            out.field_u64("created", 0)
+            out.end_object()
+        }
+    }
+    out.end_array()
+    out.end_object()
+    out.finish()
+}
+
+priv fn Client.resolve(mut c: Client) -> Option<str> {
+    let src = c.body.view_of()
+    let fields = shared.json.fields(src) ?? return .None
+    // This buyer cannot execute an account's router, proofs or pricing rules.
+    if fields.get(src, "routing") is .Some(_) || fields.get(src, "service") is .Some(_) { return .None }
+    let name = fields.text(src, "model") ?? return .None
+    if name.is_empty() { return .None }
+    let .Some(pin) = shared.models.pinned(name) else { c.model = name; return .Some("") }
+    let obj = shared.json.Object.new()
+    for i in 0..fields.names.len() {
+        let key = fields.names[i]
+        if key == "model" { obj.text(key, pin.model) }
+        else { obj.raw(key, fields.at(src, i)) }
+    }
+    c.model = pin.model.clone()
+    c.body = obj.finish()
+    .Some(pin.peer.clone())
+}
+
+fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: str) needs { std.sys.Clock } {
+    let .Some(rule) = policy(c.headers) else {
+        c.error(400u16, "bad_policy", "Invalid gateway routing policy")
+        return
+    }
+    if c.method == "GET" {
+        match c.path {
+            "/v1/models" => c.answer(200u16, catalog(cfg.sellers, rule)),
+            "/_antseed/status" | "/healthz" => {
+                let n: u64 = 0
+                for p in peers.view_linear() { if p.link is .Some(_) { n = n + 1 } }
+                let ms = (std.sys.Clock.now() - since) / 1_000_000
+                c.answer(200u16, "{\"peerCount\":$n,\"dhtNodeCount\":0,\"uptimeMs\":$ms}")
+            }
+            "/_antseed/attributed-spend" => c.answer(200u16, "{\"bootId\":\"$boot\",\"cursor\":0,\"oldestSeq\":0,\"events\":[],\"capabilities\":[\"free-only-routing\"]}"),
+            "/_antseed/route-preview" => c.answer(200u16, "{\"candidates\":[]}"),
+            _ => c.error(404u16, "not_found", "Unsupported buyer operation"),
+        }
+        return
+    }
+    if c.method != "POST" || shared.http1.find(c.headers, "x-antseed-require-tee") is .Some(_) ||
+        shared.http1.find(c.headers, "x-antseed-buyer-identity") is .Some(_) {
+        c.error(403u16, "unsupported", "This request requires the account buyer")
+        return
+    }
+    if c.attempts.is_empty() {
+        let .Some(pin) = c.resolve() else {
+            c.error(400u16, "invalid_request", "Expected a model and a supported request body")
+            return
+        }
+        c.pin = pin
+        if shared.http1.find(c.headers, "x-antseed-pin-peer") is .Some(raw) {
+            let id = antseed.eth.Address.parse(raw) catch { antseed.eth.Error.BadHex | antseed.eth.Error.BadSignature => {
+                c.error(400u16, "invalid_peer", "Malformed peer id")
+                return
+            } }
+            let peer = id.peer_id()
+            if !c.pin.is_empty() && c.pin != peer {
+                c.error(400u16, "invalid_peer", "Conflicting peer ids")
+                return
+            }
+            c.pin = peer
+        }
+    }
+    let best: u64 = std.u64.MAX
+    let rank: u64 = std.u64.MAX
+    for i in 0..cfg.sellers.len() {
+        let seller = cfg.sellers[i]
+        if c.attempts.contains(i) || (!c.pin.is_empty() && c.pin != seller.peerId) { continue }
+        let .Some(order) = priority(rule, seller.peerId, c.model) else { continue }
+        let matches = for offer in seller.services {
+            if offer.model == c.model && path_for(offer.protocol) == c.path { break true }
+        } else { false }
+        if !matches { continue }
+        if order < rank || (order == rank && peers[i].preferred(peers[best])) {
+            best = i
+            rank = order
+        }
+    }
+    if best == std.u64.MAX {
+        if c.attempts.is_empty() { c.error(404u16, "model_not_found", "No eligible free seller for this model and protocol") }
+        else { c.error(502u16, "connection_failed", "No configured seller could be authenticated") }
+        return
+    }
+    c.slot = best
+    c.attempts.push(best)
+    c.phase = .Queued
+}
+
+fn Peer.preferred(p: Peer, other: Peer) -> bool {
+    if p.active != other.active { return p.active < other.active }
+    if p.failures != other.failures { return p.failures < other.failures }
+    if p.completed != other.completed { return p.completed < other.completed }
+    p.first_ms < other.first_ms
+}

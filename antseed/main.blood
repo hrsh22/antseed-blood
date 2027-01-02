@@ -3,6 +3,10 @@ namespace antseed
 
 priv const USAGE: str = r#"antseed-blood: an unofficial Antseed buyer
 
+  antseed buyer start --config FILE --data-dir DIR --port PORT
+
+    Serves explicitly configured free peers over authenticated loopback HTTP.
+
   antseed ask --seller HOST:PORT --peer PEER_ID --model NAME [--json] TEXT
 
     Asks one seller a question over an encrypted connection and prints the answer
@@ -24,7 +28,7 @@ priv struct Ask {
     text: str = "",
 }
 
-priv enum Failure { Usage { why: str }, Failed { why: str } }
+enum Failure { Usage { why: str }, Failed { why: str } }
 
 priv fn parse() -> Ask needs { std.sys.Env } fails { Failure } {
     let ask = Ask {}
@@ -139,17 +143,21 @@ priv fn read_question() -> str needs { std.sys.Stdio } fails { Failure } {
     text
 }
 
+fn temporary_identity() -> antseed.eth.Identity needs { secp.Native, std.sys.Random } fails { Failure } {
+    let random = std.bytes.Bytes.from_vec(std.sys.Random.bytes(32) catch { _ => fail failed("no randomness") })
+    let secret: [u8; 32] = [0u8; 32]
+    for i in 0..32 { secret[i] = random.byte(i) }
+    random.zeroize()
+    antseed.eth.Identity.open(mut secret) catch { _ => fail failed("could not make an identity") }
+}
+
 priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, secp.Native, crypto.Crypto } fails { Failure } {
     let ask = parse()?
     if ask.text == "-" { ask.text = read_question()? }
     let addr = std.sys.SocketAddr.parse(ask.seller) catch { _ => fail Failure.Usage { why: "--seller must be an IP address and port" } }
     let peer = antseed.eth.Address.parse(ask.peer) catch { _ => fail Failure.Usage { why: "--peer must be 40 hex characters" } }
 
-    let random = std.bytes.Bytes.from_vec(std.sys.Random.bytes(32) catch { _ => fail failed("no randomness") })
-    let secret: [u8; 32] = [0u8; 32]
-    for i in 0..32 { secret[i] = random.byte(i) }
-    random.zeroize()
-    let id = antseed.eth.Identity.open(mut secret) catch { _ => fail failed("could not make an identity") }
+    let id = temporary_identity()?
     defer id.close()
 
     let conn = antseed.dial.Conn.open(id, peer, addr) catch {
@@ -164,8 +172,15 @@ priv fn run() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std
     answer(mut conn, ask)?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    provide { secp.Native, crypto.awslc.Sys, crypto.awslc.Live } {
+pub fn main() -> u8 needs { antseed.proxy.Os } {
+    provide { secp.Native, crypto.awslc.Sys, crypto.awslc.Live, std.os.Libc } {
+        if std.sys.Env.arg(0) == .Some("buyer") && std.sys.Env.arg(1) == .Some("start") {
+            return try { antseed.proxy.serve()?; 0u8 } catch {
+                antseed.proxy.Problem.Invalid { why } => { std.sys.Stdio.eprintln("buyer: $why"); 2u8 }
+                antseed.proxy.Problem.Offline => { std.sys.Stdio.eprintln("buyer: cannot initialize transport"); 1u8 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("buyer: cannot open or poll sockets"); 1u8 }
+            }
+        }
         if std.sys.Env.arg(0) is .Some(command) && command == "ask" {
             try { run()?; 0u8 } catch {
                 Failure.Usage { why } => { std.sys.Stdio.eprintln("antseed: $why\n\n$USAGE"); 2u8 }

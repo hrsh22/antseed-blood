@@ -1,0 +1,97 @@
+/// Explicit free peers, independent of the CLI's account and wallet configuration.
+namespace antseed.proxy
+
+pub layer Os = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Live,
+    std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live,
+}
+
+@derive(Show)
+pub enum Problem { Invalid { why: str }, Offline }
+
+struct Config {
+    port: u16,
+    secret: str,
+    sellers: Vec<Seller>,
+}
+
+@derive(std.Json)
+struct Service { model: str, protocol: str }
+@derive(std.Json)
+struct Seller { address: str, peerId: str, services: Vec<Service> }
+@derive(std.Json)
+priv struct Settings { nativeSellers: Vec<Seller> }
+
+fn path_for(protocol: str) -> str {
+    match protocol {
+        "openai-chat-completions" => "/v1/chat/completions",
+        "openai-responses" => "/v1/responses",
+        "anthropic-messages" => "/v1/messages",
+        "openai-embeddings" => "/v1/embeddings",
+        "openai-images" => "/v1/images/generations",
+        "openai-speech" => "/v1/audio/speech",
+        _ => "",
+    }
+}
+
+priv fn invalid(why: str) -> Problem { .Invalid { why: why.clone() } }
+
+fn sellers(text: str) -> Vec<Seller> fails { Problem } {
+    let bytes = std.bytes.of_str(text)
+    let src = bytes.view_of()
+    let root = shared.json.fields(src) ?? fail invalid("invalid config")
+    let raw = root.get(src, "buyer") ?? fail invalid("missing buyer configuration")
+    let cfg = std.json.decode_bytes<Settings>(raw) ?? fail invalid("expected buyer.nativeSellers with address, peerId and services")
+    if cfg.nativeSellers.is_empty() { fail invalid("no free seller configured") }
+    let seen: Vec<str> = Vec.new()
+    for i in 0..cfg.nativeSellers.len() {
+        let address = std.sys.SocketAddr.parse(cfg.nativeSellers[i].address) ?? fail invalid("bad seller address")
+        let key = antseed.eth.Address.parse(cfg.nativeSellers[i].peerId) ?? fail invalid("bad seller peer id")
+        let peer = key.peer_id()
+        if seen.contains(peer) { fail invalid("duplicate seller peer id") }
+        seen.push(peer.clone())
+        cfg.nativeSellers[i].address = address.text()
+        cfg.nativeSellers[i].peerId = peer
+        let offers = cfg.nativeSellers[i].services
+        if offers.is_empty() { fail invalid("empty service list") }
+        for service in offers {
+            if path_for(service.protocol).is_empty() { fail invalid("unknown protocol") }
+            if service.model.is_empty() || service.model.contains("@") { fail invalid("invalid model") }
+            for c in service.model.chars() {
+                let n: u32 = c
+                if n < 33u32 || n > 126u32 { fail invalid("model names must be printable ASCII") }
+            }
+        }
+    }
+    cfg.nativeSellers
+}
+
+fn options() -> Config needs { Os } fails { Problem } {
+    let port: u64 = 0
+    let dir = ""
+    let file = ""
+    let i: u64 = 2
+    while std.sys.Env.arg(i) is .Some(key) {
+        i = i + 1
+        let value = std.sys.Env.arg(i) ?? fail invalid("missing option value")
+        i = i + 1
+        match key {
+            "--port" => { port = std.num.parse_u64(value) ?? fail invalid("invalid port") }
+            "--data-dir" => { dir = value }
+            "--config" => { file = value }
+            _ => fail invalid("unknown buyer option $key"),
+        }
+    }
+    if port == 0 || port > 65_535 || file.is_empty() || dir.is_empty() {
+        fail invalid("buyer start --config FILE --data-dir DIR --port PORT")
+    }
+    let text = std.sys.Fs.read_text(file) ?? fail invalid("cannot read config")
+    let secret = if std.sys.Env.var_non_empty("ANTSEED_GATEWAY_CONTROL_SECRET") is .Some(given) { shared.models.trim(given) }
+        else {
+            let path = std.path.join(dir, "gateway/buyer-control.secret")
+            let saved = std.sys.Fs.read_text(path) ?? fail invalid("gateway control secret missing")
+            shared.models.trim(saved)
+        }
+    if secret.is_empty() { fail invalid("empty gateway control secret") }
+    Config { port: port.to_u16(), secret, sellers: sellers(text)? }
+}

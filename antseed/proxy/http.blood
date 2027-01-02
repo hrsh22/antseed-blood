@@ -1,0 +1,154 @@
+/// The loopback interface consumed by apps/cli/src/gateway.
+namespace antseed.proxy
+
+@derive(Copy, Eq)
+enum Phase { Head, Body, Ready, Queued, Sent, Streaming, Flush, Gone }
+
+linear struct Client {
+    socket: shared.pipe.Pipe,
+    phase: Phase = .Head,
+    intake: shared.pipe.Body,
+    path: str = "",
+    method: str = "",
+    headers: Vec<shared.http1.Header> = Vec.new(),
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    slot: u64 = std.u64.MAX,
+    model: str = "",
+    pin: str = "",
+    since: u64 = 0,
+    attempts: Vec<u64> = Vec.new(),
+}
+
+fn Client.new(move fd: std.os.Fd, token: u64) -> Client {
+    Client { socket: shared.pipe.Pipe.of(move fd, token), intake: shared.pipe.Body.of(.Empty) }
+}
+
+fn Client.close(move c: Client, mut poll: std.sys.Poller) needs { Os } {
+    let Client { socket, .. } = c
+    socket.close(mut poll)
+}
+
+fn Client.answer(mut c: Client, status: u16, json: str) {
+    shared.http1.put_status(mut c.socket.tx, status)
+    c.socket.tx.push_str("Content-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    c.socket.tx.push_u64(json.len)
+    c.socket.tx.push_str("\r\n\r\n")
+    c.socket.tx.push_str(json)
+    c.phase = .Flush
+}
+
+fn Client.error(mut c: Client, status: u16, code: str, message: str) {
+    // Never synthesize a successful ending to a truncated reply.
+    if c.phase == .Streaming { c.phase = .Gone; return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("type", if status < 500u16 { "invalid_request_error" } else { "api_error" })
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    c.answer(status, w.finish())
+}
+
+fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Error } {
+    match c.socket.read(65_536) {
+        .Blocked => return,
+        .Moved => (),
+        _ => { c.phase = .Gone; return }
+    }
+    if c.phase == .Head {
+        let .Some(n) = shared.http1.head_end(c.socket.rx.view_of())? else { return }
+        let req = shared.http1.read_request(c.socket.rx.view_range(0, n))?
+        c.socket.rx.consume(n)
+        if shared.http1.value(req.headers, "x-antseed-gateway-auth") != secret {
+            c.error(403u16, "forbidden", "Gateway authentication required")
+            return
+        }
+        if req.framing is .Sized { len } && len > antseed.frame.MAX_PAYLOAD {
+            c.error(413u16, "body_too_large", "Request exceeds the gateway body size")
+            return
+        }
+        let end = req.target.find("?") ?? req.target.len
+        c.path = req.target[0..end].clone()
+        c.method = req.method.clone()
+        c.headers = req.headers.clone()
+        c.intake = shared.pipe.Body.of(req.framing)
+        c.phase = .Body
+    }
+    if c.phase == .Body {
+        c.intake.take(mut c.socket.rx, mut c.body)?
+        if c.body.len() > antseed.frame.MAX_PAYLOAD {
+            c.error(413u16, "body_too_large", "Request exceeds the gateway body size")
+            return
+        }
+        if c.intake.is_done() { c.phase = .Ready }
+    }
+    if c.phase != .Head && !c.socket.rx.is_empty() { c.phase = .Gone }
+}
+
+fn Client.flush(mut c: Client, mut poll: std.sys.Poller) needs { Os } {
+    if c.phase == .Gone { return }
+    if !c.socket.tx.is_empty() && c.socket.flush() == .Failed { c.phase = .Gone; return }
+    if c.phase == .Flush && c.socket.tx.is_empty() { c.phase = .Gone; return }
+    c.socket.watch(mut poll, c.phase != .Flush, !c.socket.tx.is_empty())
+    if c.socket.lost { c.phase = .Gone }
+}
+
+fn Client.dispatch(mut c: Client, mut link: antseed.link.Link) needs { crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let headers: Vec<antseed.httpmsg.Header> = Vec.new()
+    for h in c.headers {
+        // Never send a gateway credential, cookie, account or policy to a peer.
+        match h.name {
+            "content-type" | "accept" | "anthropic-version" | "anthropic-beta" | "openai-beta" =>
+                headers.push(antseed.httpmsg.Header { name: h.name.clone(), value: h.value.clone() }),
+            _ => (),
+        }
+    }
+    let payload = std.mem.replace(mut c.body, std.bytes.Bytes.new())
+    let token = c.socket.token
+    let request = antseed.httpmsg.Request {
+        id: "$token", method: c.method.clone(), path: c.path.clone(), headers, body: payload.into_vec(),
+    }
+    c.phase = .Sent
+    c.since = std.sys.Clock.now()
+    link.request(request) ?? fail Problem.Offline
+}
+
+fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bool, peer: str, elapsed: u64) {
+    let status = response.status
+    if status < 200u16 || status > 599u16 || (status >= 300u16 && status < 400u16) {
+        c.error(502u16, "bad_response", "Unexpected seller status")
+        return
+    }
+    if status == 402u16 {
+        c.error(402u16, "payment_required", "This buyer cannot authorize payment")
+        return
+    }
+    shared.http1.put_status(mut c.socket.tx, status)
+    c.socket.tx.push_str("Connection: close\r\n")
+    for h in response.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        if name == "content-type" || name == "retry-after" || name == "content-encoding" {
+            shared.http1.put_header(mut c.socket.tx, name, h.value)
+        }
+    }
+    let token = c.socket.token
+    shared.http1.put_header(mut c.socket.tx, "x-antseed-request-id", "$token")
+    shared.http1.put_header(mut c.socket.tx, "x-antseed-service", c.model)
+    shared.http1.put_header(mut c.socket.tx, "x-antseed-peer-id", peer)
+    shared.http1.put_header(mut c.socket.tx, "x-antseed-latency-ms", "$elapsed")
+    c.socket.tx.push_str("x-antseed-input-usd-per-million: 0\r\nx-antseed-output-usd-per-million: 0\r\n")
+    if streaming {
+        c.socket.tx.push_str("Transfer-Encoding: chunked\r\n\r\n")
+        shared.http1.put_chunk(mut c.socket.tx, response.body.view_of())
+        c.phase = .Streaming
+    } else {
+        c.socket.tx.push_str("Content-Length: ")
+        c.socket.tx.push_u64(response.body.len())
+        c.socket.tx.push_str("\r\n\r\n")
+        c.socket.tx.push_bytes(response.body.view_of())
+        c.phase = .Flush
+    }
+}

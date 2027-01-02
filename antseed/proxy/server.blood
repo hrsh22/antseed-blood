@@ -1,0 +1,242 @@
+/// Multiplexing and cancellation follow packages/buyer-core/src/proxy-mux.ts.
+/// Every socket gets a fresh token, also used as the HTTP request id inside
+/// the encrypted connection. An old event can never refer to a new socket.
+namespace antseed.proxy
+
+priv linear struct Loop {
+    poll: std.sys.Poller,
+    clients: Vec<Client>,
+    peers: Vec<Peer>,
+    positions: Map<u64, u64> = Map.new(),
+    sequence: u64 = 1,
+    start: u64,
+    boot: str,
+}
+
+priv fn Loop.token(mut g: Loop) -> u64 {
+    g.sequence = g.sequence + 1
+    g.sequence
+}
+
+priv fn Loop.accept(mut g: Loop, listener: std.os.Fd) needs { Os, std.os.Libc } {
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? return
+        std.os.set_option(fd, 6i32, std.os.TCP_NODELAY, 1i32) ?? ()
+        let token = g.token()
+        let client = Client.new(move fd, token)
+        client.socket.watch(mut g.poll, true, false)
+        g.positions.insert(token, g.clients.len_linear())
+        g.clients.push_linear(move client)
+    }
+}
+
+priv fn Loop.find(g: Loop, slot: u64, id: str) -> Option<u64> {
+    let token = std.num.parse_u64(id) ?? return .None
+    if id != "$token" { return .None }
+    let i = g.positions.get(token) ?? return .None
+    if i >= g.clients.len_linear() || g.clients[i].slot != slot || g.clients[i].socket.token != token { return .None }
+    .Some(i)
+}
+
+priv fn Loop.release(mut g: Loop, i: u64) {
+    let slot = g.clients[i].slot
+    if slot >= g.peers.len_linear() { return }
+    if g.peers[slot].active > 0 { g.peers[slot].active = g.peers[slot].active - 1 }
+    g.clients[i].slot = std.u64.MAX
+}
+
+priv fn Loop.reply(mut g: Loop, slot: u64, peer: str, response: antseed.httpmsg.Response, streaming: bool) needs { Os } {
+    let .Some(i) = g.find(slot, response.id) else { return }
+    if g.clients[i].phase == .Streaming {
+        g.clients[i].phase = .Gone
+        g.release(i)
+        return
+    }
+    if g.clients[i].phase != .Sent { return }
+    let elapsed = (std.sys.Clock.now() - g.clients[i].since) / 1_000_000
+    g.clients[i].begin(response, streaming, peer, elapsed)
+    g.peers[slot].first_ms = elapsed
+    if g.clients[i].phase != .Streaming {
+        if response.status >= 200u16 && response.status < 300u16 { g.peers[slot].completed = g.peers[slot].completed + 1 }
+        else { g.peers[slot].failures = g.peers[slot].failures + 1 }
+        g.release(i)
+    }
+    g.clients[i].flush(mut g.poll)
+}
+
+priv fn Loop.chunk(mut g: Loop, slot: u64, chunk: antseed.httpmsg.Chunk) needs { Os } {
+    let .Some(i) = g.find(slot, chunk.id) else { return }
+    if g.clients[i].phase != .Streaming { return }
+    shared.http1.put_chunk(mut g.clients[i].socket.tx, chunk.data.view_of())
+    if chunk.done {
+        shared.http1.put_last_chunk(mut g.clients[i].socket.tx)
+        g.clients[i].phase = .Flush
+        g.peers[slot].completed = g.peers[slot].completed + 1
+        g.release(i)
+    }
+    g.clients[i].flush(mut g.poll)
+}
+
+priv fn Loop.incoming(mut g: Loop, slot: u64, peer: str, mut link: antseed.link.Link)
+    needs { Os, crypto.Crypto } fails { Problem } {
+    while true {
+        let next = link.next() ?? fail Problem.Offline
+        let .Some(event) = move next else { return }
+        match move event {
+            .Response { response, streaming } => g.reply(slot, peer, response, streaming),
+            .Chunk { chunk } => g.chunk(slot, chunk),
+            .Failed { response } => g.reply(slot, peer, response, false),
+            .Payment { .. } => fail invalid_payment(),
+            .Bye => fail Problem.Offline,
+        }
+    }
+}
+
+priv fn invalid_payment() -> Problem { .Invalid { why: "payment requested on a free link" } }
+
+priv fn Loop.drop_peer(mut g: Loop, slot: u64, problem: Problem) needs { Os } {
+    g.peers[slot].reset(mut g.poll)
+    g.peers[slot].failures = g.peers[slot].failures + 1
+    for i in 0..g.clients.len_linear() {
+        if g.clients[i].slot != slot { continue }
+        g.clients[i].slot = std.u64.MAX
+        // Only an unsent request is eligible for another connection.
+        if g.clients[i].phase == .Queued && problem is .Offline { g.clients[i].phase = .Ready }
+        else if g.clients[i].phase != .Gone {
+            if problem is .Invalid { .. } { g.clients[i].error(402u16, "payment_required", "Seller requested authorization") }
+            else { g.clients[i].error(502u16, "disconnected", "Seller connection lost") }
+            g.clients[i].flush(mut g.poll)
+        }
+    }
+}
+
+priv fn Loop.on_peer(mut g: Loop, slot: u64, event: std.sys.PollEvent, id: antseed.eth.Identity, seller: Seller)
+    needs { Os, crypto.Crypto, secp.Native } fails { Problem } {
+    if g.peers[slot].wire.connecting {
+        if g.peers[slot].wire.settle() != .Moved { fail Problem.Offline }
+    }
+    if event.writable { g.peers[slot].flush(mut g.poll)? }
+    if event.readable || event.error || event.hangup {
+        g.peers[slot].read(id, seller)?
+        if move g.peers[slot].take() is .Some(l) {
+            defer g.peers[slot].restore(move l)
+            g.incoming(slot, seller.peerId, mut l)?
+        }
+    }
+}
+
+priv fn Loop.pump(mut g: Loop, i: u64, cfg: Config, id: antseed.eth.Identity)
+    needs { Os, crypto.Crypto, secp.Native } {
+    while g.clients[i].phase == .Ready || g.clients[i].phase == .Queued {
+        if g.clients[i].phase == .Ready {
+            g.clients[i].route(cfg, g.peers, g.start, g.boot)
+            if g.clients[i].phase != .Queued { g.clients[i].flush(mut g.poll); return }
+            let selected = g.clients[i].slot
+            g.peers[selected].active = g.peers[selected].active + 1
+        }
+        let slot = g.clients[i].slot
+        if !g.peers[slot].wire.is_open() {
+            let token = g.token()
+            g.peers[slot].start(mut g.poll, token, cfg.sellers[slot], id) catch {
+                e => { g.drop_peer(slot, e); continue }
+            }
+        }
+        let .Some(link) = move g.peers[slot].take() else { return }
+        let sent = try g.clients[i].dispatch(mut link)
+        g.peers[slot].restore(move link)
+        if sent is .Err(e) { g.drop_peer(slot, e) }
+        return
+    }
+}
+
+priv fn Loop.sweep(mut g: Loop) needs { Os, crypto.Crypto } {
+    let i: u64 = 0
+    while i < g.clients.len_linear() {
+        if !g.clients[i].socket.lost && g.clients[i].phase != .Gone { i = i + 1; continue }
+        let token = g.clients[i].socket.token
+        let slot = g.clients[i].slot
+        if slot < g.peers.len_linear() {
+            g.release(i)
+            g.peers[slot].cancel(token) catch { e => g.drop_peer(slot, e) }
+        }
+        let _ = g.positions.remove(token)
+        let gone = g.clients.swap_remove(i) ?? return
+        gone.close(mut g.poll)
+        if i < g.clients.len_linear() { g.positions.insert(g.clients[i].socket.token, i) }
+    }
+}
+
+priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: std.os.Fd, signals: std.sys.SignalWatcher)
+    needs { Os, std.os.Libc, crypto.Crypto, secp.Native } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let second: u64 = 1_000_000_000
+    let tick = g.start + second
+    while true {
+        let now = std.sys.Clock.now()
+        let delay = if tick > now { tick - now } else { 0 }
+        let _ = std.sys.Poll.wait(mut g.poll, mut events, .Some(delay))?
+        for event in events {
+            let token = event.token.raw
+            if token == 0 { g.accept(listener); continue }
+            if token == 1 { return }
+            let i = g.positions.get(token) ?? std.u64.MAX
+            if i < g.clients.len_linear() {
+                if event.readable || event.hangup || event.error {
+                    g.clients[i].read(cfg.secret) catch {
+                        shared.http1.Error.Bad => g.clients[i].error(400u16, "malformed", "Malformed HTTP request"),
+                        shared.http1.Error.HeadTooLarge => g.clients[i].error(431u16, "headers", "Request headers too large"),
+                    }
+                }
+                if event.writable || g.clients[i].phase == .Flush { g.clients[i].flush(mut g.poll) }
+                continue
+            }
+            for slot in 0..g.peers.len_linear() {
+                if g.peers[slot].wire.token != token { continue }
+                g.on_peer(slot, event, id, cfg.sellers[slot]) catch { e => g.drop_peer(slot, e) }
+                break
+            }
+        }
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        let after = std.sys.Clock.now()
+        if after >= tick {
+            for i in 0..g.peers.len_linear() {
+                g.peers[i].tick(after) catch { e => g.drop_peer(i, e) }
+            }
+            tick = after + second
+        }
+        for i in 0..g.clients.len_linear() { g.pump(i, cfg, id) }
+        g.sweep()
+        for slot in 0..g.peers.len_linear() {
+            if g.peers[slot].wire.is_open() {
+                g.peers[slot].flush(mut g.poll) catch { e => g.drop_peer(slot, e) }
+            }
+        }
+    }
+}
+
+pub fn serve() needs { Os, std.os.Libc, crypto.Crypto, secp.Native } fails { Problem, std.sys.IoError } {
+    let cfg = options()?
+    let id = antseed.temporary_identity() ?? fail Problem.Offline
+    defer id.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions { backlog: 1_024i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, .Term, .Hup])?
+    defer (move signals).close() ?? ()
+    let poll = std.sys.Poll.open()?
+    let g = Loop { poll, clients: Vec.new_linear(), peers: Vec.new_linear(), start: std.sys.Clock.now(), boot: id.peer_id() }
+    defer g.close()
+    std.sys.Poll.register_fd(mut g.poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut g.poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    for _ in cfg.sellers { g.peers.push_linear(Peer.new()) }
+    g.run(cfg, id, listener, signals)?
+}
+
+priv fn Loop.close(move g: Loop) needs { Os } {
+    let Loop { poll, clients, peers, .. } = g
+    clients.drain_with { move c => c.close(mut poll) }
+    peers.drain_with { move p => p.close(mut poll) }
+    std.sys.Poll.close(mut poll) ?? ()
+}

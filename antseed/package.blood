@@ -3,7 +3,8 @@ Package {
     name: "antseed"
     version: "0.1.0"
     entry: "antseed.main"
-    caps: [.Clock, .Env, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "shared", caps: [.Net] },
         Dep { name: "secp", allow_ffi: true, caps: [] },

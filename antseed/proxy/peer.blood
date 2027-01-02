@@ -1,0 +1,109 @@
+/// One independently polled, authenticated TCP link per configured peer.
+/// The transport is the same as antseed.dial. Never block the listener
+/// waiting for a socket, an intro, a response, or a downstream consumer.
+namespace antseed.proxy
+
+linear struct Peer {
+    wire: shared.pipe.Pipe,
+    intro: Option<antseed.handshake.Intro>,
+    link: Option<antseed.link.Link>,
+    started: u64 = 0,
+    active: u64 = 0,
+    completed: u64 = 0,
+    failures: u64 = 0,
+    first_ms: u64 = 0,
+}
+
+fn Peer.new() -> Peer {
+    Peer { wire: shared.pipe.Pipe.none(), intro: .None, link: .None }
+}
+
+fn Peer.reset(mut p: Peer, mut poll: std.sys.Poller) needs { Os } {
+    if move std.mem.replace(mut p.intro, .None) is .Some(i) { i.close() }
+    if move std.mem.replace(mut p.link, .None) is .Some(l) { l.close() }
+    p.wire.drop(mut poll)
+    p.active = 0
+}
+
+fn Peer.close(move p: Peer, mut poll: std.sys.Poller) needs { Os } {
+    let Peer { wire, intro, link, .. } = p
+    if move intro is .Some(i) { i.close() }
+    if move link is .Some(l) { l.close() }
+    wire.close(mut poll)
+}
+
+fn Peer.start(mut p: Peer, mut poll: std.sys.Poller, token: u64, seller: Seller, id: antseed.eth.Identity)
+    needs { Os, secp.Native } fails { Problem } {
+    let addr = std.sys.SocketAddr.parse(seller.address) ?? fail Problem.Offline
+    let step = p.wire.dial_to(mut poll, addr, token)
+    if step != .Moved && step != .Blocked { fail Problem.Offline }
+    p.started = std.sys.Clock.now()
+    let caps = [antseed.handshake.CAP_TCP_ENC.clone()].to_vec()
+    let intro = antseed.handshake.Intro.create(id, caps, antseed.dial.now_ms()) ?? fail Problem.Offline
+    p.wire.tx.push_str(intro.line)
+    p.wire.tx.push_byte('\n')
+    let old = std.mem.replace(mut p.intro, .Some(intro))
+    if move old is .Some(previous) { previous.close() }
+    p.wire.watch(mut poll, true, true)
+}
+
+fn Peer.take(mut p: Peer) -> Option<antseed.link.Link> { std.mem.replace(mut p.link, .None) }
+
+fn Peer.restore(mut p: Peer, move link: antseed.link.Link) {
+    let old = std.mem.replace(mut p.link, .Some(link))
+    if move old is .Some(previous) { previous.close() }
+}
+
+fn Peer.flush(mut p: Peer, mut poll: std.sys.Poller) needs { Os } fails { Problem } {
+    if p.wire.connecting { return }
+    if !p.wire.tx.is_empty() && p.wire.flush() == .Failed { fail Problem.Offline }
+    let writes = !p.wire.tx.is_empty()
+    if !writes && move p.take() is .Some(l) {
+        defer p.restore(move l)
+        let (step, n) = p.wire.send(l.out, 0)
+        if step == .Failed { fail Problem.Offline }
+        l.out.consume(n)
+        writes = !l.out.is_empty()
+    }
+    p.wire.watch(mut poll, true, writes)
+    if p.wire.lost { fail Problem.Offline }
+}
+
+fn Peer.read(mut p: Peer, id: antseed.eth.Identity, seller: Seller)
+    needs { Os, secp.Native } fails { Problem } {
+    match p.wire.read(65_536) {
+        .Blocked => return,
+        .Moved => (),
+        _ => fail Problem.Offline,
+    }
+    if p.intro is .Some(_) {
+        let .Some(end) = std.bytes.find_byte_opt(p.wire.rx.view_of(), '\n') else {
+            if p.wire.rx.len() > antseed.handshake.MAX_LINE { fail Problem.Offline }
+            return
+        }
+        let expected = antseed.eth.Address.parse(seller.peerId) ?? fail Problem.Offline
+        let line = std.text.from_utf8_lossy(p.wire.rx.view_range(0, end))
+        let .Some(intro) = move std.mem.replace(mut p.intro, .None) else { fail Problem.Offline }
+        let keys = intro.accept(id, expected, std.text.trim(line), antseed.dial.now_ms()) ?? fail Problem.Offline
+        let opened = antseed.link.Link.new(keys) ?? fail Problem.Offline
+        p.restore(move opened)
+        p.wire.rx.consume(end + 1)
+    }
+    let .Some(l) = move p.take() else { fail Problem.Offline }
+    defer p.restore(move l)
+    l.feed(p.wire.rx.view_of())
+    p.wire.rx.clear()
+}
+
+fn Peer.tick(mut p: Peer, now: u64) needs { crypto.Crypto } fails { Problem } {
+    if move p.take() is .Some(l) { defer p.restore(move l); l.tick(now / 1_000_000) ?? fail Problem.Offline }
+    // Match the transport handshake deadline in antseed.dial.
+    else if p.wire.is_open() && now - p.started >= 10_000_000_000 { fail Problem.Offline }
+}
+
+fn Peer.cancel(mut p: Peer, token: u64) needs { crypto.Crypto } fails { Problem } {
+    let .Some(l) = move p.take() else { return }
+    defer p.restore(move l)
+    let bytes = antseed.httpmsg.encode_chunk("$token", false, []) ?? fail Problem.Offline
+    l.send(antseed.frame.HTTP_REQUEST_CANCEL, bytes.view_of()) ?? fail Problem.Offline
+}

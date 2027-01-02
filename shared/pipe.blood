@@ -37,7 +37,7 @@ pub fn Pipe.of(move fd: std.os.Fd, token: u64) -> Pipe {
     Pipe { fd: .Some(fd), token, reads: false, writes: false, lost: false, connecting: false, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
 }
 
-priv fn Pipe.put(mut p: Pipe, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+priv fn Pipe.put(mut p: Pipe, move fd: std.os.Fd) needs { std.sys.Net } {
     let old = std.mem.replace(mut p.fd, .Some(fd))
     if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
 }
@@ -79,7 +79,7 @@ pub fn Pipe.dial_to(mut p: Pipe, mut poll: std.sys.Poller, address: std.sys.Sock
 }
 
 /// Learns how connecting went, once the connection can be written to.
-pub fn Pipe.settle(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.settle(mut p: Pipe) -> Step needs { std.sys.Net } {
     let .Some(fd) = p.fd else { return .Failed }
     std.sys.Net.connect_finish(fd) catch { e => return step_of(e) }
     p.connecting = false
@@ -87,14 +87,14 @@ pub fn Pipe.settle(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Reads once, up to `most` bytes, onto the end of `rx`.
-pub fn Pipe.read(mut p: Pipe, most: u64) -> Step needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.read(mut p: Pipe, most: u64) -> Step needs { std.sys.Net } {
     let .Some(fd) = p.fd else { return .Failed }
     let n = std.sys.Net.recv_upto(fd, mut p.rx, most) catch { e => return step_of(e) }
     if n == 0 { .Ended } else { .Moved }
 }
 
 /// Sends `tx` as far as the connection takes it.
-pub fn Pipe.flush(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.flush(mut p: Pipe) -> Step needs { std.sys.Net } {
     let sent: u64 = 0
     let step = Step.Moved
     {
@@ -114,7 +114,7 @@ pub fn Pipe.flush(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Sends `data` from `at` on, without copying it. Returns how far it got.
-pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs { std.sys.Net } {
     let .Some(fd) = p.fd else { return (.Failed, at) }
     let sent = at
     while sent < data.len() {
@@ -126,7 +126,7 @@ pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs {
 }
 
 /// Asks the poller to report when this can be read or written.
-pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bool) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bool) needs { std.sys.Poll } {
     if p.reads == reads && p.writes == writes { return }
     let .Some(fd) = p.fd else { return }
     let known = p.reads || p.writes
@@ -146,7 +146,7 @@ pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bo
 }
 
 /// Tells the other side that nothing more will come.
-pub fn Pipe.finish(p: Pipe) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pipe.finish(p: Pipe) needs { std.sys.Net } {
     if p.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
 }
 
