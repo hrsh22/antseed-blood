@@ -7,6 +7,7 @@
 //   node tools/whole.mjs <antseed checkout, built> [build/gateway]
 //   Set EXPECT_KEY_READS=1 with the local buyer extension to require both
 //   key reads to work without the full gateway.
+//   COUNT_BENCH=1 times the free preflight and a preflight followed by a chat.
 //   COMPARE_REPORT_HELPER=1 repeats the console polls through the helper.
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync, spawn } from 'node:child_process';
@@ -200,6 +201,32 @@ if (process.env.COMPARE_REPORT_HELPER === '1') {
   check('same 20 reports via the helper', running().some(p => p.what === "Antseed's gateway") &&
     delegated.every((r, i) => r.status === 200 && isDeepStrictEqual(JSON.parse(r.answer), JSON.parse(reports[i].answer))), delegated[0]);
   console.log(`     memory with the helper: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+}
+const { estimateAnthropicPromptTokens } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/proxy/count-tokens.js')).href);
+const count = (body) => ask({ path: '/v1/messages/count_tokens', body });
+const expectedCount = (body) => JSON.stringify({ input_tokens: estimateAnthropicPromptTokens(Buffer.from(JSON.stringify(body))) });
+const prompt = { ...chat('repeat this 🔥'), system: 'Привет! 漢字', tools: [{ name: 'find', input_schema: { type: 'object' } }] };
+const counted = await count(prompt);
+check('free preflight matches Antseed', counted.status === 200 && counted.answer === expectedCount(prompt), counted);
+if (process.env.COUNT_BENCH === '1') {
+  for (const [label, body, turn] of [
+    ['500 bytes', chat('test '.repeat(100))],
+    ['100 kB', chat('test '.repeat(20_000))],
+    ['1,000 turns', { model, messages: Array.from({ length: 1_000 }, () => ({ role: 'user', content: 'one more question' })) }],
+    ['preflight + 100 kB chat', chat('test '.repeat(20_000)), true],
+  ]) {
+    const expected = expectedCount(body);
+    const times = [];
+    for (let i = 0; i < 36; i++) {
+      const start = performance.now();
+      const answer = await count(body);
+      if (answer.status !== 200 || answer.answer !== expected) throw new Error('wrong preflight for ' + label);
+      if (turn && (await ask({ body })).status !== 200) throw new Error('chat failed');
+      if (i >= 5) times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    console.log(`     ${label} (31 samples) p50 ${times[15].toFixed(3)} ms, p95 ${times[29].toFixed(3)} ms`);
+  }
 }
 retail.close();
 a = await ask({ key: 'nope', body: chat('hello') });

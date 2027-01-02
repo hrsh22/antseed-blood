@@ -356,6 +356,14 @@ fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os
         s.first_most = 65_536
         s.request_text = .Some(std.text.from_utf8_lossy(s.body.view_range(0, std.num.min(s.body.len(), 65_536))))
     }
+    // Only after authentication, policy, preset expansion and request logging.
+    if s.route.prefix == "/v1/messages/count_tokens" && gateway.count_tokens.count(s.body.view_of()) is .Some(n) {
+        let body = std.bytes.of_str("{\"input_tokens\":$n}")
+        if s.first_most > 0 { s.first.push_bytes(body.view_of()) }
+        g.end(mut s, 200u16, .None)
+        g.answer(mut s, 200u16, [header("x-antseed-gateway-tag", s.tag)], body.view_of())
+        return
+    }
     s.head = s.buyer_head(g.config.buyer_port, g.secret)
     s.since = 0
     if s.route.prefix == gateway.shape.MODELS && (s.route.path == "/v1/models" || s.route.path.starts_with("/v1/models?")) && s.body.is_empty() {

@@ -1,0 +1,30 @@
+namespace gateway.count_tokens
+
+test "word and punctuation runs agree with scalar counts across vector boundaries" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..128 {
+        text.push_byte(i.to_u8())
+        for _ in 0..(i % 12) { text.push_byte(i.to_u8()) }
+    }
+    for _ in 0..3 {
+        for _ in 0..80 { text.push_byte('0') }
+        text.push_str(" hello World! 00.123456789 !!! ??? ;;;; x-xxxxx --_____ ")
+        for _ in 0..80 { text.push_byte('-') }
+        for _ in 0..80 { text.push_byte('a') }
+        text.push_str("  ")
+    }
+    let bytes = text.view_of()
+    for start in 0..64 {
+        for end in 0..64 {
+            let run = bytes[start..bytes.len - end]
+            assert estimate(run) == scalar(run)
+        }
+    }
+}
+
+test "unsupported token estimates return to the buyer" {
+    for text in ["", "null", "[0]", "{", "{}x", r#"{"system":"\ud800"}"#,
+        r#"{"messages":[{"input":{"a":1,"a":2}}]}"#, r#"{"tools":[{"input_schema":1e400}]}"#] {
+        assert count(std.bytes.of_str(text).view_of()) is .None
+    }
+}

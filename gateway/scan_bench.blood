@@ -57,3 +57,33 @@ pub fn bench_read_events(mut b: std.perf.Bencher) -> u64 {
     }
     sum
 }
+
+pub fn bench_count_prompt(mut b: std.perf.Bencher) -> u64 {
+    let s = r#"{"messages":[{"role":"user","content":""#
+    for _ in 0..20_000 { s.push("test ") }
+    s.push(r#""}]}"#)
+    let body = std.bytes.of_str(s)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(gateway.count_tokens.count(body.view_of()) ?? return 0) }
+    sum
+}
+
+pub fn bench_count_turns(mut b: std.perf.Bencher) -> u64 {
+    let s = r#"{"messages":["#
+    for _ in 0..1_000 { s.push(r#"{"role":"user","content":"one more question"},"#) }
+    s.push(r#"{"role":"user","content":"end"}]}"#)
+    let body = std.bytes.of_str(s)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(gateway.count_tokens.count(body.view_of()) ?? return 0) }
+    sum
+}
+
+pub fn bench_count_mixed(mut b: std.perf.Bencher) -> u64 {
+    let s = r#"{"messages":[""#
+    for _ in 0..1_000 { s.push("console.log('12345'); 一二三 42.0 € voilà 🔥 • 你好 token_count 👌 Žluťoučký Äpple 🧑‍💻 ") }
+    s.push(r#""]}"#)
+    let body = std.bytes.of_str(s)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(gateway.count_tokens.count(body.view_of()) ?? return 0) }
+    sum
+}

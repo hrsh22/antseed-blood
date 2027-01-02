@@ -61,6 +61,7 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | | |
 |---|---|
 | Chat, messages, responses, images, speech, models, credits | This gateway |
+| Free prompt token counts | This gateway for supported inputs, otherwise the buyer |
 | Keys, routing rules, presets, spending caps, the log | This gateway |
 | `GET /v1/key`, `GET /v1/key/savings` | This gateway with the local buyer extension, otherwise Antseed's gateway |
 | Console HTML, deep links and built assets | This gateway with a recognized Antseed installation |
@@ -74,6 +75,14 @@ While Antseed's gateway runs, its memory counts too. The timer starts when its l
 Only requests that reach the helper reset it. The next visit after shutdown can take a few extra seconds.
 It stays up while alerts are enabled or a top-up is pending. With an OpenTelemetry endpoint set, it
 answers every request.
+
+### Free prompt estimates
+
+Blood answers `POST /v1/messages/count_tokens` after the usual API key, model and preset checks.
+It reads the conversation once for the estimate, including system text, tool schemas, arguments
+and thinking blocks. It uses the same tokenx 1.3.0 rules as Antseed. Inputs where JavaScript
+serialization matters, including duplicate tool properties and floating-point arguments, go
+to the buyer. Both paths are free. Neither sends the request to a seller or sets billable usage.
 
 ### Leaving the console open
 
@@ -182,6 +191,7 @@ credentials.
 
 ### What is different
 
+- Supported token counts can finish without contacting the buyer, even while it restarts.
 - It accepts one Antseed database version, 24. It refuses a newer one, so update both together.
 - If a stored routing rule can't be read, the request fails. Antseed's gateway ignores the rule.
 - It listens on IPv4 only, and every request gets a connection of its own.
@@ -192,6 +202,8 @@ credentials.
 
 ```sh
 blood test                                                    # no network needed
+blood bench --hw gateway/scan_bench.blood                    # JSON, streams and estimates
+COUNT_BENCH=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # preflights and a full turn
 node --no-warnings tools/compare.mjs ../antseed-upstream      # both gateways side by side
 node --no-warnings tools/children.mjs ../antseed-upstream     # starting and stopping the buyer
 node --no-warnings tools/whole.mjs ../antseed-upstream        # with Antseed's real buyer and a local seller

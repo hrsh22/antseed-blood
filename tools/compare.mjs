@@ -245,6 +245,11 @@ class Buyer {
     req.on('end', () => {
       const body = Buffer.concat(chunks);
       this.requests.push({ method: req.method, url: req.url, headers: req.headers, body: body.length > 4_096 ? `${body.length} bytes` : body.toString('utf8') });
+      if (url.pathname === '/v1/messages/count_tokens') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ input_tokens: estimateAnthropicPromptTokens(body) }));
+        return;
+      }
       const tag = req.headers['x-antseed-attribution-tag'];
       const cost = req.headers['x-test-cost'];
       if (cost) this.spend({ tag, amountUsdc: cost, buyerIdentity: req.headers['x-antseed-buyer-identity'] ?? 'default', purpose: req.headers['x-test-purpose'] });
@@ -305,6 +310,7 @@ function sendRaw(port, text) {
 // --- both gateways ---
 
 const load = (path) => import(pathToFileURL(join(upstream, path)).href);
+const { estimateAnthropicPromptTokens } = await load('apps/cli/dist/proxy/count-tokens.js');
 const { GatewayStore } = await load('apps/cli/dist/gateway/store.js');
 const cli = join(upstream, 'apps/cli/dist/cli/index.js');
 const official = join(root, 'antseed');
@@ -502,6 +508,8 @@ class Side {
 const chat = (body, extra = {}) => ({ headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(body) });
 const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
+const countPath = '/v1/messages/count_tokens';
+const count = (body, options = {}) => one({ key: keys.open.secret, path: countPath, ...chat(body), ...options });
 
 if (only === 'startup') {
   const timings = [[], []];
@@ -916,6 +924,33 @@ const groups = { consoleFiles: {
   'bad cursor': consoleRead('requests?before=xxx'),
   'bad grouping': consoleRead(stats + '&groupBy=day&splitBy=day'),
   'bad status': consoleRead('requests?status=okish'),
+}, counts: {
+  'count a short message': count(ask),
+  'count after preset expansion': count({ ...ask, model: '@preset/support' }),
+  'count an empty conversation': count({ messages: [], tools: [null, {}, 1, false] }),
+  'count a large prompt': count({ ...ask, system: 'test '.repeat(20_000) }),
+  'count long words and numbers crossing vector boundaries': count({ system: Array.from({ length: 128 }, (_, i) =>
+    ' '.repeat(i) + '12345678912345678 ' + 'a'.repeat(i) + '.'.repeat(128 - i) + ' 123456789x !!! !!!!') }),
+  'count nested duplicate fields': count(ask, { body: '{"messages":[{"name":"a","type":"tool_use","name":"long_name","text":"old","text":"new","content":["a","b"]}]}' }),
+  'count a repeated field once': count(ask, { body: '{"messages":"first","mess\\u0061ges":["second",{"text":"end"}]}' }),
+  'count combined text and tool calls': count({
+    model: 'model-a', system: [{ text: 'system\ninstructions' }], messages: [
+      { role: 'user', content: 'hello' }, { role: 'assistant', content: [
+        { type: 'thinking', thinking: 'think about this', signature: 'not text' },
+        { type: 'tool_use', name: 'read_file', input: { path: 'a/b"c', args: [1, true, false, -2, null] } },
+        { type: 'tool_result', name: 'ignored', content: [[{ text: 'good' }], 'ok'] },
+      ] },
+    ], tools: [{ name: 'read_file', description: 'Open a file.', input_schema: {
+      type: 'object', properties: { path: { type: 'string' } }, required: ['path'],
+    } }],
+  }),
+  'count compact tool JSON escapes': count({ messages: [{ input: ['\u0000\n\b\r\t\f\\', '🔥', '漢字', '"', '<>&/\u2029'] }] }),
+  'count CJK and supplementary characters': count({ messages: ['あいうえお カタカナ 한글 漢a🔥 ᄀ ㄱ ㋐ ㌀ ㇀ Ａ 𠀋😎😎'] }),
+  'count language rules and first matching rule': count({ system: 'Übungen žluťoučký zażółć śśśśśśé Straße Æther Œuvres ČČČČČČČ' }),
+  'count Unicode whitespace and control characters': count({ system: '123456789\u00851234567\u00a0yes\u3000ok\ufeffhi\u2000there\u2028okay\u2029x' }),
+  'count repeated punctuation and long numbers': count({ system: ['12345678901234 1,000.99 !!! .... ?! /~_^% --+=', ...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i).repeat(9))] }),
+  'count with an alias and query string': count(ask, { path: '/messages/count_tokens?beta=1', chunked: true }),
+  'count for a key with zero budget': count(ask, { key: keys.zero.secret }),
 }, requests: {
   'health': one({ method: 'GET', path: '/healthz' }),
   'unknown route': one({ method: 'GET', path: '/v1/nope', key: keys.open.secret }),
@@ -946,7 +981,13 @@ const groups = { consoleFiles: {
   }),
   'originator': one({ key: keys.open.secret, ...chat(ask, { originator: 'Codex CLI rs' }) }),
   'messages': one({ key: keys.open.secret, path: '/v1/messages', ...chat({ ...ask, user: 'u-1' }, { 'x-test': 'anthropic' }) }),
-  'count tokens': one({ key: keys.open.secret, path: '/v1/messages/count_tokens', ...chat(ask) }),
+  'count rejects a revoked key': count(ask, { key: keys.revoked.secret }),
+  'count enforces the model list': count(ask, { key: keys.models.secret }),
+  'count malformed JSON': count(ask, { body: '{"messages":[' }),
+  'count unpaired surrogate': count({ system: '\ud800' }),
+  'count JS rounds schema numbers': count(ask, { body: '{"tools":[{"input_schema":{"maximum":1.50}}]}' }),
+  'count JS sorts schema keys': count({ tools: [{ input_schema: { '1': 'hi' } }] }),
+  'count JS collapses duplicate arguments': count(ask, { body: '{"messages":[{"input":{"a":2,"a":3}}]}' }),
   'responses': one({ key: keys.open.secret, path: '/v1/responses', ...chat({ service: 'model-z', model: 'model-a', input: 'hi' }) }),
   'pinned seller': one({ key: keys.open.secret, ...chat({ ...ask, model: `${SELLER}@Model-A` }) }),
   'form': one({
@@ -1201,10 +1242,15 @@ async function runGroup(group, cases, names) {
     // The log is written when the answer ends, which can be a moment after the client has it all.
     await sleep(30);
     await Promise.all(sides.map((side) => until(() => side.rows('SELECT COUNT(*) AS n FROM gateway_requests WHERE finished_at IS NULL')[0].n === 0, 3_000, 'the log').catch(() => {})));
+    const calls = sides.map((side, i) => tidy(side.buyer.requests.slice(seen[i]).filter((r) => !r.url.startsWith('/_antseed/')), side));
+    if (group === 'counts') {
+      assert.equal(answers[0].status, 200, name);
+      assert.deepEqual(calls.map(list => list.length), [1, 0], name);
+    }
     const wrong = onPurpose[name] ? !onPurpose[name](answers[1]) : [
       differ(name, 'the answer', answers),
       // What the alerts of Antseed's own gateway ask is no part of a request.
-      differ(name, 'what the buyer got', sides.map((side, i) => tidy(side.buyer.requests.slice(seen[i]).filter((r) => !r.url.startsWith('/_antseed/')), side))),
+      group !== 'counts' && differ(name, 'what the buyer got', calls),
       differ(name, 'the log', sides.map((side, i) => tidy(side.rows(LOG).slice(logged[i]), side))),
     ].some(Boolean);
     if (group.startsWith('console')) {

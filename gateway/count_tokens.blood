@@ -1,0 +1,273 @@
+/// The free preflight in apps/cli/src/proxy/count-tokens.ts. The estimate
+/// follows tokenx 1.3.0. It never supplies usage or pricing for a paid turn.
+namespace gateway.count_tokens
+
+/// An ASCII run is either whitespace, punctuation or part of a word.
+/// Quotes are part of words in tokenx. Digits alone form a single token.
+priv fn punctuation(c: u8) -> bool {
+    c == '!' || (c >= '#' && c <= '&') || (c >= '(' && c <= '/')
+        || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || (c >= 9u8 && c <= 13u8) }
+
+priv fn cjk(n: u32) -> bool {
+    (n >= 0x4E00u32 && n <= 0x9FFFu32) || (n >= 0x3400u32 && n <= 0x4DBFu32)
+        || (n >= 0x3000u32 && n <= 0x303Fu32) || (n >= 0xFF00u32 && n <= 0xFFEFu32)
+        || (n >= 0x30A0u32 && n <= 0x30FFu32) || (n >= 0x2E80u32 && n <= 0x2EFFu32)
+        || (n >= 0x31C0u32 && n <= 0x31EFu32) || (n >= 0x3200u32 && n <= 0x33FFu32)
+        || (n >= 0xAC00u32 && n <= 0xD7FFu32) || (n >= 0x1100u32 && n <= 0x11FFu32)
+        || (n >= 0x3130u32 && n <= 0x318Fu32) || (n >= 0xA960u32 && n <= 0xA97Fu32)
+}
+
+// The first matching language rule wins. Express characters per token
+// in half units so the 3.5 rule is exact. The default is six characters.
+priv fn per_token(n: u32) -> u64 {
+    match n {
+        // ÀÁÂÄÆÇÈÉÊËÍÎÏÑÓÔÖÙÚÛÜßàáâäæçèéêëíîïñóôöùúûüÿŒœŸẞ
+        0xC0u32 | 0xC1u32 | 0xC2u32 | 0xC4u32 | 0xC6u32 | 0xC7u32 | 0xC8u32 | 0xC9u32 | 0xCAu32
+            | 0xCBu32 | 0xCDu32 | 0xCEu32 | 0xCFu32 | 0xD1u32 | 0xD3u32 | 0xD4u32 | 0xD6u32 | 0xD9u32
+            | 0xDAu32 | 0xDBu32 | 0xDCu32 | 0xDFu32 | 0xE0u32 | 0xE1u32 | 0xE2u32 | 0xE4u32 | 0xE6u32
+            | 0xE7u32 | 0xE8u32 | 0xE9u32 | 0xEAu32 | 0xEBu32 | 0xEDu32 | 0xEEu32 | 0xEFu32 | 0xF1u32
+            | 0xF3u32 | 0xF4u32 | 0xF6u32 | 0xF9u32 | 0xFAu32 | 0xFBu32 | 0xFCu32 | 0xFFu32 | 0x152u32
+            | 0x153u32 | 0x178u32 | 0x1E9Eu32 => 6,
+        // ÝýĄąĆćČčĎďĘęĚěŁłŃńŇňŘřŚśŠšŤťŮůŹźŻżŽž
+        0xDDu32 | 0xFDu32 | 0x104u32 | 0x105u32 | 0x106u32 | 0x107u32 | 0x10Cu32 | 0x10Du32 | 0x10Eu32
+            | 0x10Fu32 | 0x118u32 | 0x119u32 | 0x11Au32 | 0x11Bu32 | 0x141u32 | 0x142u32 | 0x143u32 | 0x144u32
+            | 0x147u32 | 0x148u32 | 0x158u32 | 0x159u32 | 0x15Au32 | 0x15Bu32 | 0x160u32 | 0x161u32 | 0x164u32
+            | 0x165u32 | 0x16Eu32 | 0x16Fu32 | 0x179u32 | 0x17Au32 | 0x17Bu32 | 0x17Cu32 | 0x17Du32 | 0x17Eu32 => 7,
+        _ => 12,
+    }
+}
+
+/// Scan the original text. No array of segments or concatenated conversation.
+/// Length is in UTF-16 units except for CJK runs, measured in Unicode scalars.
+priv fn scalar(text: [u8]) -> u64 {
+    let at: u64 = 0
+    let total: u64 = 0
+    while at < text.len {
+        let b = text[at]
+        if space(b) { at = at + 1; continue }
+        if punctuation(b) {
+            let start = at
+            while at < text.len && punctuation(text[at]) { at = at + 1 }
+            let size = at - start
+            total = total + if size <= 3 { 1 } else { (size + 1) / 2 }
+            continue
+        }
+        let units: u64 = 0
+        let pairs: u64 = 0
+        let digits = true
+        let east = false
+        let divisor: u64 = 12
+        while at < text.len {
+            let c = text[at]
+            if c < 128u8 {
+                if space(c) || punctuation(c) { break }
+                if c < '0' || c > '9' { digits = false }
+                at = at + 1
+            } else {
+                let d = std.bytes.decode_utf8_at(text, at) ?? return 0
+                let code: u32 = d.c
+                at = at + d.len
+                if code == 0xFEFFu32 || (code != 0x85u32 && std.text.is_whitespace(d.c)) { break }
+                if code > 0xFFFFu32 { pairs = pairs + 1; units = units + 1 }
+                digits = false
+                if cjk(code) { east = true }
+                if !east && divisor > 6 { divisor = std.num.min(divisor, per_token(code)) }
+            }
+            units = units + 1
+        }
+        if units == 0 { continue }
+        total = total + if east { units - pairs } else if digits || units <= 3 { 1 } else { (2 * units + divisor - 1) / divisor }
+    }
+    total
+}
+
+/// For ASCII each word up to six bytes and punctuation run up to three
+/// contributes exactly one. Count run starts 64 bytes at a time, then visit
+/// only longer runs to add the remaining tokens.
+priv fn estimate(text: [u8]) -> u64 {
+    if text.len < 64 || !std.bytes.is_ascii(text) { return scalar(text) }
+    let at: u64 = 0
+    let total: u64 = 0
+    while text.len - at >= 64 {
+        let v = std.simd.u8x64.load(text, at)
+        let spaces = std.simd.boolx64.bitmask((v == ' ') | std.simd.u8x64.in_range(v, 9u8, 13u8))
+        let marks = std.simd.boolx64.bitmask((v == '!') | std.simd.u8x64.in_range(v, '#', '&')
+            | std.simd.u8x64.in_range(v, '(', '/') | std.simd.u8x64.in_range(v, ':', '@')
+            | std.simd.u8x64.in_range(v, '[', '`') | std.simd.u8x64.in_range(v, '{', '~'))
+        let words = ~(spaces | marks)
+        // Restart at the beginning of the last run if it could continue.
+        let tail = std.num.max(std.u64.leading_zeros(~words), std.u64.leading_zeros(~marks))
+        if tail == 64 {
+            // A single long run. Consume the rest once, then resume SIMD.
+            let first = at
+            at = at + 64
+            if marks != 0 {
+                while at < text.len && punctuation(text[at]) { at = at + 1 }
+                total = total + (at - first + 1) / 2
+            } else {
+                while at < text.len && !space(text[at]) && !punctuation(text[at]) { at = at + 1 }
+                let i = first
+                while i < at && std.text.is_ascii_digit(text[i]) { i = i + 1 }
+                total = total + if i == at { 1 } else { (at - first + 5) / 6 }
+            }
+            continue
+        }
+        let complete = std.u64.MAX >> tail
+        let w = words & ~(words << 1) & complete
+        let m = marks & ~(marks << 1) & complete
+        total = total + std.u64.popcount(w | m)
+        let two = words & (words >> 1)
+        let four = two & (two >> 2)
+        let long = w & four & (four >> 3)
+        while long != 0 {
+            let i = std.u64.trailing_zeros(long)
+            let n = std.u64.trailing_zeros(~(words >> i))
+            let j: u64 = 0
+            while j < n && std.text.is_ascii_digit(text[at + i + j]) { j = j + 1 }
+            if j < n { total = total + (n - 1) / 6 }
+            long = long & (long - 1)
+        }
+        let pair = marks & (marks >> 1)
+        let many = m & pair & (pair >> 2)
+        while many != 0 {
+            let i = std.u64.trailing_zeros(many)
+            let n = std.u64.trailing_zeros(~(marks >> i))
+            total = total + (n - 1) / 2
+            many = many & (many - 1)
+        }
+        at = at + (64 - tail)
+    }
+    total + scalar(text[at..text.len])
+}
+
+priv struct UseBuyer {}
+
+/// JSON.stringify compacts tool arguments and schemas. Leave ambiguous
+/// numbers, duplicate keys and property reordering to the JavaScript buyer.
+priv fn compact(mut p: std.json.Pull, mut out: std.json.Writer) fails { std.json.Bad, UseBuyer } {
+    match p.peek_kind()? {
+        .Number => {
+            let v = p.read_i64()?
+            if v < -9_007_199_254_740_991i64 || v > 9_007_199_254_740_991i64 { fail UseBuyer {} }
+            out.i64(v)
+        }
+        .Object => {
+            let keys: Map<str, bool> = Map.new()
+            p.enter_object()?
+            out.begin_object()
+            while p.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                if keys.contains(name) || (!name.is_empty() && std.text.is_ascii_digit(name.byte(0))) { fail UseBuyer {} }
+                out.key(name)
+                keys.insert(name, true)
+                compact(mut p, mut out)?
+            }
+            out.end_object()
+        }
+        .Array => {
+            p.enter_array()?
+            out.begin_array()
+            while p.next_elem_kind()? is .Some(_) { compact(mut p, mut out)? }
+            out.end_array()
+        }
+        .Str => out.str(p.read_str()?),
+        .Bool => out.bool(p.read_bool()?),
+        .Null => { p.read_null()?; out.null() }
+    }
+}
+
+priv fn serialized(mut p: std.json.Pull) -> u64 fails { std.json.Bad, UseBuyer } {
+    let out = std.json.Writer.new()
+    compact(mut p, mut out)?
+    estimate(out.view_of())
+}
+
+/// At every level assign each field's contribution separately so the last
+/// duplicate wins. Reuse scratch space only for strings that contain escapes.
+priv fn collect(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> u64 fails { std.json.Bad, UseBuyer } {
+    match p.peek_kind()? {
+        .Str => estimate(p.read_str_bytes(mut scratch)?),
+        .Array => {
+            let total: u64 = 0
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { total = total + collect(mut p, mut scratch)? }
+            total
+        }
+        .Object => {
+            let text: u64 = 0
+            let content: u64 = 0
+            let thinking: u64 = 0
+            let input: u64 = 0
+            let name: u64 = 0
+            let tool = false
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                match std.json.key_str(raw)? {
+                    "text" => text = collect(mut p, mut scratch)?,
+                    "content" => content = collect(mut p, mut scratch)?,
+                    "thinking" => thinking = collect(mut p, mut scratch)?,
+                    "input" => input = serialized(mut p)?,
+                    "type" => {
+                        if p.peek_kind()? is .Str { tool = p.read_str()? == "tool_use" }
+                        else { p.skip_value()?; tool = false }
+                    }
+                    "name" => {
+                        if p.peek_kind()? is .Str { name = estimate(p.read_str_bytes(mut scratch)?) }
+                        else { p.skip_value()?; name = 0 }
+                    }
+                    _ => p.skip_value()?,
+                }
+            }
+            text + content + thinking + input + if tool { name } else { 0 }
+        }
+        _ => { p.skip_value()?; 0 }
+    }
+}
+
+priv fn definitions(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> u64 fails { std.json.Bad, UseBuyer } {
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return 0 }
+    let total: u64 = 0
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(kind) {
+        if !(kind is .Object) { p.skip_value()?; continue }
+        let name: u64 = 0
+        let description: u64 = 0
+        let schema: u64 = 0
+        p.enter_object()?
+        while p.next_field_key()? is .Some(raw) {
+            match std.json.key_str(raw)? {
+                "name" => name = collect(mut p, mut scratch)?,
+                "description" => description = collect(mut p, mut scratch)?,
+                "input_schema" => schema = serialized(mut p)?,
+                _ => p.skip_value()?,
+            }
+        }
+        total = total + name + description + schema
+    }
+    total
+}
+
+priv fn read(body: [u8]) -> u64 fails { std.json.Bad, UseBuyer } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    let scratch = std.bytes.Bytes.new()
+    let system: u64 = 0
+    let messages: u64 = 0
+    let tools: u64 = 0
+    p.enter_object()?
+    while p.next_field_key()? is .Some(raw) {
+        match std.json.key_str(raw)? {
+            "system" => system = collect(mut p, mut scratch)?,
+            "messages" => messages = collect(mut p, mut scratch)?,
+            "tools" => tools = definitions(mut p, mut scratch)?,
+            _ => p.skip_value()?,
+        }
+    }
+    if !p.at_end() { fail UseBuyer {} }
+    system + messages + tools
+}
+
+/// Newlines between fragments delimit runs and contribute zero tokens.
+pub fn count(body: [u8]) -> Option<u64> { .Some(read(body) ?? return .None) }
