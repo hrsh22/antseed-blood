@@ -26,7 +26,7 @@ if (!upstreamArg) {
   process.exit(2);
 }
 const upstream = resolve(upstreamArg);
-const cli = join(upstream, 'apps/cli/dist/cli/index.js');
+const cli = process.env.BLOOD_BUYER_CLI ? resolve(process.env.BLOOD_BUYER_CLI) : join(upstream, 'apps/cli/dist/cli/index.js');
 const root = mkdtempSync(join(tmpdir(), 'antseed-blood-whole-'));
 const home = join(root, 'home');
 const data = join(home, 'data');

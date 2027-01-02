@@ -1,0 +1,99 @@
+// Build an optional buyer from a built checkout. Never patch the checkout,
+// installed packages, or the gateway's default CLI.
+import { execFileSync } from 'node:child_process';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
+const cli = join(upstream, 'apps/cli');
+const read = path => readFileSync(path, 'utf8');
+function replace(source, from, to, count = 1) {
+  if (source.split(from).length !== count + 1) throw new Error(`Unexpected Antseed build at ${from}`);
+  return source.replaceAll(from, () => to);
+}
+
+function requests(source) {
+  if (source.includes('function encodeRewrittenJsonBody(obj, headers)')) {
+    source = replace(source, 'encodeRewrittenJsonBody(obj, headers)', 'encodeRewrittenJsonBody(original, obj, headers)', 5);
+    source = replace(source, '= encodeRewrittenJsonBody(original, obj, headers)', '= encodeRewrittenJsonBody(body, obj, headers)', 4);
+    source = replace(source, 'encodeRewrittenJsonBody(obj, request.headers)', 'encodeRewrittenJsonBody(request.body, obj, request.headers, true)');
+  } else {
+    // The local CLI already retains a parsed body. Transfer that exact value
+    // when Blood certifies the bytes round-trip unchanged. Any normalization
+    // by JSON.stringify must still be parsed from the final wire bytes.
+    source = replace(source, 'completionBodies.set(rewritten, {});',
+      'completionBodies.set(rewritten, encoded ? { parsed: obj } : {});');
+    source = replace(source, 'encodeRewrittenJsonBody(request.body, rest, request.headers)', 'encodeRewrittenJsonBody(request.body, rest, request.headers, true)');
+  }
+  source = replace(source, 'function encodeRewrittenJsonBody(original, obj, headers)', 'function encodeRewrittenJsonBody(original, obj, headers, strip = false)');
+  return "import { rewrite } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
+    'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
+}
+
+function identity(source) {
+  source = replace(source, 'syntheticSessionKeyFromBody(body)', 'syntheticSessionKeyFromBody(body, rawBody)');
+  source = replace(source, 'syntheticSessionKeyFromBody(parsedBody)', 'syntheticSessionKeyFromBody(parsedBody, rawBody)');
+  source = replace(source, 'extractConversationIdentity(headers, parsedBody)', 'extractConversationIdentity(headers, parsedBody, rawBody)');
+  // Later turns can dwarf the selected prefix. Use Antseed's small parsed
+  // slice there, avoiding a second walk through an unrelated history.
+  const before = 'const stablePrefix = JSON.stringify(candidate.slice(0, index + 1));';
+  return "import { session } from './blood.mjs';\n" + replace(source, before, `if (rawBody && index + 1 === candidate.length) {
+                const digest = session(rawBody, candidate === body['input'], index);
+                if (digest) return 'synthetic-' + digest;
+            }
+            ${before}`);
+}
+
+function proxy(source) {
+  return replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
+    'extractConversationIdentity(serializedReq.headers, conversationBody, serializedReq.body)');
+}
+
+const build = join(root, 'build');
+const target = join(build, 'buyer-cli');
+const marker = '.blood-buyer';
+if (existsSync(target) && !existsSync(join(target, marker))) throw new Error(`Unrecognized directory ${target}`);
+const manifest = JSON.parse(read(join(cli, 'package.json')));
+if (manifest.version !== '0.1.294') throw new Error('Expected Antseed CLI 0.1.294');
+mkdirSync(build, { recursive: true });
+const stage = mkdtempSync(join(build, 'buyer-'));
+const dist = join(stage, 'dist');
+const modules = join(dist, 'proxy');
+function run(program, args) {
+  execFileSync(program, args, { cwd: root, stdio: 'inherit' });
+}
+try {
+  cpSync(join(cli, 'dist'), dist, { recursive: true, dereference: true });
+  copyFileSync(join(cli, 'package.json'), join(stage, 'package.json'));
+  // pnpm may install a dependency at the package level or hoist it.
+  for (const name of Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies })) {
+    const dep = [cli, dirname(cli), upstream].map(base => join(base, 'node_modules', name)).find(existsSync);
+    if (!dep && manifest.optionalDependencies?.[name]) continue;
+    if (!dep) throw new Error('Missing CLI dependency ' + name);
+    const local = join(stage, 'node_modules', name);
+    mkdirSync(dirname(local), { recursive: true });
+    symlinkSync(dep, local, 'dir');
+  }
+  for (const [name, patch] of [['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy]]) {
+    const file = join(modules, name + '.js');
+    writeFileSync(file, patch(read(file)));
+    run(process.execPath, ['--check', file]);
+  }
+  copyFileSync(join(root, 'tools/buyer/bridge.mjs'), join(modules, 'blood.mjs'));
+  const lib = join(stage, 'libbuyer.a');
+  run('blood', ['--frozen', 'build', 'buyer', '--emit', 'staticlib', '--emit-header', join(stage, 'buyer.h'), '-o', lib]);
+  const include = process.env.NODE_INCLUDE_DIR ?? resolve(dirname(process.execPath), '../include/node');
+  run(process.env.CC ?? 'cc', ['-O3', '-Wall', '-Wextra', '-Werror', '-std=c11', '-fPIC', '-I', stage, '-I', include,
+    'tools/buyer/addon.c', lib, ...(process.platform === 'darwin' ? ['-bundle', '-undefined', 'dynamic_lookup'] : ['-shared', '-lm', '-ldl', '-pthread']),
+    '-o', join(modules, 'buyer.node')]);
+  run(process.execPath, [join(modules, 'blood.mjs')]);
+  chmodSync(join(dist, 'cli/index.js'), 0o755);
+  writeFileSync(join(stage, marker), 'Generated by tools/build-buyer.mjs\n');
+  rmSync(target, { recursive: true, force: true });
+  renameSync(stage, target);
+  console.log(join(target, 'dist/cli/index.js'));
+} finally {
+  rmSync(stage, { recursive: true, force: true });
+}

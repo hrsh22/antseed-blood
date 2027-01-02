@@ -236,6 +236,29 @@ credentials.
 - Alerts about refused requests or missing credits aren't sent for requests it answers itself. Other alerts can come a little later.
 - Open video jobs and open chats don't see each other's reserved amounts, so together they can go slightly over a cap.
 
+## Optional buyer build
+
+The gateway still runs the official CLI by default. To try the native buyer operations, start with
+a built Antseed 0.1.294 checkout (see Tests below), Node 24 with its headers and a C compiler.
+Run these from the repository root. Set `NODE_INCLUDE_DIR` if `node_api.h` is installed elsewhere.
+
+```sh
+node tools/build-buyer.mjs ../antseed-upstream
+node --no-warnings tools/buyer.mjs ../antseed-upstream
+BLOOD_BUYER_CLI=build/buyer-cli/dist/cli/index.js node --no-warnings tools/whole.mjs ../antseed-upstream
+```
+
+Pass `--antseed "$PWD/build/buyer-cli/dist/cli/index.js"` to the gateway to use this copy.
+Omit the flag to switch back. The build copies the CLI into `build/buyer-cli` and links to its
+dependencies, so keep the checkout in place. Rebuild after changing it. The installer checks
+the CLI version and expected call sites and leaves the source and installed CLI untouched.
+
+Blood reads compact JSON, edits the model and service, strips client routing options and computes
+synthetic conversation keys for first turns. Antseed still chooses the target and the genuine user
+turn. Ambiguous JSON encodings go through the original serializer. Later turns use the original
+short prefix without scanning the rest of the conversation. Add `BENCH=1` to the buyer test command
+for alternating timings that include Node-API overhead. The fixtures run locally without a provider.
+
 ## Tests
 
 ```sh

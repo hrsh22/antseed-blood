@@ -1,0 +1,172 @@
+/// apps/cli/src/proxy/request-utils.ts and conversation-identity.ts.
+/// Only splice byte ranges which JSON.stringify would reproduce exactly.
+/// All unsupported spellings go back to the original JS implementation.
+namespace buyer
+
+@derive(Copy)
+priv struct UseJS {}
+
+priv fn name_of(raw: [u8]) -> str fails { std.json.Bad, UseJS } {
+    // JS enumerates integer property names before other properties.
+    if raw.len > 0 && std.text.is_ascii_digit(raw[0]) { fail UseJS {} }
+    if std.bytes.find_byte(raw, 0, raw.len, '\\') != raw.len { fail UseJS {} }
+    std.json.key_str(raw)?
+}
+
+// Most message objects have only these fields. Mark them directly to
+// avoid allocating and hashing two keys per turn of a long conversation.
+priv fn message_field(raw: [u8]) -> u64 {
+    if std.bytes.eq(raw, "role") { return 1 }
+    if std.bytes.eq(raw, "content") { return 2 }
+    if std.bytes.eq(raw, "type") { return 4 }
+    if std.bytes.eq(raw, "text") { return 8 }
+    0
+}
+
+/// Size in compact JSON, counting structural punctuation but no whitespace.
+/// A size equal to the source span means this subtree can be copied verbatim.
+priv fn size(mut p: std.json.Pull, src: [u8]) -> u64 fails { std.json.Bad, UseJS } {
+    let start = std.json.skip_ws(src, p.offset())
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let keys: Map<str, bool> = Map.new()
+            let n: u64 = 2
+            let seen: u64 = 0
+            while p.next_field_key()? is .Some(raw) {
+                let flag = message_field(raw)
+                if flag != 0 {
+                    if (seen & flag) != 0 { fail UseJS {} }
+                    seen = seen | flag
+                } else {
+                    let key = name_of(raw)?
+                    if keys.contains(key) { fail UseJS {} }
+                    keys.insert(key, true)
+                }
+                if n > 2 { n = n + 1 }
+                n = n + raw.len + 3
+                n = n + size(mut p, src)?
+            }
+            n
+        }
+        .Array => {
+            p.enter_array()?
+            let n: u64 = 2
+            while p.next_elem_kind()? is .Some(_) {
+                if n > 2 { n = n + 1 }
+                n = n + size(mut p, src)?
+            }
+            n
+        }
+        .Number => {
+            let v = p.read_i64()?
+            if v < -9_007_199_254_740_991i64 || v > 9_007_199_254_740_991i64 || (v == 0i64 && src[start] == '-') { fail UseJS {} }
+            p.offset() - start
+        }
+        .Str => {
+            p.skip_value()?
+            let end = p.offset()
+            let i = std.bytes.find_byte(src, start, end, '\\')
+            while i < end {
+                if i + 1 >= end || src[i + 1] == 'u' || src[i + 1] == '/' { fail UseJS {} }
+                i = std.bytes.find_byte(src, i + 2, end, '\\')
+            }
+            end - start
+        }
+        .Bool => if p.read_bool()? { 4 } else { 5 },
+        .Null => { p.read_null()?; 4 }
+    }
+}
+
+fn put(mut dst: [u8], mut at: u64, bytes: [u8]) fails { UseJS } {
+    if at > dst.len || bytes.len > dst.len - at { fail UseJS {} }
+    let end = dst.len
+    at = at + std.slice.copy_from(mut dst[at..end], bytes)
+}
+
+priv fn field(mut out: [u8], mut at: u64, key: [u8], value: [u8]) fails { UseJS } {
+    if at > 1 { put(mut out, mut at, [','])? }
+    put(mut out, mut at, ['"'])?
+    put(mut out, mut at, key)?
+    put(mut out, mut at, ['"', ':'])?
+    put(mut out, mut at, value)?
+}
+
+/// The buyer chooses the target. Only model/service spelling and stripping
+/// client-only routing options are allowed to change the outgoing body.
+priv fn edit(src: [u8], model: [u8], service: [u8], strip: bool, mut out: [u8]) -> u64 fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    let keys: Map<str, bool> = Map.new()
+    let at: u64 = 0
+    put(mut out, mut at, ['{'])?
+    while p.next_field_key()? is .Some(raw) {
+        let key = name_of(raw)?
+        if keys.contains(key) { fail UseJS {} }
+        keys.insert(key.clone(), true)
+        if strip && key == "routing" { p.skip_value()?; continue }
+        if (key == "model" && model.len != 0) || (key == "service" && service.len != 0) {
+            p.skip_value()?
+            if key == "model" { field(mut out, mut at, key, model)? }
+            else { field(mut out, mut at, key, service)? }
+        } else {
+            let start = std.json.skip_ws(src, p.offset())
+            let n = size(mut p, src)?
+            if p.offset() != start + n { fail UseJS {} }
+            field(mut out, mut at, key, src[start..p.offset()])?
+        }
+    }
+    if !p.at_end() { fail UseJS {} }
+    if !keys.contains("model") && model.len != 0 { field(mut out, mut at, "model", model)? }
+    if !keys.contains("service") && service.len != 0 { field(mut out, mut at, "service", service)? }
+    put(mut out, mut at, ['}'])?
+    at
+}
+
+@export("antseed_rewrite")
+pub fn rewrite(src: [u8], model: [u8], service: [u8], strip: bool, mut out: [u8]) -> u64 {
+    edit(src, model, service, strip, mut out) ?? 0
+}
+
+/// Antseed identifies the first genuine turn. Hash the original array
+/// through that turn without re-encoding the history or changing its key.
+priv fn prefix(src: [u8], input: bool, last: u64) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_object()?
+    let start: u64 = 0
+    let end: u64 = 0
+    while p.next_field_key()? is .Some(raw) {
+        if !std.json.key_eq(raw, if input { "input" } else { "messages" }) { p.skip_value()?; continue }
+        if end != 0 { fail UseJS {} }
+        start = std.json.skip_ws(src, p.offset())
+        p.enter_array()?
+        let count: u64 = 0
+        let n: u64 = 1
+        while p.next_elem_kind()? is .Some(_) {
+            if count <= last {
+                if count > 0 { n = n + 1 }
+                n = n + size(mut p, src)?
+                if count == last { end = p.offset() }
+            } else { p.skip_value()? }
+            count = count + 1
+        }
+        if end != start + n { fail UseJS {} }
+    }
+    if end == 0 || !p.at_end() { fail UseJS {} }
+    (start, end)
+}
+
+@export("antseed_session")
+pub fn session(src: [u8], input: bool, last: u64, mut out: [u8]) -> u64 {
+    let (start, end) = prefix(src, input, last) ?? return 0
+    if out.len < 32 { return 0 }
+    let h = std.crypto.Sha256.new()
+    h.update(src[start..end])
+    h.update([']'])
+    let digest = h.finish()
+    for i in 0..16 {
+        out[i * 2] = std.enc.hex_digit_lower(digest[i].to_u64() >> 4)
+        out[i * 2 + 1] = std.enc.hex_digit_lower(digest[i].to_u64())
+    }
+    32
+}

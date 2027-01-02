@@ -1,0 +1,95 @@
+// Differential tests against a built Antseed checkout. Use BENCH=1 for times.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
+const stock = resolve(upstream, 'apps/cli/dist/proxy');
+const buyer = resolve('build/buyer-cli/dist/proxy');
+const load = (base, file) => import(pathToFileURL(resolve(base, file)));
+const native = await load(buyer, 'blood.mjs');
+const json = obj => new TextEncoder().encode(JSON.stringify(obj));
+const timings = [];
+function compare(name, original, migrated, iterations = 1) {
+  assert.deepEqual(migrated(), original(), name);
+  if (!process.env.BENCH) return;
+  const groups = [[], []];
+  const functions = [original, migrated];
+  for (let i = -25; i < 101; i++) {
+    for (const j of i % 2 ? [0, 1] : [1, 0]) {
+      const fn = functions[j];
+      const start = performance.now();
+      for (let k = 0; k < iterations; k++) fn();
+      if (i >= 0) groups[j].push((performance.now() - start) * 1000 / iterations);
+    }
+  }
+  const [a, b] = groups.map(group => group.sort((a, b) => a - b));
+  timings.push([name, a[50], b[50], a[95], b[95], a[50] / b[50]].map(n => typeof n === 'number' ? n.toFixed(3) : n).join('\t'));
+}
+
+const [original, migrated] = await Promise.all([stock, buyer].map(async dir => ({
+  ...await load(dir, 'request-utils.js'), ...await load(dir, 'conversation-identity.js'),
+})));
+const target = 'a'.repeat(40) + '@model-a';
+const headers = { 'content-type': 'application/json', originator: 'fixture' };
+function request(body) {
+  return { method: 'POST', path: '/v1/chat/completions', headers: { ...headers, 'content-length': String(body.length) }, body };
+}
+function route(api, raw) {
+  const req = request(raw);
+  const options = api.takeRoutingOptions(req);
+  const { body, headers } = options.request ?? req;
+  const alias = api.substituteRoutedModelAlias(body, headers, target);
+  const pinned = api.rewritePeerPinnedServiceInBody(alias.body, alias.headers);
+  return [options, alias, pinned, api.extractRequestedService({ ...req, ...pinned })];
+}
+function checkBody(raw) {
+  const read = api => [
+    route(api, raw), api.rewriteRoutedServiceInBody(raw, headers, 'new\n"😀'),
+    api.overrideRoutedModelInBody(raw, headers, 'pinned'),
+    api.extractConversationIdentity(headers, JSON.parse(new TextDecoder().decode(raw)), raw),
+  ];
+  assert.deepEqual(read(migrated), read(original));
+}
+const first = { role: 'user', content: 'How does this work?\n"😀\\ok' };
+for (const field of ['messages', 'input']) {
+  const messages = [{ role: 'system', content: 'text' }, first, { role: 'assistant', content: 'more' }];
+  const obj = { service: 'antseed', [field]: messages, routing: { invalid: true }, stream: false };
+  const raw = json(obj);
+  assert.equal(native.session(raw, field === 'input', 1), createHash('sha256').update(json(messages.slice(0, 2))).digest('hex').slice(0, 32));
+  const { routing, ...rest } = obj;
+  assert.deepEqual(native.rewrite(raw, rest, true), json(rest));
+  checkBody(raw);
+}
+for (const model of [{ model: 'antseed' }, { service: target }, { model: target, service: target }, { model: target, service: 'keep' }]) {
+  for (const extra of [null, [1, true, -7], 'Ω', { count: 42 }, { '__a': '\u0000' }, 0.5, 'x'.repeat(5000)]) {
+    checkBody(json({ ...model, messages: [first], extra }));
+  }
+}
+for (const extra of ['1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '{"z":0,"2":true}', '"\\u0061"', '"\\ud800"', '"\\/"', '[1, 2]']) {
+  const raw = Buffer.from(`{"model":"antseed","messages":[{"role":"user","content":"hello","extra":${extra}}]}`);
+  assert.equal(native.rewrite(raw, { model: target }, false), null, extra);
+  assert.equal(native.session(raw, false, 0), null, extra);
+  checkBody(raw);
+}
+for (const input of ['{"model":"a","model":"antseed"}', '{"rout\\u0069ng":true,"model":"antseed"}', '{"__proto__":5,"model":"antseed"}']) checkBody(Buffer.from(input));
+for (const raw of [Buffer.from('{'), Buffer.from('null'), Buffer.from('[]')]) assert.deepEqual(route(migrated, raw), route(original, raw));
+const broken = Buffer.from('{"model":"antseed","messages":[{"role":"user","content":"x"}]}');
+broken[broken.indexOf('x')] = 255;
+checkBody(broken);
+const history = { model: 'antseed', messages: Array.from({ length: 1000 }, (_, i) => ({
+  role: i % 2 ? 'assistant' : 'user', content: 'abc '.repeat(20),
+})) };
+const long = json(history);
+compare('route history', () => route(original, long), () => route(migrated, long));
+compare('identify history', () => original.extractConversationIdentity(headers, history), () => migrated.extractConversationIdentity(headers, history, long), 50);
+for (const n of [32, 100000, 1000000]) {
+  const obj = { model: 'antseed', messages: [{ role: 'user', content: 'a'.repeat(n) }], stream: true };
+  const raw = json(obj);
+  const runs = n < 100 ? 100 : 1;
+  compare('route ' + n, () => route(original, raw), () => route(migrated, raw), runs);
+  compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
+}
+console.log('ok   request transformations and conversation identities');
+if (timings.length) console.log(['µs/op\tJS p50\tBlood p50\tJS p95\tBlood p95\tspeedup', ...timings].join('\n'));

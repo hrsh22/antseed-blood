@@ -1,0 +1,6 @@
+/// Pure operations called synchronously by the opt-in Antseed buyer.
+Package {
+    name: "buyer"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["antseed_*"] }
+}
