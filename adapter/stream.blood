@@ -26,18 +26,22 @@ fn chat(mut b: std.bytes.Bytes, kind: u32, id: [u8], model: [u8], created: u64, 
     b.push_str("},\"finish_reason\":null}]}\n\n")
 }
 
-fn messages(mut b: std.bytes.Bytes, kind: u32, index: u64, delta: [u8]) {
+pub fn messages_prefix(mut b: std.bytes.Bytes, kind: u32, index: u64) {
     b.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
     b.push_u64(index)
     b.push_str(",\"delta\":{\"type\":")
     if kind == 3u32 { b.push_str("\"text_delta\",\"text\":") }
     else if kind == 4u32 { b.push_str("\"thinking_delta\",\"thinking\":") }
     else { b.push_str("\"input_json_delta\",\"partial_json\":") }
+}
+
+fn messages(mut b: std.bytes.Bytes, kind: u32, index: u64, delta: [u8]) {
+    messages_prefix(mut b, kind, index)
     std.json.push_str_bytes(mut b, delta)
     b.push_str("}}\n\n")
 }
 
-fn responses(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64, delta: [u8]) {
+pub fn responses_prefix(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64) {
     b.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":")
     b.push_u64(seq)
     b.push_str(",\"output_index\":")
@@ -45,6 +49,10 @@ fn responses(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64, delta: [u8]
     b.push_str(",\"item_id\":")
     std.json.push_str_bytes(mut b, id)
     b.push_str(",\"content_index\":0,\"delta\":")
+}
+
+fn responses(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64, delta: [u8]) {
+    responses_prefix(mut b, id, seq, index)
     std.json.push_str_bytes(mut b, delta)
     b.push_str(",\"logprobs\":[]}\n\n")
 }

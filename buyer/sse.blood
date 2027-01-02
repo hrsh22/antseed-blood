@@ -33,7 +33,7 @@ pub fn frames(src: [u8], source: u32, dest: u64) -> bool needs { Events } {
                 let sent = false
                 if source != 0u32 {
                     let (at, n) = event_text(block, source == 1u32) ?? (0, 0)
-                    if at != 0 {
+                    if at != 0 && std.bytes.find_byte(block, at, at + n, '\\') == at + n {
                         if !Events.push(dest, "", block[at..at + n], true) { return false }
                         sent = true
                     }

@@ -5,9 +5,8 @@ pub fn delta(kind: u32, id: [u8], model: [u8], number: u64, index: u64, text: [u
     adapter.delta(kind, id, model, number, index, text, mut out)
 }
 
-priv fn token(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
+fn token(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
     let raw = p.read_str_raw()?
-    if std.bytes.find_byte(raw, 0, raw.len, '\\') != raw.len { fail UseJS {} }
     let n = raw.len
     (p.offset() - 1 - n, n)
 }
@@ -31,8 +30,14 @@ priv fn text_delta(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, Use
 }
 
 fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
-    let event = if anthropic { "event: content_block_delta\n" } else { "event: response.output_text.delta\n" }
-    let start = if std.bytes.starts_with(src, event) { event.len } else { 0 }
+    let event = if anthropic { "event: content_block_delta" } else { "event: response.output_text.delta" }
+    let start: u64 = 0
+    if std.bytes.starts_with(src, event) {
+        start = event.len
+        if start < src.len && src[start] == '\r' { start += 1 }
+        if start == src.len || src[start] != '\n' { fail UseJS {} }
+        start += 1
+    }
     if !std.bytes.starts_with(src[start..src.len], "data:") { fail UseJS {} }
     let base = start + 5
     if std.bytes.find_byte(src, base, src.len, '\n') != src.len { fail UseJS {} }

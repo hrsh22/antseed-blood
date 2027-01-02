@@ -170,11 +170,31 @@ function streams() {
   source = replace(source, lifecycle, 'const { adaptChunk, failStream, outcome } = streamFlow(normalizer, renderer, STREAM_CUT_OFF);\n');
   source = replace(source, 'outcome: () => ending,', 'outcome,');
   source = replace(source, 'return [...emitted];', 'return emitted;');
-  source = replace(source, 'render(events, chunk) {\n            const chunks = [];', `textRun(data, anthropic) {
-            return textRun(data, anthropic, responseId || fallbackId, responseModel, createdTimestamp);
+  source = replace(source, 'render(events, chunk) {\n            const chunks = [];', `textRun(data, normalizer) {
+            return textRun(data, normalizer, 0, createdTimestamp, 0, '', responseId || fallbackId, responseModel);
         },
         render(events, chunk) {
             const chunks = [];`);
+  source = replace(source, 'render(events, chunk) {\n            const emitted = [];', `textRun(data, normalizer) {
+            if (openTextIndex === null || openToolIndex !== null || heldTools.size) return null;
+            return textRun(data, normalizer, 1, 0, openTextIndex);
+        },
+        render(events, chunk) {
+            const emitted = [];`);
+  source = replace(source, 'render(events, chunk, outcome) {', `textRun(data, normalizer) {
+            if (!outputStarted || messageOutputIndex === null) return null;
+            const run = textRun(data, normalizer, 2, sequenceNumber, messageOutputIndex, getMessageId());
+            if (!run) return null;
+            textBuffer += run[1];
+            sequenceNumber += run[2];
+            lastWritten = 'text';
+            return run[0];
+        },
+        render(events, chunk, outcome) {`);
+  source = replace(source, 'feed(chunk) {\n            emitted.length = 0;', `source: 0, parser, scanner: parser.scanner,
+        readyForText() { return responseStarted && parser.readyForText(); },
+        feed(chunk) {
+            emitted.length = 0;`);
   const utils = join(modules, 'blood-utils');
   mkdirSync(join(utils, 'node_modules'), { recursive: true });
   for (const dep of ['tokenx', '@antseed/protocol']) {
@@ -184,6 +204,11 @@ function streams() {
     symlinkSync(path, local, 'dir');
   }
   let scanner = read(join(adapter, 'dist/utils.js'));
+  scanner = replace(scanner, 'getModel: () => model,', `getModel: () => model, scanner: sseBlocks,
+        readyForText() {
+            return !sawDoneMarker && finishReason === null && !heldReasoning && sseBlocks.aligned &&
+                !sseBlocks._partial && !sseBlocks._block.length;
+        },`);
   scanner = replace(scanner, "from './speech-audio.js'", 'from ' + JSON.stringify(pathToFileURL(join(adapter, 'dist/speech-audio.js')).href));
   scanner = replace(scanner, "const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';", '');
   scanner = replace(scanner, 'for (const block of sseBlocks.push(decoded)) {\n                const event = parseSseBlock(block);',
@@ -210,9 +235,9 @@ function streams() {
   source = parts.map((part, i) => {
     const feed = 'feed(chunk) {\n            const emitted = [];';
     const ready = i === 0 ? 'finishReason === null' : 'streamedText';
-    part = replace(part, feed, `anthropic: ${i === 0},
+    part = replace(part, feed, `source: ${i + 1}, scanner: sseBlocks,
         readyForText() {
-            return responseStarted && ${ready} && sseBlocks.aligned && !sseBlocks.pendingSize &&
+            return responseStarted && ${ready} && sseBlocks.aligned &&
                 !sseBlocks._partial && !sseBlocks._block.length;
         },
         ${feed}`);

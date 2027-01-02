@@ -142,21 +142,65 @@ export function streams(original, migrated, native, compare) {
         check([start[from], choice({}, reason), end[chat][1]]);
         check([start[from], tokens[0], choice({}, reason), end[chat][1]]);
       }
-      if (to === chat) {
+      {
         const run = Buffer.concat(Array.from({ length: 64 }, (_, i) => text[from](i % 2 ? '世界' : 'a')));
-        assert.ok(native.textRun(run, from === messages, 'id', 'model', 1));
         const mixed = Buffer.concat([run, ...end[from]]);
-        assert.equal(native.textRun(mixed, from === messages, 'id', 'model', 1), null);
+        const protocols = [chat, messages, responses];
+        const normalizer = { source: protocols.indexOf(from), parser: { getId: () => info.id, getModel: () => info.model } };
+        const convert = data => native.textRun(data, normalizer, protocols.indexOf(to), 17, 3, 'msg', info.id, info.model);
+        for (const bad of [mixed, malformed, tokens[3], run.subarray(0, -1),
+          Buffer.from(tokens[0].toString().replace('{', '{"err\\u006fr":true,')),
+          Buffer.concat([run, block('error', { error: { message: 'stop' } })])]) {
+          assert.equal(convert(bad), null);
+          check([start[from], tokens[0], bad, tokens[1], ...end[from]]);
+        }
+        if (from === chat) {
+          for (const extra of [{ id: 'changed' }, { model: 'changed' },
+            { usage: { prompt_tokens: 43, completion_tokens: 37 } },
+            { choices: [{ delta: { content: 'x', reasoning: 'thought' } }] }]) {
+            const part = frame({ ...info, choices: [{ delta: { content: 'text' } }], ...extra });
+            assert.equal(convert(part), null);
+            check([start[from], tokens[0], Buffer.concat([run, part]), ...end[from]]);
+          }
+          check([start[chat], tokens[0], choice({ reasoning_content: '__ENCRYPTED_' }), run, ...end[chat]]);
+          check([start[chat], tokens[0], ...end[chat], run]);
+        }
+        check([start[from], tokens[0], text[from](''), run, ...end[from]]);
+        const unicode = Buffer.from(tokens[0].toString().replace('hello', '\\ud83d\\ude80\\/\\u0022\\u0000'));
+        assert.ok(convert(unicode));
+        check([start[from], tokens[0], unicode, ...end[from]]);
         check([start[from], tokens[0], run, mixed]);
         check([start[from], tokens[0], run.subarray(0, 12), run.subarray(12), ...end[from]]);
-        const batch = create => {
+        const batch = (create, frames) => {
           const adapter = create(options);
           adapter.adaptChunk(chunk(start[from]));
           adapter.adaptChunk(chunk(tokens[0]));
-          return () => adapter.adaptChunk(chunk(run));
+          return () => adapter.adaptChunk(chunk(frames));
         };
-        compare('64 text events ' + from + ' → Chat', batch(original), batch(migrated));
+        const special = Buffer.from(text[from]('line\n"\\😀').toString().replaceAll('\n', '\r\n').repeat(64));
+        for (const [name, frames] of [['plain', run], ['escaped CRLF', special]]) {
+          const result = convert(frames);
+          assert.ok(result);
+          if (to === responses) {
+            assert.equal(result[1], name === 'plain' ? 'a世界'.repeat(32) : 'line\n"\\😀'.repeat(64));
+            assert.equal(result[2], 64);
+          }
+          check([start[from], tokens[0], frames, tokens[1], frames, ...end[from]]);
+          compare('64 ' + name + ' ' + from + ' → ' + to, batch(original, frames), batch(migrated, frames));
+        }
       }
+      const calls = from === responses ? [
+        block('response.output_item.added', { output_index: 1, item: { type: 'function_call', call_id: 'id', name: 'f' } }),
+        block('response.function_call_arguments.delta', { output_index: 1, delta: 'a' }),
+      ] : tools[from].slice(from === chat ? 2 : 1, from === chat ? 4 : 3);
+      const manyCalls = Buffer.concat(Array(64).fill(calls[1]));
+      check([start[from], ...calls, manyCalls, ...end[from]]);
+      const args = create => {
+        const adapter = create(options);
+        for (const item of [start[from], ...calls]) adapter.adaptChunk(chunk(item));
+        return () => adapter.adaptChunk(chunk(manyCalls));
+      };
+      compare('64 arguments ' + from + ' → ' + to, args(original), args(migrated));
       const token = chunk(text[from](' Δ'));
       function steady(create) {
         const adapter = create(options);

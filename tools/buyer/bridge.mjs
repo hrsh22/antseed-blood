@@ -209,13 +209,17 @@ function appendFragment(scanner, data, old) {
   return buffer.length === size ? buffer : buffer.subarray(0, size);
 }
 
+function completeBlock(data) {
+  const n = data.length;
+  return n >= 2 && data[n-1] === 10 && (data[n-2] === 10 || (data[n-2] === 13 && data[n-3] === 10));
+}
+
 export function readEvents(scanner, decoder, bytes, done, source, parse) {
   if (!bytes.length && !done) return [];
   const old = scanner.pendingSize || 0;
   const data = old ? appendFragment(scanner, bytes, old) : bytes;
   const n = data.length;
-  const complete = n >= 2 && data[n-1] === 10 && (data[n-2] === 10 || (data[n-2] === 13 && data[n-3] === 10));
-  if (!complete && !done) {
+  if (!done && !completeBlock(data)) {
     const end = native.boundary(data, old);
     if (!end) {
       if (!old) appendFragment(scanner, bytes, 0);
@@ -440,9 +444,17 @@ export function streamFlow(normalizer, renderer, cutOff) {
   const outcome = () => endings[state];
   const adaptChunk = chunk => {
     if (state >= 4) return renderer.render([], chunk, outcome());
-    if ((state & 1) && !chunk.done && renderer.textRun && normalizer.readyForText?.()) {
-      const data = renderer.textRun(chunk.data, normalizer.anthropic);
+    if ((state & 1) && !chunk.done && completeBlock(chunk.data) && normalizer.readyForText()) {
+      const scanner = normalizer.scanner;
+      let input = chunk.data;
+      if (scanner.pendingSize) {
+        input = appendFragment(scanner, input, scanner.pendingSize);
+        scanner.pendingSize = 0;
+        scanner.pendingBytes = null;
+      }
+      const data = renderer.textRun(input, normalizer);
       if (data) return [{ requestId: chunk.requestId, data, done: chunk.done }];
+      if (input !== chunk.data) chunk = { ...chunk, data: input };
     }
     const events = normalizer.feed(chunk);
     let flags = chunk.done ? 64 : 0;
@@ -478,9 +490,13 @@ export function streamFlow(normalizer, renderer, cutOff) {
   return { adaptChunk, failStream, outcome };
 }
 
-export function textRun(data, anthropic, id, model, created) {
-  if (!id.isWellFormed() || !model.isWellFormed()) return null;
-  return native.chatRun(data, anthropic, id, model, created);
+export function textRun(data, normalizer, target, number, index, item = '', id = '', model = '') {
+  if (normalizer.source === 0) {
+    id = normalizer.parser.getId();
+    model = normalizer.parser.getModel();
+  }
+  if (!id.isWellFormed() || !model.isWellFormed() || !item.isWellFormed()) return null;
+  return native.textRun(data, normalizer.source, target, id, model, item, number, index);
 }
 
 export const gather = native.gather;

@@ -350,9 +350,10 @@ routing cases use the original Antseed implementation.
   text straight into its final positions. Errors, refusals, mixed blocks and incomplete
   answers still go through Antseed.
 - Blood finds SSE boundaries and tracks text, tools, first terminal event and premature EOF
-  for all six conversions. Once the stream is established, complete runs of Messages or
-  Responses text deltas can go straight to Chat. The original normalizers and renderers
-  still handle mixed events, reasoning, tool state and protocol-specific endings.
+  for all six conversions. Once text is flowing, Blood translates complete runs of plain
+  or escaped text in either direction between all three formats, including split reads.
+  It returns the decoded text and event count for the Responses renderer's final message
+  and sequence numbers. Mixed events, reasoning, tool state and endings stay with Antseed.
 - The buyer collects uploads into one owned allocation. Blood reads routing estimates and
   stream flags, writes HTTP frames and scans split or combined incoming HTTP frames. The CLI
   owns each partial payload and grows it only as data arrives. Antseed handles mixed control

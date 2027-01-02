@@ -1,0 +1,109 @@
+/// packages/api-adapter/src/{stream-transform,utils}.ts. Only steady text
+/// on an already open block. No state is published until the last event
+/// has been validated, so a mixed chunk can still run through Antseed.
+namespace buyer
+
+priv fn content(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    p.enter_array()?
+    if p.next_elem_kind()? is .None { fail UseJS {} }
+    p.enter_object()?
+    let span: (u64, u64) = (0, 0)
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "delta") {
+            let (at, _) = span
+            if at != 0 { fail UseJS {} }
+            p.enter_object()?
+            while p.next_field_key()? is .Some(name) {
+                let (offset, _) = span
+                if offset != 0 || !std.json.key_eq(name, "content") { fail UseJS {} }
+                span = token(mut p)?
+            }
+            let (_, len) = span
+            if len == 0 { fail UseJS {} }
+        } else if std.json.key_eq(k, "finish_reason") { p.read_null()? }
+        else { p.skip_value()? }
+    }
+    if p.next_elem_kind()? is .Some(_) { fail UseJS {} }
+    span
+}
+
+// The Chat parser updates id/model even in the middle of an answer.
+// Only consume metadata that would leave its current values unchanged.
+priv fn chat_text(src: [u8], id: [u8], model: [u8]) -> (u64, u64) fails { std.json.Bad, UseJS } {
+    if !std.bytes.starts_with(src, "data:") { fail UseJS {} }
+    let p = std.json.Pull.with_surrogates(src[5..src.len], .Reject)
+    p.enter_object()?
+    let span: (u64, u64) = (0, 0)
+    let scratch = std.bytes.Bytes.new()
+    while p.next_field_key()? is .Some(k) {
+        if std.json.key_eq(k, "choices") {
+            let (at, _) = span
+            if at != 0 { fail UseJS {} }
+            span = content(mut p)?
+            let (offset, _) = span
+            if offset == 0 { fail UseJS {} }
+        } else if std.json.key_eq(k, "id") {
+            if !std.bytes.eq(p.read_str_bytes(mut scratch)?, id) { fail UseJS {} }
+        } else if std.json.key_eq(k, "model") {
+            if !std.bytes.eq(p.read_str_bytes(mut scratch)?, model) { fail UseJS {} }
+        } else if std.json.key_eq(k, "usage") { p.read_null()? }
+        else if std.json.key_eq(k, "error") || std.json.key_eq(k, "type") { fail UseJS {} }
+        else { p.skip_value()? }
+    }
+    let (at, n) = span
+    if at == 0 || !p.at_end() { fail UseJS {} }
+    (at + 5, n)
+}
+
+// Accept a single data line with an optional event line. The normal
+// scanner handles comments, multi-line data and incomplete blocks.
+priv fn block_end(src: [u8], pos: u64) -> (u64, u64) fails { UseJS } {
+    let lf = std.bytes.find_byte(src, pos, src.len, '\n')
+    if src[pos] == 'e' && lf < src.len { lf = std.bytes.find_byte(src, lf + 1, src.len, '\n') }
+    if lf == src.len { fail UseJS {} }
+    let next = lf + 1
+    if next < src.len && src[next] == '\r' { next += 1 }
+    if next == src.len || src[next] != '\n' { fail UseJS {} }
+    (lf, next + 1)
+}
+
+@export("antseed_text_run")
+pub fn text_run(src: [u8], source: u32, target: u32, id: [u8], model: [u8], item: [u8], number: u64, index: u64, dest: u64) -> bool needs { Output } {
+    if src.len == 0 || src[src.len-1] != '\n' || source > 2u32 || target > 2u32 || source == target { return false }
+    let head = std.bytes.Bytes.with_capacity(if target == 2u32 { 0 } else { 160 + id.len + model.len })
+    if target == 0u32 {
+        adapter.chat_prefix(mut head, id, model, number)
+        head.push_str("\"content\":")
+    } else if target == 1u32 { adapter.messages_prefix(mut head, 3u32, index) }
+    let b = std.bytes.Bytes.with_capacity(src.len + head.len() + 128)
+    let text = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < src.len {
+        let (end, next) = block_end(src, pos) ?? return false
+        let block = src[pos..end]
+        let (at, n) = if source == 0u32 { chat_text(block, id, model) ?? return false }
+            else { event_text(block, source == 1u32) ?? return false }
+        if target == 2u32 {
+            if n == 0 { return false }
+            adapter.responses_prefix(mut b, item, number + count, index)
+        } else { b.push_bytes(head.view_of()) }
+        if std.bytes.find_byte(block, at, at + n, '\\') == at + n {
+            b.push_bytes(block[at-1..at+n+1])
+            if target == 2u32 { text.push_bytes(block[at..at+n]) }
+        } else {
+            let p = std.json.Pull.with_surrogates(block[at-1..at+n+1], .Reject)
+            let decoded = p.read_str_bytes(mut scratch) ?? return false
+            std.json.push_str_bytes(mut b, decoded)
+            if target == 2u32 { text.push_bytes(decoded) }
+        }
+        if target == 0u32 { b.push_str("},\"finish_reason\":null}]}\n\n") }
+        else if target == 1u32 { b.push_str("}}\n\n") }
+        else { b.push_str(",\"logprobs\":[]}\n\n") }
+        pos = next
+        count += 1
+    }
+    if target == 2u32 { return Output.run(dest, b.view_of(), text.view_of(), count) }
+    Output.send(dest, b.view_of())
+}

@@ -307,22 +307,47 @@ static napi_value advance(napi_env env, napi_callback_info info) {
     return result;
 }
 
-static napi_value chatRun(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value args[5];
+// The Responses renderer also needs the decoded text for its completed
+// item and the count of sequence numbers consumed by this run.
+bool antseed_run_output(uint64_t address, const uint8_t *data, size_t len,
+                        const uint8_t *text, size_t size, uint64_t count) {
+    destination *dest = (destination *)(uintptr_t)address;
+    napi_env env = dest->env;
+    napi_value tuple, joined, number;
+    if (!antseed_output(address, data, len) ||
+        napi_create_string_utf8(env, size ? (const char *)text : "", size, &joined) != napi_ok ||
+        napi_create_double(env, (double)count, &number) != napi_ok ||
+        napi_create_array_with_length(env, 3, &tuple) != napi_ok ||
+        napi_set_element(env, tuple, 0, dest->value) != napi_ok ||
+        napi_set_element(env, tuple, 1, joined) != napi_ok ||
+        napi_set_element(env, tuple, 2, number) != napi_ok) return false;
+    dest->value = tuple;
+    return true;
+}
+
+static napi_value textRun(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8];
     bytes src;
-    bool anthropic;
-    int64_t created;
+    uint32_t source, target;
+    int64_t number, index;
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-    if (argc != 5 || !read_bytes(env, args[0], &src)) return miss(env);
-    CHECK(napi_get_value_bool(env, args[1], &anthropic));
-    CHECK(napi_get_value_int64(env, args[4], &created));
-    text id = {0}, model = {0};
+    if (argc != 8 || !read_bytes(env, args[0], &src)) return miss(env);
+    CHECK(napi_get_value_uint32(env, args[1], &source));
+    CHECK(napi_get_value_uint32(env, args[2], &target));
+    CHECK(napi_get_value_int64(env, args[6], &number));
+    CHECK(napi_get_value_int64(env, args[7], &index));
+    text id = {0}, model = {0}, item = {0};
     destination dest = { env, NULL };
-    bool ok = created >= 0 && read_text(env, args[2], &id) && read_text(env, args[3], &model) &&
-        antseed_chat_run(src.data, src.len, anthropic, id.data, id.len, model.data, model.len, created, (uintptr_t)&dest);
+    bool ok = number >= 0 && index >= 0 &&
+        ((source && target) || (read_text(env, args[3], &id) && read_text(env, args[4], &model))) &&
+        (target != 2 || read_text(env, args[5], &item)) &&
+        antseed_text_run(src.data, src.len, source, target, id.data ? id.data : id.small, id.len,
+            model.data ? model.data : model.small, model.len, item.data ? item.data : item.small, item.len,
+            number, index, (uintptr_t)&dest);
     release(&id);
     release(&model);
+    release(&item);
     return ok ? dest.value : miss(env);
 }
 
@@ -715,7 +740,7 @@ static napi_value init(napi_env env, napi_value exports) {
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
         METHOD(record),
-        METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(textRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }
