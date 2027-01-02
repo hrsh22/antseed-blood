@@ -350,6 +350,21 @@ static napi_value wire(napi_env env, napi_callback_info info) {
     return byte_view(env, buffer, n, len);
 }
 
+static napi_value classify(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], result;
+    bool instruction;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2) return invalid(env);
+    CHECK(napi_get_value_bool(env, args[1], &instruction));
+    text input = {0};
+    uint32_t state = read_text(env, args[0], &input) ? antseed_turn(input.data, input.len, instruction) : 0;
+    release(&input);
+    if (!state) return miss(env);
+    CHECK(napi_get_boolean(env, state == 1, &result));
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -362,7 +377,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

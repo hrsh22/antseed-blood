@@ -49,7 +49,15 @@ function identity(source) {
   // Later turns can dwarf the selected prefix. Use Antseed's small parsed
   // slice there, avoiding a second walk through an unrelated history.
   const before = 'const stablePrefix = JSON.stringify(candidate.slice(0, index + 1));';
-  return "import { session } from './blood.mjs';\n" + replace(source, before, `if (rawBody && index + 1 === candidate.length) {
+  const user = 'const text = normalizeConversationText(raw);';
+  source = replace(source, user, `const ordinary = classify(raw, false);
+                if (ordinary !== null) return ordinary;
+                ${user}`);
+  const marker = 'function containsKnownTitleInstructionMarker(text) {';
+  source = replace(source, marker, `${marker}
+    const match = classify(text, true);
+    if (match !== null) return match;`);
+  return "import { classify, session } from './blood.mjs';\n" + replace(source, before, `if (rawBody && index + 1 === candidate.length) {
                 const digest = session(rawBody, candidate === body['input'], index);
                 if (digest) return 'synthetic-' + digest;
             }

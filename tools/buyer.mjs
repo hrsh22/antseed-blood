@@ -90,6 +90,21 @@ assert.equal(native.serviceName(json({ model: 'x', service: 'y' })), 'y');
 const broken = Buffer.from('{"model":"antseed","messages":[{"role":"user","content":"x"}]}');
 broken[broken.indexOf('x')] = 255;
 checkBody(broken);
+const marker = 'You are a helper that generates concise session titles for a session picker';
+for (const content of ['  ', '### AGENTS.md instructions', 'claude.md2', '## Gemini.md!', '# claude.md', 'Write a short title for this',
+  '  Generate a brief title', '<user_query>question</user_query>', '<system-reminder>x', ' OS   version: mac shell: sh',
+  'Here is a list of plugins that are available but not installed', '你好', 'genuine', '\u00a0claude.md', marker]) {
+  for (const field of ['messages', 'input']) {
+    const body = { [field]: [{ role: 'user', content }, { role: 'user', content: 'next' }] };
+    assert.deepEqual(migrated.extractConversationIdentity(headers, body, json(body)), original.extractConversationIdentity(headers, body));
+    for (const instructions of [content, marker.replaceAll(' ', '\n\t '), 'text ' + marker.toUpperCase(), 'prefix ' + content]) {
+      const obj = { ...body, instructions };
+      assert.equal(migrated.isTitleGenerationRequest(obj), original.isTitleGenerationRequest(obj));
+    }
+  }
+}
+const title = { instructions: 'project context '.repeat(6000) + marker, messages: [first] };
+compare('history title', () => original.isTitleGenerationRequest(title), () => migrated.isTitleGenerationRequest(title));
 const history = { model: 'antseed', messages: Array.from({ length: 1000 }, (_, i) => ({
   role: i % 2 ? 'assistant' : 'user', content: 'abc '.repeat(20),
 })) };

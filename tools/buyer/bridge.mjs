@@ -138,3 +138,4 @@ export function httpFrame(kind, type, id, value, max) {
   return native.wire(kind, type, id, kind ? value.statusCode : 0, count, labels, value.body ?? new Uint8Array(), max);
 }
 export const policy = native.policy;
+export const classify = native.classify;
