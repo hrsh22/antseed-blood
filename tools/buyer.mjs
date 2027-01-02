@@ -48,13 +48,13 @@ const headers = { 'content-type': 'application/json', originator: 'fixture' };
 function request(body) {
   return { method: 'POST', path: '/v1/chat/completions', headers: { ...headers, 'content-length': String(body.length) }, body };
 }
-function route(api, raw) {
+function route(api, raw, plan = {}) {
   const req = request(raw);
-  const options = api.takeRoutingOptions(req);
+  const options = api.takeRoutingOptions(req, plan);
   const { body, headers } = options.request ?? req;
-  const alias = api.substituteRoutedModelAlias(body, headers, target);
-  const pinned = api.rewritePeerPinnedServiceInBody(alias.body, alias.headers);
-  return [options, alias, pinned, api.extractRequestedService({ ...req, ...pinned })];
+  const alias = api.substituteRoutedModelAlias(body, headers, target, plan);
+  const pinned = api.rewritePeerPinnedServiceInBody(alias.body, alias.headers, plan);
+  return [options, alias, pinned, api.extractRequestedService({ ...req, ...pinned }, plan)];
 }
 function checkBody(raw) {
   const read = api => [
@@ -68,6 +68,22 @@ assert.equal(native.noRouting(json({ messages: [{ routing: 'nested' }] })), true
 assert.equal(native.noRouting(json({ routing: null })), false);
 assert.equal(native.noRouting(Buffer.from('{"rout\\u0069ng":1}')), false);
 assert.equal(native.noRouting(Buffer.from('{"x":1} {}')), false);
+for (const fields of [
+  { service: 'antseed' }, { model: 'antseed' }, { model: target, service: target },
+  { service: target, model: 'antseed' }, { service: '🐜', model: target }, { model: 'antseed', service: 'other' }, {},
+]) for (const routing of [{ k: '🐜' }, null, 'bad', { unknown: [] }]) {
+  const rest = { messages: [{ role: 'user', content: 'a'.repeat(5000) }], stream: true };
+  for (const body of [{ routing, ...rest, ...fields }, { ...fields, routing, ...rest }, { ...rest, ...fields, routing }]) {
+    const input = json(body);
+    const plan = {};
+    const actual = route(migrated, input, plan);
+    assert.deepEqual(actual, route(original, input));
+    assert.equal(plan.body, actual[2].body);
+    assert.equal(Object.hasOwn(JSON.parse(new TextDecoder().decode(plan.body)), 'routing'), false);
+    const other = json({ model: target, ...rest });
+    assert.deepEqual(migrated.rewritePeerPinnedServiceInBody(other, headers, plan), original.rewritePeerPinnedServiceInBody(other, headers));
+  }
+}
 const first = { role: 'user', content: 'How does this work?\n"😀\\ok' };
 for (const field of ['messages', 'input']) {
   const messages = [{ role: 'system', content: 'text' }, first, { role: 'assistant', content: 'more' }];
@@ -116,6 +132,7 @@ const history = { model: 'antseed', messages: Array.from({ length: 1000 }, (_, i
   role: i % 2 ? 'assistant' : 'user', content: 'abc '.repeat(20),
 })) };
 const long = json(history);
+compare('route stages history', () => route(migrated, long, null), () => route(migrated, long));
 compare('route history', () => route(original, long), () => route(migrated, long));
 compare('identify history', () => original.extractConversationIdentity(headers, history), () => migrated.extractConversationIdentity(headers, history, long), 50);
 for (const n of [32, 100000, 1000000]) {
@@ -124,6 +141,7 @@ for (const n of [32, 100000, 1000000]) {
   const runs = n < 100 ? 100 : 1;
   const lookup = request(raw.slice());
   compare('service ' + n, () => original.extractRequestedService(lookup), () => migrated.extractRequestedService(lookup), runs);
+  compare('route stages ' + n, () => route(migrated, raw, null), () => route(migrated, raw), runs);
   compare('route ' + n, () => route(original, raw), () => route(migrated, raw), runs);
   compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
 }

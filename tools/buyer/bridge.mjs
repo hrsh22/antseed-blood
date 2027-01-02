@@ -11,6 +11,35 @@ export function rewrite(src, obj, strip) {
   return native.rewrite(src, strip ? empty : quoted(obj, 'model'), strip ? empty : quoted(obj, 'service'), strip);
 }
 
+// Transaction-local offsets, passed explicitly through the dispatch context.
+// A router or chat override that supplies another body invalidates the plan.
+const utf8 = new TextDecoder();
+export function openRoute(plan, body) {
+  if (!plan) return null;
+  plan.body = null;
+  const spans = new Uint32Array(6);
+  if (!native.route(body, spans)) return null;
+  const fields = {};
+  for (const [i, key] of ['model', 'service', 'routing'].entries()) {
+    const start = spans[i*2];
+    if (start) fields[key] = JSON.parse(utf8.decode(body.subarray(start, spans[i*2+1])));
+  }
+  plan.body = body;
+  plan.spans = spans;
+  plan.fields = fields;
+  return { ...fields };
+}
+
+export function editRoute(plan, obj, strip, headers, withContentLength, completionBodies) {
+  const body = native.rewrite(plan.body, strip ? empty : quoted(obj, 'model'),
+    strip ? empty : quoted(obj, 'service'), strip, plan.spans);
+  if (!body) throw new Error('Inconsistent buyer route offsets');
+  plan.body = body;
+  plan.fields = { ...obj };
+  completionBodies?.set(body, {});
+  return { body, headers: withContentLength(headers, body.length) };
+}
+
 export function session(src, input, last) {
   return native.session(src, input, last);
 }

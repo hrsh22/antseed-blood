@@ -59,13 +59,42 @@ static void release(text *s) {
     if (s->data != s->small) free(s->data);
 }
 
+// Copy the small offset table to the stack. Its typed array must never
+// alias a borrowed payload during a Blood call.
+static uint32_t *route_table(napi_env env, napi_value value) {
+    napi_typedarray_type type;
+    napi_value buffer;
+    size_t n;
+    void *ptr;
+    bool ordinary;
+    if (napi_get_typedarray_info(env, value, &type, &n, &ptr, &buffer, NULL) != napi_ok ||
+        type != napi_uint32_array || n != 6 ||
+        napi_is_arraybuffer(env, buffer, &ordinary) != napi_ok || !ordinary) return NULL;
+    return ptr;
+}
+
+static napi_value route(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], result;
+    bytes src;
+    uint32_t spans[6], *table;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2 || !read_bytes(env, args[0], &src) || !(table = route_table(env, args[1]))) return miss(env);
+    if (!antseed_route(src.data, src.len, spans, 6)) return miss(env);
+    memcpy(table, spans, sizeof spans);
+    CHECK(napi_get_boolean(env, true, &result));
+    return result;
+}
+
 static napi_value rewrite(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4], buffer;
+    size_t argc = 5;
+    napi_value args[5], buffer;
     bytes src;
     bool strip;
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-    if (argc != 4 || !read_bytes(env, args[0], &src)) return invalid(env);
+    if (argc < 4 || !read_bytes(env, args[0], &src)) return invalid(env);
+    uint32_t spans[6], *table = argc == 5 ? route_table(env, args[4]) : NULL;
+    if (argc == 5 && !table) return invalid(env);
     CHECK(napi_get_value_bool(env, args[3], &strip));
     text model = {0}, service = {0};
     uint64_t n = 0;
@@ -75,7 +104,13 @@ static napi_value rewrite(napi_env env, napi_callback_info info) {
         void *out;
         capacity = src.len + model.len + service.len + 24;
         if (napi_create_arraybuffer(env, capacity, &out, &buffer) == napi_ok) {
-            n = antseed_rewrite(src.data, src.len, model.data, model.len, service.data, service.len, strip, out, capacity);
+            if (table) {
+                memcpy(spans, table, sizeof spans);
+                n = antseed_route_edit(src.data, src.len, model.data, model.len, service.data, service.len, strip, spans, 6, out, capacity);
+                if (n) memcpy(table, spans, sizeof spans);
+            } else {
+                n = antseed_rewrite(src.data, src.len, model.data, model.len, service.data, service.len, strip, out, capacity);
+            }
         }
     }
     release(&model);
@@ -454,7 +489,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

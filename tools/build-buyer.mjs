@@ -14,6 +14,39 @@ function replace(source, from, to, count = 1) {
   return source.replaceAll(from, () => to);
 }
 
+// Preserve Antseed's existing alias, pin, and option decisions. Only the
+// representation of the three input fields and the splice operation change.
+function plannedRoutes(source, local) {
+  source = replace(source, 'function takeRoutingOptions(request)', 'function takeRoutingOptions(request, plan = null)');
+  const read = local
+    ? 'const fields = parseJsonObject(request.body);\n    completionBodies.set(request.body, { parsed: fields });'
+    : "if (request.body instanceof Uint8Array && noRouting(request.body)) return { kind: 'none' };\n    const obj = parseJsonObject(request.body);";
+  const plan = 'const parts = openRoute(plan, request.body);\n    ';
+  source = replace(source, read, plan + (local
+    ? 'const fields = parts ?? parseJsonObject(request.body);\n    completionBodies.set(request.body, parts ? {} : { parsed: fields });'
+    : read.replace('if (request.body', 'if (!parts && request.body').replace('= parseJsonObject', '= parts ?? parseJsonObject')));
+  const fields = local ? 'rest' : 'obj';
+  const encode = 'encodeRewrittenJsonBody(request.body, ' + fields + ', request.headers, true)';
+  source = replace(source, encode, 'parts ? editRoute(plan, ' + fields + ', true, request.headers, withContentLength) : ' + encode);
+  for (const sig of ['substituteRoutedModelAlias(body, headers, defaultRoutedModel', 'rewritePeerPinnedServiceInBody(body, headers']) {
+    const start = source.indexOf('export function ' + sig + ')');
+    const end = source.indexOf('\n}', start);
+    if (start === -1 || end === -1) throw new Error('Missing buyer route ' + sig);
+    let fn = replace(source.slice(start, end), sig + ')', sig + ', plan = null)');
+    const parse = local ? 'const fields = requestJson(body);' : 'const obj = parseJsonObject(body);';
+    fn = replace(fn, parse, parse.replace('= ', '= plan?.body === body ? { ...plan.fields } : '));
+    const emit = 'encodeRewrittenJsonBody(body, obj, headers)';
+    fn = replace(fn, emit, 'plan?.body === body ? editRoute(plan, obj, false, headers, withContentLength) : ' + emit);
+    source = source.slice(0, start) + fn + source.slice(end);
+  }
+  source = replace(source, 'function extractRequestedService(request)', 'function extractRequestedService(request, plan = null)');
+  if (local) {
+    source = source.replaceAll('request.headers, withContentLength)', 'request.headers, withContentLength, completionBodies)')
+      .replaceAll('headers, withContentLength)', 'headers, withContentLength, completionBodies)');
+  }
+  return source;
+}
+
 function requests(source) {
   if (source.includes('function encodeRewrittenJsonBody(obj, headers)')) {
     source = replace(source, 'encodeRewrittenJsonBody(obj, headers)', 'encodeRewrittenJsonBody(original, obj, headers)', 5);
@@ -31,9 +64,13 @@ function requests(source) {
   }
   source = replace(source, 'function encodeRewrittenJsonBody(original, obj, headers)', 'function encodeRewrittenJsonBody(original, obj, headers, strip = false)');
   const local = source.includes('const completionBodies = new WeakMap()');
+  source = plannedRoutes(source, local);
   const parsed = local ? 'const parsed = requestFields(request);' : 'const parsed = extractRequestBodyFields(request.headers, request.body);';
   const guard = local ? '!completionBodies.has(request.body) && ' : '';
-  source = replace(source, parsed, `if (${guard}contentType.startsWith('application/json') && request.body instanceof Uint8Array) {
+  source = replace(source, parsed, `if (plan?.body === request.body && contentType.startsWith('application/json')) {
+        return (plan.fields.service ?? plan.fields.model ?? '').trim() || null;
+    }
+    if (${guard}contentType.startsWith('application/json') && request.body instanceof Uint8Array) {
         const name = serviceName(request.body);
         if (name !== null) return name.trim() || null;
     }
@@ -41,7 +78,7 @@ function requests(source) {
   const bodyFields = 'const parsed = bodyFields !== undefined ? bodyFields : ';
   source = replace(source, bodyFields, bodyFields + (local
     ? '(!completionBodies.has(body) && routingHints(body)) || ' : 'routingHints(body) ?? '));
-  return "import { rewrite, serviceName, noRouting, routingHints } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
+  return "import { openRoute, editRoute, rewrite, serviceName, noRouting, routingHints } from './blood.mjs';\n" + replace(source, 'const rewritten = new TextEncoder().encode(JSON.stringify(obj));',
     'const encoded = rewrite(original, obj, strip);\n    const rewritten = encoded ?? new TextEncoder().encode(JSON.stringify(obj));');
 }
 
@@ -245,6 +282,15 @@ function telemetry(source) {
 }
 
 function proxy(source) {
+  source = replace(source, 'let routingOptions = {};', 'const routePlan = {};\n        let routingOptions = {};');
+  source = replace(source, 'takeRoutingOptions(serializedReq)', 'takeRoutingOptions(serializedReq, routePlan)');
+  source = replace(source, 'request: serializedReq, requiredParameters,', 'request: serializedReq, routePlan, requiredParameters,');
+  source = replace(source, 'substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel)',
+    'substituteRoutedModelAlias(serializedReq.body, serializedReq.headers, effectiveRoutedModel, context.routePlan)');
+  source = replace(source, 'rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers)',
+    'rewritePeerPinnedServiceInBody(serializedReq.body, serializedReq.headers, context.routePlan)');
+  source = replace(source, 'const requestedService = extractRequestedService(serializedReq);',
+    'const requestedService = extractRequestedService(serializedReq, context.routePlan);');
   // ServerResponse accepts Uint8Array. Completed adapter outputs and
   // received packet bodies remain immutable while Node drains its writes.
   source = replace(source, 'res.write(Buffer.from(bytes));', 'res.write(bytes);');
