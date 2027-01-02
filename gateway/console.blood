@@ -15,14 +15,15 @@ priv fn console_cookie(headers: Vec<gateway.http1.Header>) -> str {
 }
 
 fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    if !g.config.console || !s.route.prefix.is_empty() || s.req.method != "GET" || !s.body.is_empty() { return false }
+    if !g.config.console || !s.route.prefix.is_empty() || (s.req.method != "GET" && s.req.method != "HEAD") || !s.body.is_empty() { return false }
     let target = s.req.target.clone()
     let end = target.find("?") ?? target.len
     let path = target[0..end].clone()
     let report = path == "/console/api/usage" || path == "/console/api/requests"
     let branding = path == "/console/api/branding"
-    if !report && !branding && path != "/console/api/status" && path != "/console/api/update" { return false }
     if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
+    if !report && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
+    if s.req.method != "GET" { return false }
     let auth = gateway.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
     let secret = if bearer { gateway.models.trim(auth[7..auth.len]) } else { console_cookie(s.req.headers) }
@@ -51,9 +52,13 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
 
 fn Gateway.console_reply(mut g: Gateway, mut s: Session, body: str) needs { gateway.Os } {
     s.handed = false
-    g.answer(mut s, 200u16, [
-        header("cache-control", "no-store"), header("x-content-type-options", "nosniff"),
+    g.answer(mut s, 200u16, console_headers("no-store"), std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
+}
+
+fn console_headers(cache: str) -> Vec<gateway.http1.Header> {
+    [
+        header("cache-control", cache), header("x-content-type-options", "nosniff"),
         header("referrer-policy", "no-referrer"), header("x-frame-options", "DENY"),
         header("content-security-policy", CONSOLE_CSP),
-    ], std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
+    ]
 }

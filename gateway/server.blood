@@ -91,6 +91,7 @@ enum Rewrite { No, Models, Credits, Held }
 /// One client's connection, and the one that serves it.
 linear struct Session {
     client: gateway.pipe.Pipe,
+    asset: Asset,
     up: gateway.pipe.Pipe,
     stage: Stage,
     /// When `stage` has lasted too long.
@@ -171,7 +172,7 @@ priv const NEVER: u64 = 0xFFFF_FFFF_FFFF
 
 fn Session.new(move client: gateway.pipe.Pipe, peer: str, due: u64) -> Session {
     Session {
-        client, up: gateway.pipe.Pipe.none(), stage: .Head, due, peer: peer.clone(),
+        client, asset: Asset { fd: .None, pos: 0, size: 0 }, up: gateway.pipe.Pipe.none(), stage: .Head, due, peer: peer.clone(),
         req: gateway.http1.Request { method: "GET", target: "", minor: 1u8, headers: Vec.new(), framing: .Empty },
         route: gateway.shape.Route { kind: .Free, prefix: "", path: "" }, intake: gateway.pipe.Body.of(.Empty), body: std.bytes.Bytes.new(), limit: 0, whole: false,
         who: gateway.budget.Who { key: no_key(), member: .None, workspace: .None }, policy: gateway.policy.Policy {}, model: .None, user: .None,
@@ -184,7 +185,9 @@ fn Session.new(move client: gateway.pipe.Pipe, peer: str, due: u64) -> Session {
 }
 
 fn Session.close(move s: Session, mut poll: std.sys.Poller) needs { gateway.Os } {
-    let Session { client, up, .. } = s
+    let Session { client, up, asset, .. } = s
+    let Asset { fd, .. } = asset
+    if move fd is .Some(file) { std.sys.Fs.close_quiet(move file) }
     (move client).close(mut poll)
     (move up).close(mut poll)
 }

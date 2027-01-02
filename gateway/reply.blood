@@ -18,16 +18,19 @@ priv fn error_body(kind: str, code: str, message: str) -> std.bytes.Bytes {
 
 /// Answers the client without the buyer.
 fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [gateway.http1.Header], body: [u8], media: str = "application/json") needs { gateway.Os } {
-    s.up.drop(mut g.poll)
+    s.reply_head(status, extra, body.len, media)
+    if s.req.method != "HEAD" { s.client.tx.push_bytes(body) }
+    g.flush(mut s)
+}
+
+fn Session.reply_head(mut s: Session, status: u16, extra: [gateway.http1.Header], size: u64, media: str) {
     gateway.http1.put_status(mut s.client.tx, status)
     gateway.http1.put_header(mut s.client.tx, "content-type", media)
     for h in extra { gateway.http1.put_header(mut s.client.tx, h.name, h.value) }
     gateway.http1.put_header(mut s.client.tx, "connection", "close")
-    gateway.http1.put_header(mut s.client.tx, "content-length", "${body.len}")
+    gateway.http1.put_header(mut s.client.tx, "content-length", "$size")
     gateway.http1.end_line(mut s.client.tx)
-    if s.req.method != "HEAD" { s.client.tx.push_bytes(body) }
     s.head_sent = true
-    g.flush(mut s)
 }
 
 fn Gateway.refuse(mut g: Gateway, mut s: Session, status: u16, kind: str, code: str, message: str) needs { gateway.Os } {
@@ -60,6 +63,9 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
     if s.unheard {
         s.unheard = false
         if s.stage != .Gone { g.left(mut s) }
+    }
+    if s.stage == .Flush && s.client.tx.is_empty() && s.asset.pos < s.asset.size {
+        if !s.asset.fill(mut s.client.tx) { s.stage = .Gone }
     }
     if s.stage == .Flush && s.client.tx.is_empty() {
         if s.whole { s.stage = .Gone } else {

@@ -3,11 +3,11 @@
 /// own last successful check directly when info() has no work to start.
 namespace gateway.server
 
-struct Installation { version: str, personal: bool, method: Option<Method> }
+struct Installation { version: str, personal: bool, method: Option<Method>, dist: Option<str> }
 priv struct Method { kind: str, command: str, note: str, updater: bool = false }
 
 @derive(std.Json)
-priv struct PackageInfo { name: str, version: str }
+struct PackageInfo { name: str, version: str }
 
 fn installation(c: gateway.config.Config) -> Option<Installation> needs { gateway.Os, std.os.Libc } {
     if !c.console { return .None }
@@ -19,7 +19,7 @@ fn installation(c: gateway.config.Config) -> Option<Installation> needs { gatewa
     let pkg = std.sys.Fs.read_text("$dir/package.json") ?? return .None
     let info = std.json.decode<PackageInfo>(pkg) ?? return .None
     if info.name != "@antseed/cli" || info.version != "0.1.294" { return .None }
-    .Some(Installation { version: info.version, personal: personal_computer(), method: install_method(script) })
+    .Some(Installation { version: info.version, personal: personal_computer(), method: install_method(script), dist: console_dist(dir) })
 }
 
 priv fn env_text(name: str) -> str needs { std.sys.Env } {

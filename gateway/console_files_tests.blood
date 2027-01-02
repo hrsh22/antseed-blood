@@ -1,0 +1,12 @@
+namespace gateway.server
+
+test "only a flat built asset or the fixed shell is served as a file" {
+    assert console_file("/console") == .Some("index.html")
+    assert console_file("/console/logs/wo_2") == .Some("index.html")
+    assert console_file("/console/assets/bundle-v1.1.js") == .Some("assets/bundle-v1.1.js")
+    for path in ["/console/api", "/console/api/auth/me", "/console/../key", "/console/assets/../file.js",
+                 "/console/assets/%2e%2e%2fsecret.js", "/console/assets/x/y.js", "/console/assets/.hidden",
+                 "/console/assets/a\\b.js", "/console/package.json", "/console//assets/test.js"] {
+        assert console_file(path) is .None
+    }
+}

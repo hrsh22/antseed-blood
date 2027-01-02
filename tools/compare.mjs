@@ -6,11 +6,12 @@
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
 //   Use "uploads" as the last argument to check memory with a slow buyer.
 //   Use "reports" to measure console reads on a large, shared request log.
+//   Use "startup" to compare the first console HTML request and the next one.
 //   Use "idle" to leave the signed-in console open in Chrome for 15 minutes.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, createWriteStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -484,6 +485,29 @@ const chat = (body, extra = {}) => ({ headers: { 'content-type': 'application/js
 const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
 
+if (only === 'startup') {
+  const timings = [[], []];
+  let starts = 0;
+  for (let i = 0; i < 7; i++) {
+    const side = new Side('visit' + i, 'consoleIdle');
+    await side.start();
+    for (const samples of timings) {
+      const t = performance.now();
+      const result = await send(side.port, { method: 'GET', path: '/console/', headers: auth.owner });
+      samples.push(performance.now() - t);
+      assert.equal(result.status, 200);
+      assert.equal(result.body, readFileSync(join(upstream, 'apps/gateway-console/dist/index.html'), 'utf8'));
+    }
+    side.child.kill('SIGTERM');
+    await until(() => side.exited !== undefined, 40_000, 'gateway shutdown');
+    if (readFileSync(side.log, 'utf8').includes('helper started')) starts++;
+    await side.buyer.stop();
+  }
+  const median = values => values.sort((a, b) => a - b)[3].toFixed(3);
+  console.log('7 visits, HTML median ms, first', median(timings[0]), 'second', median(timings[1]), 'helper launches', starts);
+  process.exit(0);
+}
+
 if (only === 'idle') {
   const { measureIdle } = await import('./console-idle.mjs');
   await measureIdle({ Side, auth });
@@ -586,7 +610,25 @@ if (only === 'uploads') {
 const numbered = { get key() { return keys.open.secret; }, ...chat({ ...ask, stream: true }, { 'x-test': 'numbered' }) };
 const consoleRead = (path, headers = auth.owner) => one({ method: 'GET', path: '/console/api/' + path, headers });
 const stats = 'usage?to=' + reportTo;
-const groups = { consoleReads: {
+// Discover the files from the actual build rather than pinning Vite hashes.
+const consoleDist = join(upstream, 'apps/gateway-console/dist');
+const entry = readFileSync(join(consoleDist, 'index.html'), 'utf8');
+const bundle = entry.match(/src="(\/console\/assets\/[^"]+\.js)"/)[1];
+const files = readdirSync(join(consoleDist, 'assets'));
+const consoleFile = (path, method = 'GET') => async (side) => {
+  const answer = await send(side.port, { method, path, hashOver: 0 });
+  // The generic comparison drops content-length, which matters for HEAD here.
+  return { ...answer, size: answer.headers['content-length'] };
+};
+const groups = { consoleFiles: {
+  'console root': consoleFile('/console'),
+  'console slash': consoleFile('/console/'),
+  'console deep link': consoleFile('/console/workspaces/w-2/logs?view=all'),
+  'console HEAD': consoleFile('/console/index.html', 'HEAD'),
+  'console script across many writes': consoleFile(bundle + '?build=1'),
+  'console script HEAD': consoleFile(bundle, 'HEAD'),
+  ...Object.fromEntries(['css', 'svg', 'png'].map(ext => ['console ' + ext, consoleFile('/console/assets/' + files.find(name => name.endsWith('.' + ext)))])),
+}, consoleReads: {
   'console status owner': consoleRead('status'),
   'console status read-only token': consoleRead('status', auth.token),
   'console status hides host for a workspace admin': consoleRead('status', auth.teamAdmin),
@@ -1078,7 +1120,7 @@ async function runGroup(group, cases, names) {
         const expected = group !== 'consoleFallback' ? 200 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
         assert.equal(answer.status, expected, name + ' ' + (answer.thrown ?? ''));
       }
-      if (group === 'consoleReads' || group === 'consolePolls') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
+      if (group === 'consoleReads' || group === 'consolePolls' || group === 'consoleFiles') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
     }
     if (group === 'keyReads') {
       const [official, blood] = sides;

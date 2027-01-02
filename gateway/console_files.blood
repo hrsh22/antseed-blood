@@ -1,0 +1,90 @@
+/// Static half of gateway/console-api/server.ts. The installed console
+/// owns the files. Never use the working directory as a document root.
+namespace gateway.server
+
+/// Follow Node's package search from the real CLI entry point, including
+/// the nested install in npm and the symlinks in a pnpm workspace.
+fn console_dist(cli: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = cli.clone()
+    while !dir.is_empty() {
+        let pkg = "$dir/node_modules/@antseed/gateway-console"
+        if std.sys.Fs.exists(pkg) ?? return .None {
+            let info = std.json.decode<PackageInfo>(std.sys.Fs.read_text("$pkg/package.json") ?? return .None) ?? return .None
+            if info.name != "@antseed/gateway-console" || info.version != "0.1.48" { return .None }
+            let root = std.sys.Fs.resolve(pkg) ?? return .None
+            let dist = "$root/dist"
+            if !((std.sys.Fs.stat(dist) ?? return .None).kind is .Dir) { return .None }
+            if !((std.sys.Fs.stat("$dist/assets") ?? return .None).kind is .Dir) { return .None }
+            if !((std.sys.Fs.stat("$dist/index.html") ?? return .None).kind is .File) { return .None }
+            return .Some(dist)
+        }
+        if dir == "/" { break }
+        dir = std.path.parent(dir) ?? return .None
+    }
+    .None
+}
+
+/// Only the build's flat assets/ directory and its fixed entry point.
+/// Unusual URL spellings and other layouts use Antseed's own URL parser.
+fn console_file(path: str) -> Option<str> {
+    if path == "/console" || path == "/console/" || path == "/console/index.html" { return .Some("index.html") }
+    if !path.starts_with("/console/") || path == "/console/api" || path.starts_with("/console/api/") { return .None }
+    let name = path[9..path.len]
+    if name.starts_with(".") || name.contains("/.") || name.contains("//") { return .None }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' && b != '.' && b != '/' { return .None }
+    }
+    if !name.contains(".") { return .Some("index.html") }
+    if !name.starts_with("assets/") || name[7..name.len].contains("/") { return .None }
+    .Some(name.clone())
+}
+
+priv fn media_type(file: str) -> Option<str> {
+    let ext = std.path.extension(file) ?? return .None
+    .Some(match ext.lower() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => return .None,
+    })
+}
+
+linear struct Asset { fd: Option<std.os.Fd>, pos: u64, size: u64 }
+
+/// Read directly into the socket buffer. A slow client holds just one
+/// block. The descriptor is closed with the session, including on abort.
+fn Asset.fill(mut file: Asset, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let .Some(fd) = file.fd else { return true }
+    if file.pos == file.size { return true }
+    let n = std.num.min(file.size - file.pos, 65_536)
+    let read = std.sys.Fs.read_at(fd, file.pos, n, mut buf) ?? 0
+    if read != n { return false }
+    file.pos = file.pos + n
+    true
+}
+
+fn Gateway.serve_console(mut g: Gateway, mut s: Session, path: str) -> bool needs { gateway.Os } {
+    let .Some(cli) = g.installation else { return false }
+    let .Some(root) = cli.dist else { return false }
+    let .Some(file) = console_file(path) else { return false }
+    let .Some(media) = media_type(file) else { return false }
+    let fd = std.sys.Fs.open("$root/$file", .ReadNonBlockNoFollow) ?? return false
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); return false } }
+    if !(stat.kind is .File) { std.sys.Fs.close_quiet(move fd); return false }
+    let cache = if file.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+    s.handed = false
+    s.reply_head(200u16, console_headers(cache), stat.len, media)
+    if s.req.method == "HEAD" { std.sys.Fs.close_quiet(move fd) } else {
+        let old = std.mem.replace(mut s.asset.fd, .Some(fd))
+        if move old is .Some(prev) { std.sys.Fs.close_quiet(move prev) }
+        s.asset.size = stat.len
+        if !s.asset.fill(mut s.client.tx) { s.stage = .Gone; return true }
+    }
+    g.flush(mut s)
+    true
+}

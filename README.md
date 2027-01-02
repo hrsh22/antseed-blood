@@ -63,6 +63,7 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Chat, messages, responses, images, speech, models, credits | This gateway |
 | Keys, routing rules, presets, spending caps, the log | This gateway |
 | `GET /v1/key`, `GET /v1/key/savings` | This gateway with the local buyer extension, otherwise Antseed's gateway |
+| Console HTML, deep links and built assets | This gateway with a recognized Antseed installation |
 | Console usage reports and request history | This gateway for supported reads with a valid session or management token |
 | Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
@@ -76,8 +77,10 @@ answers every request.
 ### Leaving the console open
 
 The console asks for status every 30 seconds. Blood answers that poll, the five-minute branding
-poll and the usual ten-minute update poll without extending the helper's idle timer. The first
-page load still uses Antseed for the UI, sign-in and other API calls.
+poll and the usual ten-minute update poll without extending the helper's idle timer. Blood serves Antseed's
+unchanged web app from the installed `@antseed/gateway-console` 0.1.48. It streams the built assets
+without starting the helper. Unknown installations and unsupported paths go to Antseed. The first
+page load can still start the helper for sign-in and other API calls.
 
 - `GET /console/api/status` asks the buyer for live counts and reports the gateway's spend feed,
   top-up setting and network exposure. It uses the gateway's actual listening address. Only
@@ -108,7 +111,7 @@ them with the partial hours. Both paths check permissions and read current data 
 Antseed handles sign-in, passkeys, access failures, Cloudflare assertions, individual request details,
 CSV exports and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
 pruned requests, reports over 4,096 rows, and breakdowns that need the “other users” group.
-Opening the console can still start the helper for the UI and other API calls.
+Opening the console can still start the helper for other API calls.
 
 ### Concurrent model lists
 
@@ -183,6 +186,10 @@ buyer, the log and the recorded payments. The buyer is a fake one, so nothing is
 `~/.antseed` is never touched. The optional `uploads` check delays all replies and checks the bytes
 received by the buyer and the memory held by the gateway. The Node checks need Node 24, pnpm, and a
 built copy of Antseed next to this folder.
+
+Run `node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway startup` for seven
+fresh gateway visits. It measures the first and second HTML fetch and counts helper launches.
+This excludes script downloads, API calls and rendering.
 
 The optional `idle` test opens the real console in headless Chrome with a disposable owner session,
 a local test buyer and a local registry. It samples gateway and helper memory for 15 minutes, checks
