@@ -171,7 +171,7 @@ pub fn Pipe.close(move p: Pipe, mut poll: std.sys.Poller) needs { std.sys.Net, s
 // --- bodies ---
 
 /// Takes a message's body out of what has arrived.
-pub struct Body { priv framing: shared.http1.Framing, priv left: u64, priv chunks: shared.http1.Chunks, priv done: bool }
+pub struct Body { priv framing: shared.http1.Framing, priv left: u64, priv chunks: shared.http1.Chunks, priv done: bool, pub surplus: bool = false }
 
 pub fn Body.of(framing: shared.http1.Framing) -> Body {
     let left = if framing is .Sized { len } { len } else { 0 }
@@ -210,8 +210,13 @@ pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes)
 /// this read, excluding headers, chunk framing and any bytes past the end.
 /// Keep the first span where it is. Only adjacent chunks need compacting.
 pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64, u64) fails { shared.http1.Error } {
-    if from_byte >= rx.len() || b.done { return (0, 0) }
-    if !(b.framing is .Chunked) { return (from_byte, from_byte + b.plain(rx.len() - from_byte)) }
+    if from_byte >= rx.len() { return (0, 0) }
+    if b.done { b.surplus = true; return (0, 0) }
+    if !(b.framing is .Chunked) {
+        let end = from_byte + b.plain(rx.len() - from_byte)
+        b.surplus = end < rx.len()
+        return (from_byte, end)
+    }
     let at = from_byte
     let first: u64 = 0
     let end: u64 = 0
@@ -223,6 +228,7 @@ pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64,
         }
     }
     b.done = b.chunks.is_done()
+    b.surplus = b.done && at < rx.len()
     (first, end)
 }
 

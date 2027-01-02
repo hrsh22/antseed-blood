@@ -194,6 +194,19 @@ At most 24 readers can share a complete JSON list up to 2 MiB. Failed, malformed
 cookie-setting replies, and interrupted lookups, leave the other clients to make their own requests.
 Single-model lookups and inference calls stay separate.
 
+### Persistent HTTP clients
+
+For sequential HTTP/1.1 requests, send `Connection: keep-alive`. Every request gets
+fresh authentication, policy evaluation, accounting and a new tag. The gateway can
+keep a matching buyer connection alongside that client. It discards the link on key
+changes, malformed framing, early uploads and unsolicited data. Account switches,
+the privileged helper and free-only capability checks use separate connections.
+Pipelining is unsupported. A failed dispatched request is never resent automatically.
+
+Run `node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway persistent`
+to check socket counts, sequential JSON and SSE, key changes, revocation and incomplete
+responses.
+
 ### Read-only key pages
 
 The optional local CLI build adds two loopback reads guarded by the gateway control secret.
@@ -235,7 +248,7 @@ credentials.
 - Supported token counts can finish without contacting the buyer, even while it restarts.
 - It accepts one Antseed database version, 24. It refuses a newer one, so update both together.
 - If a stored routing rule can't be read, the request fails. Antseed's gateway ignores the rule.
-- It listens on IPv4 only, and every request gets a connection of its own.
+- It listens on IPv4 only. HTTP/1.1 clients may reuse connections sequentially.
 - Alerts about refused requests or missing credits aren't sent for requests it answers itself. Other alerts can come a little later.
 - Open video jobs and open chats don't see each other's reserved amounts, so together they can go slightly over a cap.
 

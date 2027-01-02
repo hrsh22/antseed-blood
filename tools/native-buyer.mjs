@@ -56,10 +56,10 @@ const child = start(program, ['buyer', 'start', '--data-dir', home, '--config', 
 
 const auth = { 'x-antseed-gateway-auth': secret };
 const chat = (content, stream = false) => ({ model, stream, messages: [{ role: 'user', content }] });
-function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, cancel, onFirst, port: dest = port } = {}) {
+function ask(body, { agent = false, path = '/v1/chat/completions', headers = auth, chunked, cancel, onFirst, port: dest = port } = {}) {
   return new Promise((done, fail) => {
     const data = Buffer.isBuffer(body) ? body : body ? Buffer.from(JSON.stringify(body)) : undefined;
-    const req = http.request({ host: '127.0.0.1', port: dest, path, method: body ? 'POST' : 'GET', agent: false,
+    const req = http.request({ host: '127.0.0.1', port: dest, path, method: body ? 'POST' : 'GET', agent,
       headers: { ...(body && { 'content-type': 'application/json' }), ...headers,
         ...(data && !chunked && { 'content-length': data.length }) } }, res => {
       const chunks = [];
@@ -130,6 +130,23 @@ assert.equal(connected.failures, 1);
 console.log('ok   encrypted response, pre-dispatch failover, pins and routing policy');
 const eventText = res => res.text.split('\n').filter(s => s.startsWith('data: {'))
   .map(s => JSON.parse(s.slice(6)).choices[0].delta.content ?? '').join('');
+const agent = new http.Agent({ keepAlive: true });
+let connects = 0;
+agent.createConnection = function (...args) { connects++; return http.Agent.prototype.createConnection.apply(this, args); };
+const ids = new Set();
+for (const [i, stream] of [false, true, false].entries()) {
+  const headers = { ...auth, 'x-antseed-pin-peer': i === 1 ? second.peerId : peerId };
+  const answer = await ask(chat('reuse ' + i, stream), { agent, headers });
+  assert.equal(answer.status, 200);
+  assert.equal(answer.headers['x-antseed-peer-id'], headers['x-antseed-pin-peer']);
+  assert.equal(stream ? eventText(answer) : JSON.parse(answer.text).choices[0].message.content, 'You said: reuse ' + i);
+  ids.add(answer.headers['x-antseed-request-id']);
+}
+assert.equal(ids.size, 3);
+assert.equal((await ask(chat('no auth'), { agent, headers: {} })).status, 403);
+assert.equal(connects, 1);
+agent.destroy();
+console.log('ok   new ids, pins and authentication on one client connection');
 const result = await ask(chat('hello 🌎', true));
 assert.equal(eventText(result), 'You said: hello 🌎');
 assert.ok(result.text.endsWith('data: [DONE]\n\n'));

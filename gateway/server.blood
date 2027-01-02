@@ -114,6 +114,11 @@ linear struct Session {
     limit: u64,
     /// The request arrived completely.
     whole: bool,
+    /// Only a complete request with explicit HTTP/1.1 persistence qualifies.
+    persist: bool = false,
+    /// Idle buyer link belongs to this downstream connection and key.
+    parked: str = "",
+    upload_failed: bool = false,
 
     who: gateway.budget.Who,
     policy: shared.policy.Policy,

@@ -24,6 +24,7 @@ linear struct Client {
     pin: str = "",
     since: u64 = 0,
     success: bool = false,
+    keep: bool = false,
     attempts: Vec<u64> = Vec.new(),
 }
 
@@ -95,6 +96,7 @@ fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Err
         c.path = req.target[0..end].clone()
         c.query = req.target[end..req.target.len].clone()
         c.method = req.method.clone()
+        c.keep = req.minor == 1u8 && shared.http1.value(req.headers, "connection") == "keep-alive"
         c.headers = req.headers.clone()
         c.intake = shared.pipe.Body.of(req.framing)
         c.phase = .Body
@@ -121,15 +123,6 @@ fn Client.flush(mut c: Client, mut poll: std.sys.Poller) needs { Os } {
     if c.phase == .Gone { return }
     if !c.socket.tx.is_empty() && c.socket.flush() == .Failed { c.phase = .Gone; return }
     if c.phase == .Flush && c.socket.tx.is_empty() { c.phase = .Gone; return }
-    if c.phase == .Reuse && c.socket.tx.is_empty() {
-        c.headers.clear()
-        c.body.clear()
-        c.method = ""
-        c.path = ""
-        c.query = ""
-        c.sized = .None
-        c.phase = .Head
-    }
     c.socket.watch(mut poll, c.phase != .Flush && c.phase != .Reuse, !c.socket.tx.is_empty())
     if c.socket.lost { c.phase = .Gone }
 }
@@ -192,7 +185,7 @@ fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bo
         converted = body
     }
     shared.http1.put_status(mut c.socket.tx, status)
-    c.socket.tx.push_str("Connection: close\r\n")
+    c.socket.tx.push_str(if c.keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
     if adapt {
         shared.http1.put_header(mut c.socket.tx, "content-type", if c.adapter.stream { "text/event-stream" } else { "application/json" })
     }
@@ -220,7 +213,7 @@ fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bo
         c.socket.tx.push_u64(body.len)
         c.socket.tx.push_str("\r\n\r\n")
         c.socket.tx.push_bytes(body)
-        c.phase = .Flush
+        c.phase = if c.keep { .Reuse } else { .Flush }
     }
 }
 

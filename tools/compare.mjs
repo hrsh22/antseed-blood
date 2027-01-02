@@ -284,10 +284,10 @@ class Buyer {
 
 // --- the client ---
 
-function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, leaveOnData = false, pause = false, chunked = false, hashOver = 20_000 }) {
+function send(port, { agent = false, method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, leaveOnData = false, pause = false, chunked = false, hashOver = 20_000 }) {
   return new Promise((done) => {
     const req = http.request({
-      host: '127.0.0.1', port, path, method, agent: false,
+      host: '127.0.0.1', port, path, method, agent,
       headers: { ...(key ? { authorization: `Bearer ${key}` } : {}), ...(body !== undefined && !chunked ? { 'content-length': Buffer.byteLength(body) } : {}), ...headers },
     });
     const left = leaveAfter === undefined ? null : setTimeout(() => { req.destroy(); done({ left: true }); }, leaveAfter);
@@ -532,6 +532,53 @@ const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
 const countPath = '/v1/messages/count_tokens';
 const count = (body, options = {}) => one({ key: keys.open.secret, path: countPath, ...chat(body), ...options });
+
+if (only === 'persistent') {
+  const side = new Side('blood', 'persistent');
+  await side.start();
+  const sockets = new Set();
+  side.buyer.server.on('request', req => { if (req.url === '/v1/chat/completions') sockets.add(req.socket); });
+  const agent = new http.Agent({ keepAlive: true });
+  let connections = 0;
+  agent.createConnection = function (...args) { connections++; return http.Agent.prototype.createConnection.apply(this, args); };
+  const request = { agent, key: keys.open.secret, ...chat(ask, { 'x-test': 'plain' }) };
+  const times = [];
+  const tags = new Set();
+  for (let i = -50; i < 501; i++) {
+    const start = performance.now();
+    const answer = await send(side.port, request);
+    if (i >= 0) times.push((performance.now() - start) * 1000);
+    assert.equal(answer.status, 200);
+    assert.equal(JSON.parse(answer.body).usage.prompt_tokens, 10);
+    tags.add(answer.headers['x-antseed-gateway-tag']);
+  }
+  assert.equal(tags.size, 551);
+  times.sort((a, b) => a - b);
+  console.log({ connections, buyer: sockets.size, p50us: times[250], p95us: times[475] });
+  assert.equal(connections, 1);
+  assert.equal(sockets.size, 1);
+  const stream = await send(side.port, { ...request, ...chat({ ...ask, stream: true }, { 'x-test': 'sse' }) });
+  assert.equal(stream.body, SSE.join(''));
+  assert.equal((await send(side.port, request)).status, 200);
+  assert.equal(sockets.size, 1);
+  const second = { ...request, key: keys.soon.secret };
+  assert.equal((await send(side.port, second)).status, 200);
+  assert.equal(sockets.size, 2);
+  assert.equal(connections, 1);
+  const denied = await send(side.port, { ...request, key: keys.revoked.secret });
+  assert.equal(denied.status, 401);
+  assert.equal(sockets.size, 2);
+  assert.equal(connections, 1);
+  const cut = await send(side.port, { ...request, ...chat(ask, { 'x-test': 'short' }) });
+  assert.equal(cut.whole, false);
+  assert.equal((await send(side.port, request)).status, 200);
+  assert.equal(sockets.size, 4);
+  agent.destroy();
+  side.child.kill('SIGTERM');
+  await until(() => side.exited !== undefined, 40_000, 'connection gateway to stop');
+  await side.buyer.stop();
+  process.exit(0);
+}
 
 if (only === 'prompts') {
   const { cpu } = await import('./stream-bench.mjs');

@@ -18,8 +18,9 @@ fn Gateway.on_client(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, re
             .Moved => match s.stage {
                 .Head => g.take_head(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
                 .Body => g.take_body(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
-                // Nothing may follow the request.
-                _ => s.client.rx.clear(),
+                // An early pipelined request must never be interpreted as
+                // the beginning of a subsequent authenticated request.
+                _ => { s.persist = false; s.client.rx.clear() }
             }
             .Blocked => (),
             .Ended | .Refused | .Failed => { g.left(mut s) }
@@ -139,6 +140,9 @@ fn Gateway.take_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
     if s.body.len() > s.limit { g.too_large(mut s); return }
     if !s.intake.is_done() { return }
     s.whole = true
+    s.persist = s.req.minor == 1u8 && s.client.rx.is_empty() &&
+        std.text.ascii_lower_str(shared.http1.value(s.req.headers, "connection")) == "keep-alive"
+    if !s.parked.is_empty() && (!s.can_reuse() || s.parked != s.who.key.id) { g.discard(mut s) }
     s.due = NEVER
     s.client.rx = std.bytes.Bytes.new()
     if s.handed {
@@ -281,6 +285,7 @@ fn Gateway.claims(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<As
 fn Gateway.go_on(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
     if !s.needs_free { g.check_caps(mut s)?; return }
     // Asked on the connection the request will take, so that it can't reach another buyer.
+    if !s.parked.is_empty() { g.discard(mut s) }
     s.stage = .Probe
     g.ask(mut asking, .FreeOnly(s.client.token), gateway.call.Question {
         port: g.config.free_port ?? g.config.buyer_port, path: gateway.feed.ABILITIES, headers: [g.pass()], keeps: true, most: 65_536, wait: 3_000,
@@ -396,7 +401,7 @@ fn Session.buyer_head(s: Session, port: u16, secret: str) -> std.bytes.Bytes {
     shared.http1.put_header(mut out, "x-antseed-system-proxy-source", gateway.shape.source(s.req.headers))
     shared.http1.put_header(mut out, "x-antseed-attribution-tag", s.tag)
     shared.http1.put_header(mut out, "host", "127.0.0.1:$port")
-    shared.http1.put_header(mut out, "connection", "close")
+    shared.http1.put_header(mut out, "connection", if s.can_reuse() { "keep-alive" } else { "close" })
     shared.http1.put_header(mut out, "content-length", "${s.body.len()}")
     shared.http1.end_line(mut out)
     out

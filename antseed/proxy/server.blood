@@ -78,7 +78,7 @@ priv fn Loop.chunk(mut g: Loop, slot: u64, chunk: antseed.httpmsg.Chunk) needs {
     }
     if chunk.done {
         shared.http1.put_last_chunk(mut g.clients[i].socket.tx)
-        g.clients[i].phase = .Flush
+        g.clients[i].phase = if g.clients[i].keep { .Reuse } else { .Flush }
         g.finish(i, slot)
     }
     g.clients[i].flush(mut g.poll)
@@ -169,9 +169,25 @@ priv fn Loop.pump(mut g: Loop, i: u64, cfg: Config, id: antseed.eth.Identity)
     }
 }
 
-priv fn Loop.sweep(mut g: Loop) needs { Os, crypto.Crypto } {
+priv fn Loop.sweep(mut g: Loop, stopping: bool) needs { Os, crypto.Crypto } {
     let i: u64 = 0
     while i < g.clients.len_linear() {
+        if g.clients[i].phase == .Reuse && g.clients[i].socket.tx.is_empty() {
+            if stopping || g.clients[i].socket.lost { g.clients[i].phase = .Gone }
+            else {
+                // Assign a fresh encrypted request id even on the same
+                // TCP socket. A late chunk may only match the old token.
+                let socket = g.clients[i].socket.take()
+                let _ = g.positions.remove(socket.token)
+                socket.watch(mut g.poll, false, false)
+                socket.token = g.token()
+                socket.watch(mut g.poll, true, false)
+                g.positions.insert(socket.token, i)
+                let fresh = Client { socket, intake: shared.pipe.Body.of(.Empty) }
+                let old = std.mem.replace(mut g.clients[i], move fresh)
+                old.close(mut g.poll)
+            }
+        }
         if !g.clients[i].socket.lost && g.clients[i].phase != .Gone { i = i + 1; continue }
         let token = g.clients[i].socket.token
         let slot = g.clients[i].slot
@@ -299,7 +315,7 @@ priv fn Loop.run(mut g: Loop, mut cfg: Config, id: antseed.eth.Identity, listene
             g.pump(i, cfg, id)
         }
         first = first + 1
-        g.sweep()
+        g.sweep(stopping)
         if stopping && g.clients.len_linear() == 0 { return }
         for slot in 0..g.peers.len_linear() {
             if g.peers[slot].wire.is_open() {

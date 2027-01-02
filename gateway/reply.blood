@@ -27,7 +27,7 @@ fn Session.reply_head(mut s: Session, status: u16, extra: [shared.http1.Header],
     shared.http1.put_status(mut s.client.tx, status)
     shared.http1.put_header(mut s.client.tx, "content-type", media)
     for h in extra { shared.http1.put_header(mut s.client.tx, h.name, h.value) }
-    shared.http1.put_header(mut s.client.tx, "connection", "close")
+    shared.http1.put_header(mut s.client.tx, "connection", if s.persist { "keep-alive" } else { "close" })
     shared.http1.put_header(mut s.client.tx, "content-length", "$size")
     shared.http1.end_line(mut s.client.tx)
     s.head_sent = true
@@ -39,7 +39,7 @@ fn Gateway.refuse(mut g: Gateway, mut s: Session, status: u16, kind: str, code: 
 
 /// Everything is said. What's left only has to reach the client.
 fn Gateway.flush(mut g: Gateway, mut s: Session) needs { gateway.Os } {
-    s.up.drop(mut g.poll)
+    if s.parked.is_empty() { s.up.drop(mut g.poll) }
     s.body = std.bytes.Bytes.new()
     s.stage = .Flush
     s.due = g.now + 120_000
@@ -68,7 +68,9 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
         if !s.asset.fill(mut s.client.tx) { s.stage = .Gone }
     }
     if s.stage == .Flush && s.client.tx.is_empty() {
-        if s.whole { s.stage = .Gone } else {
+        if s.persist && s.whole && !s.away && g.stopping_at is .None {
+            g.renew(mut s)
+        } else if s.whole { s.stage = .Gone } else {
             // Closing now could take the answer away from a client that still sends.
             s.client.finish()
             s.stage = .Drain
@@ -77,7 +79,8 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
     }
     if s.stage == .Gone { return }
     s.client.watch(mut g.poll, true, !s.client.tx.is_empty() || s.replaying)
-    if s.stage == .List { s.up.watch(mut g.poll, false, false) }
+    if !s.parked.is_empty() { s.up.watch(mut g.poll, true, false) }
+    else if s.stage == .List { s.up.watch(mut g.poll, false, false) }
     else if s.up.is_open() {
         let sending = !s.up.tx.is_empty() || s.sent < s.body.len()
         s.up.watch(mut g.poll, !s.up.connecting && !s.replaying && s.client.tx.len() < MAX_WAITING, s.up.connecting || sending)
@@ -88,11 +91,47 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
     }
 }
 
+// Replace rather than selectively clearing request state. Keep the client
+// transport and its idle buyer link. Authenticate and authorize each new head.
+priv fn Gateway.renew(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.copy.forget(mut g.shelf)
+    let client = std.mem.replace(mut s.client, shared.pipe.Pipe.none())
+    let fresh = Session.new(move client, s.peer, g.now + 60_000)
+    fresh.indexed = s.indexed
+    if !s.parked.is_empty() {
+        fresh.parked = s.parked.clone()
+        std.mem.swap(mut fresh.up, mut s.up)
+    }
+    let old = std.mem.replace(mut s, move fresh)
+    old.close(mut g.poll)
+}
+
 // --- to the buyer ---
+
+fn Session.can_reuse(s: Session) -> bool {
+    s.persist && !s.handed && !s.bound && !s.needs_free && s.route.kind == .Paid &&
+        s.req.method == "POST" && s.who.key.identity == "default" && !s.who.key.id.is_empty()
+}
+
+fn Gateway.discard(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.parked = ""
+    s.up.drop(mut g.poll)
+}
 
 fn Gateway.connect(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
     s.stage = .Connect
     s.due = NEVER
+    if !s.parked.is_empty() {
+        // Read readiness may be in this same batch. Drop a link with a
+        // pending FIN or unsolicited bytes before sending any new request.
+        if s.can_reuse() && s.parked == s.who.key.id && s.up.read(1) == .Blocked {
+            s.parked = ""
+            g.connected(mut s)
+            g.settle(mut s)
+            return
+        }
+        g.discard(mut s)
+    }
     let port = if s.handed { g.official.port } else { g.config.buyer_port }
     let token = g.token()
     match s.up.dial(mut g.poll, port, token) {
@@ -124,6 +163,7 @@ fn Session.send_on(mut s: Session) needs { gateway.Os } {
         if step == .Moved && at > 0 { s.body = std.bytes.Bytes.new() }
     }
     if step == .Failed || step == .Refused || step == .Ended {
+        s.upload_failed = true
         s.up.tx.clear()
         s.sent = s.body.len()
     }
@@ -155,6 +195,7 @@ fn Gateway.unavailable(mut g: Gateway, mut s: Session, refused: bool) needs { ga
 
 /// The buyer's side can be read, written to, or ended.
 fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads: bool, writes: bool) needs { gateway.Os, sqlite.Native } {
+    if !s.parked.is_empty() { g.discard(mut s); return }
     if s.up.connecting {
         if writes {
             match s.up.settle() {
@@ -302,7 +343,7 @@ fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: shared.htt
 fn Session.put_head(mut s: Session, status: u16, len: Option<u64>) {
     shared.http1.put_status(mut s.client.tx, status)
     for h in s.res.headers { if !gateway.shape.is_hop_by_hop(h.name) && h.name != "content-length" { shared.http1.put_header(mut s.client.tx, h.name, h.value) } }
-    shared.http1.put_header(mut s.client.tx, "connection", "close")
+    shared.http1.put_header(mut s.client.tx, "connection", if s.persist { "keep-alive" } else { "close" })
     if !s.handed { shared.http1.put_header(mut s.client.tx, "x-antseed-gateway-tag", s.tag) }
     let size = if len is .Some(_) { len } else if s.res.framing is .Sized { len: known } { Option.Some(known) } else { Option<u64>.None }
     if size is .Some(n) { shared.http1.put_header(mut s.client.tx, "content-length", "$n") }
@@ -316,7 +357,11 @@ fn Session.put_head(mut s: Session, status: u16, len: Option<u64>) {
 
 /// The whole answer arrived.
 fn Gateway.completed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    s.up.drop(mut g.poll)
+    if s.can_reuse() && !s.away && !s.upload_failed && s.up.tx.is_empty() && s.body.is_empty() &&
+        !s.intake.surplus && !(s.res.framing is .UntilClose) &&
+        std.text.ascii_lower_str(shared.http1.value(s.res.headers, "connection")) == "keep-alive" {
+        s.parked = s.who.key.id.clone()
+    } else { g.discard(mut s) }
     if s.readers > 1 && s.stage == .Collect && s.shareable() {
         if s.complete_list() {
             s.stage = .Publish
@@ -390,6 +435,7 @@ fn Gateway.credited(mut g: Gateway, mut s: Session, wallet: Option<str>) needs {
 
 /// The answer stopped before its end.
 fn Gateway.broken(mut g: Gateway, mut s: Session, why: str) needs { gateway.Os, sqlite.Native } {
+    s.persist = false
     let message = if why.is_empty() { "Upstream response stream ended before completing" } else { "Upstream response stream interrupted: $why" }
     let status = s.res.status
     if !s.handed { say("gateway upstream stream interrupted: key=${s.who.key.id} tag=${s.tag} ($message)") }
@@ -462,6 +508,7 @@ fn Gateway.rejoin(mut g: Gateway, mut s: Session, move client: shared.pipe.Pipe,
     s.stage = .Stream
     s.replaying = true
     s.copy.rewind()
+    s.persist = false
     s.req.minor = minor
     s.chunked = false
     s.put_head(s.res.status, .None)

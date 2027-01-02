@@ -18,3 +18,17 @@ test "poll positions follow reconnections and vector moves without stale sockets
     original.update(mut positions, Sockets {})
     assert positions.len() == 0
 }
+
+test "buyer links with bytes after a complete frame cannot carry another request" {
+    for tail in ["", "extra"] {
+        for chunked in [false, true] {
+            let b = shared.pipe.Body.of(if chunked { .Chunked } else { .Sized { len: 2 } })
+            let data = std.bytes.Bytes.new()
+            data.push_str(if chunked { "2\r\nok\r\n0\r\nx-test: yes\r\n\r\n" } else { "ok" })
+            data.push_str(tail)
+            let (lo, hi) = b.block(mut data, 0)?
+            assert std.bytes.eq(data.view_range(lo, hi), "ok")
+            assert b.is_done() && b.surplus == !tail.is_empty()
+        }
+    }
+}
