@@ -213,6 +213,9 @@ export function streams(original, migrated, native, compare) {
           check([start[chat], tokens[0], ...end[chat], run]);
         }
         check([start[from], tokens[0], text[from](''), run, ...end[from]]);
+        const blank = Buffer.concat([tokens[0], text[from](''), tokens[1]]);
+        assert.equal(convert(blank), null);
+        check([start[from], tokens[0], blank, ...end[from]]);
         const unicode = Buffer.from(tokens[0].toString().replace('hello', '\\ud83d\\ude80\\/\\u0022\\u0000'));
         assert.ok(convert(unicode));
         check([start[from], tokens[0], unicode, ...end[from]]);

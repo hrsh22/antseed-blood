@@ -176,7 +176,9 @@ pub fn delta_run(src: [u8], source: u32, target: u32, id: [u8], model: [u8], ite
                 seq_end = sequence_end(block[0..first], seq)
             }
         }
-        if n == 0 && (tool || target == 2u32) { return false }
+        // Chat suppresses empty content, and Responses opens no output
+        // for it. Apply this check even when only the string changed.
+        if n == 0 { return false }
         if target == 2u32 { adapter.response_sequence(mut b, number + count, tool) }
         b.push_bytes(head.view_of())
         let collect = tool || target == 2u32

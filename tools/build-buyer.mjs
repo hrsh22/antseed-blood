@@ -8,7 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
 const cli = join(upstream, 'apps/cli');
-const read = path => readFileSync(path, 'utf8');
+// Rewritten modules no longer match the original TypeScript line map.
+// In particular, the adapter and transport modules also change directory.
+const read = path => readFileSync(path, 'utf8').replace(/\n\/\/# sourceMappingURL=[^\r\n]+\s*$/, '\n');
 function replace(source, from, to, count = 1) {
   if (source.split(from).length !== count + 1) throw new Error(`Unexpected Antseed build at ${from}`);
   return source.replaceAll(from, () => to);
