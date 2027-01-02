@@ -148,7 +148,7 @@ priv fn message_events(mut out: ReplyWriter, id: [u8], model: [u8], text: [u8], 
     message_end(mut out, finish, counts.get(usage, "end"))
 }
 
-priv fn message_start(mut out: ReplyWriter, id: [u8], model: [u8], counts: [u8]) {
+priv fn message_header(mut out: ReplyWriter, id: [u8], model: [u8], counts: [u8]) {
     event_open(mut out, "message_start")
     out.data.push_str(",\"message\":{\"id\":")
     std.json.push_str_bytes(mut out.data, id)
@@ -157,6 +157,10 @@ priv fn message_start(mut out: ReplyWriter, id: [u8], model: [u8], counts: [u8])
     out.data.push_str(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":")
     out.data.push_bytes(counts)
     out.data.push_str("}}\n\n")
+}
+
+priv fn message_start(mut out: ReplyWriter, id: [u8], model: [u8], counts: [u8]) {
+    message_header(mut out, id, model, counts)
     event_open(mut out, "content_block_start")
     out.data.push_str(",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
 }
@@ -279,4 +283,32 @@ pub fn TextReply.end(r: TextReply, quoted: [u8], usage: [u8], mut dst: std.bytes
         }
         out.write(quoted, mut dst)
     }
+}
+
+// Complete any open text block, or open a tool-only stream without
+// inventing an empty text block. Return the next Responses sequence.
+pub fn TextReply.before_tools(r: TextReply, has_text: bool, text: [u8], usage: [u8], mut dst: std.bytes.Bytes) -> u64 {
+    if r.target == 0u32 {
+        if !has_text { r.start(usage, mut dst) }
+        return 0
+    }
+    let id = std.bytes.of_str(r.id)
+    let model = std.bytes.of_str(r.model)
+    let out = writer(512)
+    let next: u64 = 0
+    if r.target == 1u32 {
+        if has_text {
+            event_open(mut out, "content_block_stop")
+            out.data.push_str(",\"index\":0}\n\n")
+        } else { message_header(mut out, id.view_of(), model.view_of(), usage) }
+    } else {
+        let first: u64 = if has_text { 4 } else { 0 }
+        let stop: u64 = if has_text { 7 } else { 1 }
+        let seq: u64 = if has_text { r.sequence } else { 0 }
+        response_events(mut out, id.view_of(), model.view_of(), text, std.bytes.of_str(r.finish).view_of(),
+            usage, r.created, 1u32, first, stop, seq)
+        next = seq + stop - first
+    }
+    out.write(text, mut dst)
+    next
 }

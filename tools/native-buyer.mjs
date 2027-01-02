@@ -142,9 +142,9 @@ const { transformResponseWithOutcome } = await import(join(upstream, 'apps/cli/d
 const sellers = [peerId, messages.peerId, responses.peerId];
 for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols.entries()) {
   if (src === dst) continue;
-  for (const stream of [false, true]) {
-    const prompt = 'hello 🌏';
-    const expected = 'You said: ' + prompt;
+  for (const prompt of ['hello 🌏', '[tools]', '[calls]']) for (const stream of [false, true]) {
+    const tools = prompt.startsWith('[');
+    const expected = prompt === '[calls]' ? '' : 'You said: ' + prompt;
     const body = dst === 2 ? { model, input: prompt, stream } : { ...chat(prompt, stream), max_tokens: 40 };
     const response = await ask(body, { path: paths[dst], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
     assert.equal(response.status, 200, from + ' to ' + to + ': ' + response.text.slice(0, 200));
@@ -166,10 +166,15 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
       const events = response.text.split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
       const usage = dst === 0 ? events.at(-1).usage : dst === 1 ? events.find(e => e.type === 'message_delta').usage : events.at(-1).response.usage;
       assert.equal(usage.input_tokens ?? usage.prompt_tokens, 7);
-      assert.equal(usage.output_tokens ?? usage.completion_tokens, 4);
-      const delta = e => dst === 0 ? e.choices[0].delta.content : dst === 1 ? e.delta?.text : e.delta;
+      assert.equal(usage.output_tokens ?? usage.completion_tokens, tools ? 3 : 4);
+      const delta = e => dst === 0 ? e.choices[0].delta.content : dst === 1 ? e.delta?.text : e.type === 'response.output_text.delta' ? e.delta : '';
+      if (tools) {
+        const args = events.flatMap(e => dst === 0 ? e.choices[0].delta.tool_calls?.map(c => c.function.arguments) ?? []
+          : dst === 1 ? e.delta?.partial_json ?? [] : e.type === 'response.function_call_arguments.delta' ? [e.delta] : []);
+        assert.deepEqual(args.map(s => JSON.parse(s)), [{ city: 'Zürich' }, { list: ['}', 2] }]);
+      }
       assert.equal(events.map(delta).join(''), expected, from + ' to ' + to);
-      if (dst === 0) assert.equal(events.at(-1).choices[0].finish_reason, 'stop');
+      if (dst === 0) assert.equal(events.at(-1).choices[0].finish_reason, tools ? 'tool_calls' : 'stop');
       if (dst === 1) assert.equal(events.at(-1).type, 'message_stop');
       if (dst === 2) {
         assert.deepEqual(events.map(e => e.sequence_number), events.map((_, i) => i));

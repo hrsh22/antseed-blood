@@ -130,10 +130,12 @@ configured list of pins or permitted services requires restarting the buyer.
   credentials, cookies and routing headers are excluded from seller requests.
 - Supported text protocols are `openai-chat-completions`, `anthropic-messages` and
   `openai-responses`. The buyer prefers a matching protocol at the same policy rank.
-  Text requests, JSON replies and fragmented streams can be translated in all six
-  directions. Complex cross-protocol tool, reasoning, refusal and mixed-content replies
-  still require a matching seller or the account buyer. Unsupported translations fail or
-  end an in-progress stream without a successful terminal event.
+  All six directions accept text requests and translate JSON and fragmented streams,
+  including text followed by parallel function calls. Text streams immediately. The
+  buyer validates the full group of tool arguments before emitting any call. Private
+  thinking is omitted during translation. Use a matching protocol for provider-specific
+  blocks, reasoning signatures, or unsupported request types. Unsupported translations
+  fail or end an in-progress stream without a successful terminal event.
 - `openai-images` supports generations and multipart edits. `openai-audio-speech`
   supports binary speech responses. Use a matching protocol for these requests.
 - Routing applies model restrictions, peer allowlists, blocklists, pins and strict routes.

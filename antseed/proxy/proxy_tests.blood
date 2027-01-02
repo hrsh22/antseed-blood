@@ -77,3 +77,32 @@ test "refresh preserves pin positions, expires announcements and rejects a super
     cfg.update(pins, rows, 54)
     assert cfg.sellers[0].services == offers && cfg.sellers[0].address == "127.0.0.1:4"
 }
+
+test "call validation precedes all tool output and rejects unknown or reused slots" {
+    let a = Adapter { source: 0u32, stream: true }
+    a.reply.target = 1u32
+    a.identity("id", "model")
+    let data = std.bytes.Bytes.new()
+    assert !a.tool(0, "", "", "{}", false)
+    assert a.tool(0, "one", "f", "{}", false)
+    assert !a.tool(0, "two", "f", "", false)
+    assert !a.tool(1, "one", "f", "", false)
+    assert a.tool(2, "second", "g", "{", false)
+    assert !a.render_tools(mut data)
+    assert data.is_empty()
+    assert a.tool(2, "", "", "}", true)
+    assert !a.tool(2, "", "", "{}", true)
+    assert a.render_tools(mut data)
+}
+
+test "thinking is private and an unclosed Messages tool cannot be marked complete" {
+    let a = Adapter { source: 1u32 }
+    a.reply.target = 0u32
+    let json = "{\"id\":\"answer\",\"model\":\"m\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"public\"}]}"
+    let .Some(body) = a.complete(std.bytes.of_str(json).view_of()) else { assert false; return }
+    assert body.to_str()?.contains("public") && !body.to_str()?.contains("secret")
+    assert a.tool(1, "call", "name", "{}", false)
+    let out = std.bytes.Bytes.new()
+    assert !a.finish_content(mut out)
+    assert out.is_empty()
+}

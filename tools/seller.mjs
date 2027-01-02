@@ -36,6 +36,11 @@ const media = process.argv.includes('--media') ? {
 } : {};
 const mediaRequest = req => req.path === '/v1/images/edits' || req.path === '/v1/images/generations' || req.path === '/v1/audio/speech';
 const encode = (text) => new TextEncoder().encode(text);
+const toolCalls = [
+  { id: 'call_1', type: 'function', function: { name: 'city', arguments: JSON.stringify({ city: 'Zürich' }) } },
+  { id: 'call_2', type: 'function', function: { name: 'count', arguments: JSON.stringify({ list: ['}', 2] }) } },
+];
+const withTools = words => words.at(-1) === '[tools]' || words.at(-1) === '[calls]';
 let releaseStream;
 const provider = {
   name: 'openai',
@@ -77,6 +82,11 @@ const provider = {
       choices: [{ index: 0, message: { role: 'assistant', content: words.join('') }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length },
     };
+    if (withTools(words)) {
+      answer.choices[0].message.tool_calls = toolCalls;
+      if (words.at(-1) === '[calls]') answer.choices[0].message.content = null;
+      answer.choices[0].finish_reason = 'tool_calls';
+    }
     const response = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(JSON.stringify(answer)) };
     return adapter ? adapter.transformResponseWithOutcome(response, { from: chat, to: protocol,
       fallbackModel: MODEL, streamRequested: stream }).response : response;
@@ -98,9 +108,15 @@ const provider = {
       return result;
     }
     const base = { id: 'chatcmpl-echo', object: 'chat.completion.chunk', created: 1, model };
+    const calls = withTools(words) ? [false, true].map(tail => ({ ...base, choices: [{ index: 0, delta: {
+      tool_calls: toolCalls.map(({ id, type, function: fn }, index) => tail
+        ? { index, function: { arguments: fn.arguments.slice(11) } }
+        : { index, type, id, function: { name: fn.name, arguments: fn.arguments.slice(0, 11) } }),
+    }, finish_reason: null }] })) : [];
     const lines = [
-      ...words.map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
-      { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },
+      ...(words.at(-1) === '[calls]' ? [] : words).map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
+      ...calls,
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },
     ].map((event) => `data: ${JSON.stringify(event)}\n\n`).concat('data: [DONE]\n\n');
     if (words.join('') === 'You said: [truncated]') lines.splice(-2);
     for (const line of lines) {

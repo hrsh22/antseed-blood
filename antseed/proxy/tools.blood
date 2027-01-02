@@ -1,0 +1,252 @@
+/// packages/api-adapter/src/{canonical,stream-transform,response-transform}.ts.
+/// Keep arguments indexed by the seller's slot. Never dispatch a partially
+/// assembled call to the client, or splice unvalidated input into JSON.
+namespace antseed.proxy
+
+struct Tool {
+    index: u64,
+    id: str,
+    name: str,
+    args: std.bytes.Bytes = std.bytes.Bytes.new(),
+    closed: bool = false,
+}
+
+fn index_of(f: shared.json.Fields, src: [u8], key: str) -> Option<u64> {
+    let raw = f.get(src, key) ?? return .None
+    .Some(std.num.parse_u64(std.text.from_utf8_lossy(raw)) ?? return .None)
+}
+
+priv fn object(src: [u8]) -> Option<shared.json.Fields> {
+    let fields = shared.json.fields(src) ?? return .None
+    if fields.duplicate { return .None }
+    .Some(fields)
+}
+
+fn Adapter.tool(mut a: Adapter, index: u64, id: str, name: str, value: str, close: bool) -> bool {
+    if a.stopped { return false }
+    for i in 0..a.tools.len() {
+        if a.tools[i].index != index { continue }
+        if a.tools[i].closed || (!id.is_empty() && a.tools[i].id != id) ||
+            (!name.is_empty() && a.tools[i].name != name) { return false }
+        a.tools[i].args.push_str(value)
+        a.tools[i].closed = close
+        return true
+    }
+    if id.is_empty() || name.is_empty() { return false }
+    for t in a.tools { if t.id == id { return false } }
+    let t = Tool { index, id: id.clone(), name: name.clone(), closed: close }
+    t.args.push_str(value)
+    a.tools.push(t)
+    true
+}
+
+fn Adapter.chat_calls(mut a: Adapter, raw: [u8], stream: bool) -> bool {
+    let entries = shared.json.items(raw) ?? return false
+    let slot: u64 = 0
+    for (start, end) in entries {
+        let src = raw[start..end]
+        let f = object(src) ?? return false
+        if (f.text(src, "type") ?? "function") != "function" { return false }
+        let index = if stream { index_of(f, src, "index") ?? return false } else { slot }
+        let call = f.get(src, "function") ?? return false
+        let fun = object(call) ?? return false
+        let args = if fun.given(call, "arguments") is .Some(value) { shared.json.text(value) ?? return false } else { "" }
+        if !a.tool(index, f.text(src, "id") ?? "", fun.text(call, "name") ?? "", args, !stream) { return false }
+        slot = slot + 1
+    }
+    true
+}
+
+fn Adapter.response_call(mut a: Adapter, index: u64, item: [u8], f: shared.json.Fields, done: bool) -> bool {
+    let id = f.text(item, "call_id") ?? f.text(item, "id") ?? return false
+    let key = if id.starts_with("fc_") { id[3..id.len].clone() } else { id }
+    let args = f.text(item, "arguments") ?? ""
+    let name = f.text(item, "name") ?? return false
+    if done {
+        for i in 0..a.tools.len() {
+            if a.tools[i].index != index { continue }
+            if !a.tools[i].args.is_empty() && !args.is_empty() {
+                if (a.tools[i].args.to_str() ?? "") != args { return false }
+                return a.tool(index, key, name, "", true)
+            }
+        }
+    }
+    a.tool(index, key, name, args, done)
+}
+
+priv fn Adapter.blocks(mut a: Adapter, raw: [u8], mut out: std.bytes.Bytes) -> bool {
+    let entries = shared.json.items(raw) ?? return false
+    let index: u64 = 0
+    for (start, end) in entries {
+        let src = raw[start..end]
+        let f = object(src) ?? return false
+        let kind = f.text(src, "type") ?? return false
+        if kind == "message" && a.source == 2u32 {
+            let parts = f.get(src, "content") ?? return false
+            let spans = shared.json.items(parts) ?? return false
+            let first = true
+            for (begin, stop) in spans {
+                let part = parts[begin..stop]
+                let fields = object(part) ?? return false
+                let part_kind = fields.text(part, "type") ?? return false
+                if part_kind != "output_text" && part_kind != "refusal" { return false }
+                let key = if part_kind == "refusal" { "refusal" } else { "text" }
+                let value = fields.text(part, key) ?? return false
+                if !value.is_empty() {
+                    if !first && !a.delta("\n", mut out) { return false }
+                    if !a.delta(value, mut out) { return false }
+                    first = false
+                }
+            }
+        } else if kind == "function_call" && a.source == 2u32 {
+            if !a.response_call(index, src, f, true) { return false }
+        } else if kind == "text" && a.source == 1u32 {
+            let value = f.text(src, "text") ?? return false
+            if !value.is_empty() && !a.delta(value, mut out) { return false }
+        } else if kind == "tool_use" && a.source == 1u32 {
+            let input = f.get(src, "input") ?? return false
+            if object(input) is .None { return false }
+            if !a.tool(index, f.text(src, "id") ?? "", f.text(src, "name") ?? "", std.text.from_utf8_lossy(input), true) { return false }
+        } else if kind != "thinking" && kind != "redacted_thinking" && kind != "reasoning" { return false }
+        index = index + 1
+    }
+    true
+}
+
+// Reasoning is opt-in in Antseed. Native cross-protocol requests currently
+// use its default, so private thoughts are never treated as answer text.
+fn Adapter.rich(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
+    let fields = object(src) ?? return .None
+    if !a.record(fields, src) || a.reply.id.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    if a.source == 0u32 {
+        let list = fields.get(src, "choices") ?? return .None
+        let choices = shared.json.items(list) ?? return .None
+        if choices.len() != 1 { return .None }
+        let (start, end) = choices[0]
+        let choice = list[start..end]
+        let f = object(choice) ?? return .None
+        let reason = f.text(choice, "finish_reason") ?? return .None
+        if reason != "stop" && reason != "tool_calls" { return .None }
+        let msg = f.get(choice, "message") ?? return .None
+        let body = object(msg) ?? return .None
+        if body.given(msg, "function_call") is .Some(_) { return .None }
+        for field in ["content", "refusal"] {
+            if body.given(msg, field) is .Some(part) {
+                let value = shared.json.text(part) ?? return .None
+                if !value.is_empty() && !a.delta(value, mut out) { return .None }
+            }
+        }
+        if body.given(msg, "tool_calls") is .Some(calls) && !a.chat_calls(calls, false) { return .None }
+        if reason == "tool_calls" && a.tools.is_empty() { return .None }
+    } else {
+        if a.source == 1u32 {
+            let finish = fields.text(src, "stop_reason") ?? return .None
+            if finish != "end_turn" && finish != "tool_use" { return .None }
+        } else if fields.text(src, "status") != .Some("completed") { return .None }
+        let raw = fields.get(src, if a.source == 1u32 { "content" } else { "output" }) ?? return .None
+        if !a.blocks(raw, mut out) { return .None }
+    }
+    if !a.finish_content(mut out) { return .None }
+    .Some(out)
+}
+
+priv fn wire_event(mut out: std.bytes.Bytes, kind: str, fields: str) {
+    out.push_str("event: ${kind}\ndata: {\"type\":\"${kind}\",${fields}}\n\n")
+}
+
+priv fn emit_call(mut out: std.bytes.Bytes, at: u64, call: str, name: str, args: str, item: str, complete: str, seq: u64) {
+    let index = "\"output_index\":${at}"
+    let ids = "${index},\"item_id\":${item},\"call_id\":${call}"
+    let initial = "{\"type\":\"function_call\",\"id\":${item},\"call_id\":${call},\"name\":${name},\"arguments\":\"\",\"status\":\"in_progress\"}"
+    wire_event(mut out, "response.output_item.added", "\"sequence_number\":${seq},${index},\"item\":${initial}")
+    wire_event(mut out, "response.function_call_arguments.delta", "\"sequence_number\":${seq+1},${ids},\"delta\":${args}")
+    wire_event(mut out, "response.function_call_arguments.done", "\"sequence_number\":${seq+2},${ids},\"name\":${name},\"arguments\":${args}")
+    wire_event(mut out, "response.output_item.done", "\"sequence_number\":${seq+3},${index},\"item\":${complete}")
+}
+
+fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
+    // Validate the entire group before exposing the first call.
+    for t in a.tools {
+        if a.source != 0u32 && !t.closed { return false }
+        if object(t.args.view_of()) is .None { return false }
+    }
+    a.tools.sort_by(|x, y| {
+        if x.index < y.index { return .Less }
+        if x.index > y.index { return .Greater }
+        .Equal
+    })
+    let target = a.reply.target
+    let text = std.json.encode(a.text.to_str() ?? return false)
+    let usage = std.text.from_utf8_lossy(a.usage(false).view_of())
+    let items: Vec<str> = Vec.new()
+    let seq: u64 = 0
+    if a.stream {
+        seq = a.reply.before_tools(a.started, std.bytes.of_str(text).view_of(), a.usage(true).view_of(), mut out)
+    }
+    if a.started && target == 1u32 && !a.stream {
+        items.push("{\"type\":\"text\",\"text\":${text}}")
+    }
+    if a.started && target == 2u32 {
+        let phase = if a.source == 0u32 { ",\"phase\":\"commentary\"" } else { "" }
+        let part = "{\"type\":\"output_text\",\"text\":${text},\"annotations\":[]}"
+        items.push("{\"type\":\"message\",\"id\":${std.json.encode(a.reply.finish)},\"role\":\"assistant\",\"status\":\"completed\",\"content\":[${part}]${phase}}")
+    }
+    let created = a.reply.created
+    for i in 0..a.tools.len() {
+        let t = a.tools[i]
+        let raw = t.args.to_str() ?? return false
+        let args = std.json.encode(raw)
+        let call = std.json.encode(t.id)
+        let name = std.json.encode(t.name)
+        let at = if a.started { i + 1 } else { i }
+        if target == 0u32 {
+            let key = if t.id.starts_with("fc_") { std.json.encode(t.id[3..t.id.len]) } else { call }
+            let fields = "\"id\":${key},\"type\":\"function\",\"function\":{\"name\":${name},\"arguments\":${args}}"
+            if a.stream {
+                adapter.chat_prefix(mut out, std.bytes.of_str(a.reply.id).view_of(), std.bytes.of_str(a.reply.model).view_of(), created)
+                out.push_str("\"tool_calls\":[{\"index\":${i},${fields}}]},\"finish_reason\":null}]}\n\n")
+            } else { items.push("{${fields}}") }
+        } else if target == 1u32 {
+            let fields = "\"type\":\"tool_use\",\"id\":${call},\"name\":${name}"
+            if a.stream {
+                wire_event(mut out, "content_block_start", "\"index\":${at},\"content_block\":{${fields},\"input\":{}}")
+                wire_event(mut out, "content_block_delta", "\"index\":${at},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${args}}")
+                wire_event(mut out, "content_block_stop", "\"index\":${at}")
+            } else { items.push("{${fields},\"input\":${raw}}") }
+        } else {
+            let item = if t.id.starts_with("fc_") { call } else { std.json.encode("fc_${t.id}") }
+            let complete = "{\"type\":\"function_call\",\"id\":${item},\"call_id\":${call},\"name\":${name},\"arguments\":${args},\"status\":\"completed\"}"
+            if a.stream {
+                emit_call(mut out, at, call, name, args, item, complete, seq)
+                seq = seq + 4
+            }
+            items.push(complete)
+        }
+    }
+    if a.stream && target == 0u32 {
+        a.reply.finish = "tool_calls"
+        a.reply.end([], std.bytes.of_str(usage).view_of(), mut out)
+        return true
+    }
+    if a.stream && target == 1u32 {
+        wire_event(mut out, "message_delta", "\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":${usage}")
+        out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        return true
+    }
+    let list = std.text.join(items, ",")
+    let head = "\"id\":${std.json.encode(a.reply.id)},\"model\":${std.json.encode(a.reply.model)},\"usage\":${usage}"
+    if target == 0u32 {
+        let content = if a.started { text } else { "null" }
+        let message = "{\"role\":\"assistant\",\"content\":${content},\"tool_calls\":[${list}]}"
+        out.push_str("{${head},\"object\":\"chat.completion\",\"created\":${created},\"choices\":[{\"index\":0,\"message\":${message},\"finish_reason\":\"tool_calls\"}]}")
+    } else if target == 1u32 {
+        out.push_str("{${head},\"type\":\"message\",\"role\":\"assistant\",\"content\":[${list}],\"stop_reason\":\"tool_use\",\"stop_sequence\":null}")
+    } else {
+        let turn = if a.source == 0u32 { ",\"end_turn\":false" } else { "" }
+        let result = "{${head},\"object\":\"response\",\"created_at\":${created},\"status\":\"completed\",\"output\":[${list}],\"output_text\":${text}${turn}}"
+        if a.stream { wire_event(mut out, "response.completed", "\"sequence_number\":${seq},\"response\":${result}") }
+        else { out.push_str(result) }
+    }
+    true
+}
