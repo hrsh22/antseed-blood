@@ -99,6 +99,32 @@ export function streams(original, migrated, native, compare) {
       check([start[from], tokens[0]]);
       check([start[from], tokens[0]], options, true);
       check([start[from], block('error', { error: { type: 'rate_limit_error', message: 'limited' } }), ...tokens, ...end[from]]);
+      if (from === chat && to === messages) {
+        const call = (index, part, first = false) => choice({ tool_calls: [{ index,
+          ...(first && { id: 'call_' + index, type: 'function' }),
+          function: { ...(first && { name: 'read' }), arguments: part } }] });
+        const parallel = parts => [start[chat], call(0, parts[0], true), call(1, '{', true), call(1, '}'),
+          ...parts.slice(1).map(p => call(0, p)), ...end[chat]];
+        for (const s of [' {"q":"escaped \\" } \\\\", "a":[{"b":42}]}', '[[],{}]', '42', 'false',
+          '"foo"', 'null', '[]x', '{"oops":}', '{', '{"x":"😀"}', ' [[}] ', '  ']) check(parallel([...s]));
+        const scanner = native.openArguments();
+        for (const obj of [{ query: '"}\\', nested: [{ x: 1 }] }, ['a', 'é', '🙂'], {}, { n: 'a'.repeat(3000) }]) {
+          const json = JSON.stringify(obj);
+          for (const stride of [1, 3, 4, 15, 127, 128, 512]) {
+            scanner.reset();
+            for (let at = 0; at < json.length; at += stride) {
+              scanner.push(json.slice(at, at + stride));
+              assert.equal(scanner.complete(), at + stride >= json.length);
+            }
+            scanner.push('x');
+            assert.equal(scanner.complete(), false);
+          }
+        }
+        const parts = ['{"rows":[', ...Array(255).fill('{"x":"' + 'a'.repeat(96) + '"},'), '{}]}'];
+        const batch = parallel(parts);
+        check(batch);
+        compare('parallel tools with 256 fragments', () => collect(original, options, batch), () => collect(migrated, options, batch));
+      }
       if (tools[from]) {
         const calls = [start[from], ...tools[from], ...end[from]];
         check(calls);

@@ -198,7 +198,12 @@ function streams() {
   source = replace(source, 'data: encodeSseEvents(emitted)', 'data: streamDelta(emitted) ?? encodeSseEvents(emitted)', 2);
   const whole = source.match(/const isWholeJson = \(text\) => \{[\s\S]*?\n    \};/)?.[0];
   if (!whole?.includes('JSON.parse(text)')) throw new Error('Unexpected tool validation');
-  source = replace(source, whole, 'const isWholeJson = wholeArguments;');
+  source = replace(source, whole, '');
+  source = replace(source, "let openToolArguments = '';", 'const openToolArguments = openArguments();');
+  source = replace(source, "openToolArguments = '';", 'openToolArguments.reset();', 2);
+  source = replace(source, 'openToolArguments += event.argumentsDelta;', 'openToolArguments.push(event.argumentsDelta);');
+  source = replace(source, 'openToolArguments += delta;', 'openToolArguments.push(delta);');
+  source = replace(source, 'isWholeJson(openToolArguments)', 'openToolArguments.complete()', 2);
   const boundary = 'function createResponsesStreamNormalizer(options) {';
   const parts = source.split(boundary);
   if (parts.length !== 2) throw new Error('Unexpected stream normalizer layout');
@@ -217,7 +222,7 @@ function streams() {
     return replace(part, 'const parsed = parseJsonSafe(event.data);', 'const parsed = token ?? parseJsonSafe(event.data);');
   }).join(boundary);
   const file = join(modules, 'blood-stream.js');
-  writeFileSync(file, "import { chatDelta, streamDelta, readEvents, wholeArguments, streamFlow, textRun } from './blood.mjs';\n" + source);
+  writeFileSync(file, "import { chatDelta, streamDelta, readEvents, openArguments, streamFlow, textRun } from './blood.mjs';\n" + source);
   run(process.execPath, ['--check', file]);
 }
 

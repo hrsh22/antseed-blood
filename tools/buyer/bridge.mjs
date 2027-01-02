@@ -270,6 +270,23 @@ export function stripHistory(request, messages) {
   return { ...request, headers, body };
 }
 
+// Only pay for incremental parsing when another call actually needs to
+// wait. An unfinished string or object cannot yet be valid JSON.
+export function openArguments() {
+  let state = null, text = '';
+  return {
+    push(part) {
+      text += part;
+      if (state !== null && state !== 1) state = native.argumentPrefix(state, part);
+    },
+    complete() {
+      state ??= native.argumentPrefix(0, text);
+      return state === 1 && wholeArguments(text);
+    },
+    reset() { text = ''; state = null; },
+  };
+}
+
 export function wholeArguments(text) {
   const result = native.wholeArguments(text);
   if (result !== null) return result;

@@ -523,6 +523,23 @@ static napi_value stripHistory(napi_env env, napi_callback_info info) {
     return dest.value ? dest.value : args[0];
 }
 
+static napi_value argumentPrefix(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], result;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    uint32_t state;
+    text part = {0};
+    if (argc != 2 || napi_get_value_uint32(env, args[0], &state) != napi_ok ||
+        !read_text(env, args[1], &part)) {
+        release(&part);
+        return invalid(env);
+    }
+    state = antseed_argument_prefix(state, part.data, part.len);
+    release(&part);
+    CHECK(napi_create_uint32(env, state, &result));
+    return result;
+}
+
 static napi_value wholeArguments(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value arg, result;
@@ -605,7 +622,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

@@ -108,3 +108,47 @@ pub fn arguments(src: [u8]) -> u32 {
     }
     if p.at_end() { 1u32 } else { 2u32 }
 }
+
+// packages/api-adapter/src/stream-transform.ts releaseHeldTools. A second
+// call can arrive in the middle of the first. Track containers and strings
+// across fragments so a waiting call does not cause quadratic reparsing.
+// 0 = no value, 1 = check the complete spelling with arguments(). Larger
+// states carry depth and the two bits for quotes and a trailing escape.
+@export("antseed_argument_prefix")
+pub fn argument_prefix(state: u32, src: [u8]) -> u32 {
+    if state == 1u32 { return state }
+    let depth = state >> 2
+    let quoted = (state & 1u32) != 0u32
+    let escape = (state & 2u32) != 0u32
+    let i: u64 = 0
+    while i < src.len {
+        if quoted && !escape {
+            i = std.bytes.find_byte2(src, i, src.len, '"', '\\')
+            if i == src.len { break }
+        }
+        let c = src[i]
+        i = i + 1
+        if depth == 0u32 {
+            if c == ' ' || c == 9 || c == 10 || c == 13 { continue }
+            if c != '{' && c != '[' { return 1u32 }
+        }
+        if escape { escape = false }
+        else if quoted && c == '\\' { escape = true }
+        else if c == '"' {
+            // A one-byte field or value can be consumed in place.
+            if !quoted && src.len - i >= 2 && src[i] != '"' && src[i] != '\\' && src[i + 1] == '"' { i = i + 2 }
+            else { quoted = !quoted }
+        }
+        else if !quoted {
+            if c == '{' || c == '[' {
+                if depth == 1_073_741_823u32 { return 1u32 }
+                depth = depth + 1u32
+            }
+            if c == '}' || c == ']' {
+                if depth <= 1u32 { return 1u32 }
+                depth = depth - 1u32
+            }
+        }
+    }
+    (depth << 2) | (if quoted { 1u32 } else { 0u32 }) | (if escape { 2u32 } else { 0u32 })
+}
