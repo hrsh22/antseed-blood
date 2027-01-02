@@ -1,0 +1,47 @@
+/// In-memory receive, HTTP decoding and forwarding for one socket read.
+/// Include a copy into the receive buffer in every iteration. No syscalls.
+namespace gateway.relay_bench
+
+priv fn relay(mut b: std.perf.Bencher, size: u64, chunks: u64) -> u64 {
+    let payload = std.bytes.Bytes.new()
+    for _ in 0..size { payload.push_byte('a') }
+    let wire = std.bytes.Bytes.new()
+    let mode = if chunks == 0 { gateway.http1.Framing.Sized(size) } else { gateway.http1.Framing.Chunked }
+    if chunks == 0 { wire.push_bytes(payload.view_of()) }
+    else { for _ in 0..chunks { gateway.http1.put_chunk(mut wire, payload.view_of()) } }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let sum: u64 = 0
+    while b.step() {
+        rx.push_bytes(wire.view_of())
+        let body = gateway.pipe.Body.of(mode)
+        let (start, end) = body.block(mut rx, 0) ?? return 0
+        gateway.pipe.forward(mut tx, mut rx, start, end, chunks != 0)
+        rx.clear()
+        sum = sum.wrapping_add(tx.len())
+        tx.clear()
+    }
+    sum
+}
+
+pub fn bench_relay_binary(mut b: std.perf.Bencher) -> u64 { relay(mut b, 65_536, 0) }
+
+pub fn bench_relay_chunk(mut b: std.perf.Bencher) -> u64 { relay(mut b, 65_520, 1) }
+
+pub fn bench_relay_delta(mut b: std.perf.Bencher) -> u64 { relay(mut b, 120, 1) }
+
+pub fn bench_relay_batch(mut b: std.perf.Bencher) -> u64 { relay(mut b, 120, 64) }
+
+/// The one copy in the fixture standing in for a socket read.
+pub fn bench_relay_receive(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..65_536 { wire.push_byte('a') }
+    let rx = std.bytes.Bytes.new()
+    let sum: u64 = 0
+    while b.step() {
+        rx.push_bytes(wire.view_of())
+        sum = sum.wrapping_add(rx.len())
+        rx.clear()
+    }
+    sum
+}

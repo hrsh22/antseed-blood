@@ -72,6 +72,18 @@ const ANSWERS = {
     for (const part of SSE) { res.write(part); await sleep(5); }
     res.end();
   },
+  sizedBinary(res) {
+    const bytes = Buffer.alloc(2 * 1024 * 1024 + 17);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i * 71 + (i >>> 16);
+    res.writeEarlyHints({ link: '</style.css>; rel=preload; as=style' });
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length, ...served });
+    res.end(bytes);
+  },
+  chunkedBinary(res) {
+    res.writeHead(200, { 'content-type': 'application/octet-stream', ...served });
+    for (let i = 0; i < 200; i++) res.write(Buffer.alloc(10_000 + i, i));
+    res.end();
+  },
   escapedJson(res) {
     res.writeHead(200, { 'content-type': 'application/json', ...served });
     res.end('{"\\u0075sage":{"output_tokens":42}}');
@@ -272,7 +284,7 @@ class Buyer {
 
 // --- the client ---
 
-function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, chunked = false, hashOver = 20_000 }) {
+function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, pause = false, chunked = false, hashOver = 20_000 }) {
   return new Promise((done) => {
     const req = http.request({
       host: '127.0.0.1', port, path, method, agent: false,
@@ -281,6 +293,7 @@ function send(port, { method = 'POST', path = '/v1/chat/completions', key, heade
     const left = leaveAfter === undefined ? null : setTimeout(() => { req.destroy(); done({ left: true }); }, leaveAfter);
     req.on('error', (error) => done({ error: error.code ?? error.message }));
     req.on('response', (res) => {
+      if (pause) { res.pause(); setTimeout(() => res.resume(), 100); }
       const chunks = [];
       const finish = (whole) => {
         clearTimeout(left);
@@ -998,6 +1011,8 @@ const groups = { consoleFiles: {
     key: keys.open.secret, path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=XX' },
     body: '--XX\r\ncontent-disposition: form-data; name="modèle"\r\n\r\nno\r\n--XX\r\ncontent-disposition: form-data; name="模型"\r\n\r\nno\r\n--XX\r\ncontent-disposition: form-data; name="model"\r\n\r\nmodèle-1\r\n--XX--\r\n',
   }),
+  'slow client after early hints and sized binary data': one({ key: keys.open.secret, pause: true, ...chat(ask, { 'x-test': 'sizedBinary' }) }),
+  'slow client after many binary chunks': one({ key: keys.open.secret, pause: true, ...chat(ask, { 'x-test': 'chunkedBinary' }) }),
   'speech': one({ key: keys.open.secret, path: '/v1/audio/speech', ...chat({ model: 'voice', input: 'hi' }, { 'x-test': 'audio' }) }),
   'streamed': one({ key: keys.open.secret, ...chat({ ...ask, stream: true }, { 'x-test': 'sse' }) }),
   'plain JSON with escaped usage': one({ key: keys.open.secret, ...chat(ask, { 'x-test': 'escapedJson' }) }),

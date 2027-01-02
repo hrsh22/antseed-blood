@@ -94,3 +94,63 @@ test "a header value can't start a new line" {
     gateway.http1.put_header(mut back, "x", gateway.http1.latin1(bytes[0..3]))
     assert back.byte(4) == 233u8 && back.len() == 8
 }
+
+test "response blocks strip framing at every split, even with a pending write" {
+    let wire = std.bytes.of_str("5\r\nhello\r\n1;x=y\r\n,\r\nA\r\n 0123456\r\n\r\n0\r\nX-Code: bad\r\n\r\nNEXT")
+    for size in 1..wire.len() + 1 {
+        let b = gateway.pipe.Body.of(.Chunked)
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        tx.push_str("previous ")
+        let at: u64 = 0
+        while at < wire.len() && !b.is_done() {
+            let end = std.num.min(at + size, wire.len())
+            rx.clear()
+            if at == 0 { rx.push_str("header") }
+            let head = rx.len()
+            rx.push_bytes(wire.view_range(at, end))
+            let (lo, hi) = b.block(mut rx, head)?
+            gateway.pipe.forward(mut tx, mut rx, lo, hi, false)
+            at = end
+        }
+        assert b.is_done() && b.trailer("x-code") == .Some("bad")
+        assert tx.to_str()? == "previous hello, 0123456\r\n"
+    }
+}
+
+test "idle clients receive rebuilt chunks with no upstream framing or suffix" {
+    for len in [1u64, 15, 16, 255, 256, 4095, 4096, 65520] {
+        let payload = std.bytes.Bytes.new()
+        for _ in 0..len { payload.push_byte(255u8) }
+        let expected = std.bytes.Bytes.new()
+        gateway.http1.put_chunk(mut expected, payload.view_of())
+        let offset = expected.len() - len - 2
+        for start in [0u64, offset - 1, offset, offset + 1] {
+            let rx = std.bytes.Bytes.new()
+            for _ in 0..start { rx.push_byte('X') }
+            rx.push_bytes(payload.view_of())
+            rx.push_str("discard")
+            let tx = std.bytes.Bytes.new()
+            gateway.pipe.forward(mut tx, mut rx, start, start + len, true)
+            assert std.bytes.eq(tx.view_of(), expected.view_of())
+        }
+    }
+}
+
+test "an idle writer takes a whole payload but never the next response" {
+    for mode in [gateway.http1.Framing.UntilClose, gateway.http1.Framing.Sized(5)] {
+        let b = gateway.pipe.Body.of(mode)
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        rx.push_str("abc")
+        let (lo, hi) = b.block(mut rx, 0)?
+        gateway.pipe.forward(mut tx, mut rx, lo, hi, false)
+        assert rx.is_empty() && tx.to_str()? == "abc" && !b.is_done()
+        rx.push_str("deNEXT")
+        let (from_byte, to) = b.block(mut rx, 0)?
+        gateway.pipe.forward(mut tx, mut rx, from_byte, to, false)
+        assert b.end()
+        if mode is .UntilClose { assert tx.to_str()? == "abcdeNEXT" }
+        else { assert tx.to_str()? == "abcde" }
+    }
+}

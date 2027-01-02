@@ -227,14 +227,22 @@ priv fn size_of(line: [u8]) -> u64 fails { Error } {
 /// Adds the body bytes in `src` to `out` and returns how much of `src` belonged to this body.
 pub fn Chunks.feed(mut c: Chunks, src: [u8], mut out: std.bytes.Bytes) -> u64 fails { Error } {
     let at: u64 = 0
+    while c.part(src, mut at)? is .Some((start, end)) { out.push_bytes(src[start..end]) }
+    at
+}
+
+/// The next contiguous body range. Size lines and trailers may straddle
+/// reads. Consume them even when the current buffer contains no body bytes.
+pub fn Chunks.part(mut c: Chunks, src: [u8], mut at: u64) -> Option<(u64, u64)> fails { Error } {
     while at < src.len {
         match c.step {
             .Done => { break }
             .Data { left } => {
                 let n = std.num.min(left, src.len - at)
-                out.push_bytes(src[at..at + n])
+                let start = at
                 at = at + n
                 c.step = if n == left { .DataEnd } else { .Data(left - n) }
+                return .Some((start, at))
             }
             .DataEnd => {
                 if src[at] != (if c.held.is_empty() { '\r' } else { '\n' }) { fail .Bad }
@@ -268,7 +276,7 @@ pub fn Chunks.feed(mut c: Chunks, src: [u8], mut out: std.bytes.Bytes) -> u64 fa
             }
         }
     }
-    at
+    .None
 }
 
 // --- writing ---
@@ -316,3 +324,18 @@ pub fn put_chunk(mut out: std.bytes.Bytes, data: [u8]) {
 }
 
 pub fn put_last_chunk(mut out: std.bytes.Bytes) { out.push_str("0\r\n\r\n") }
+
+/// Reuse an incoming block if its payload already sits at the offset the
+/// new size line needs. Rebuild both delimiters and discard all other bytes.
+pub fn reframe(mut block: std.bytes.Bytes, start: u64, end: u64) -> bool {
+    if start >= end || end > block.len() { return false }
+    let n = end - start
+    let digits = (64 - std.u64.leading_zeros(n) + 3) / 4
+    if start != digits + 2 { return false }
+    for i in 0..digits { block.set(digits - 1 - i, std.enc.hex_digit_lower(n >> (4 * i))) }
+    block.set(digits, '\r')
+    block.set(digits + 1, '\n')
+    block.truncate(end)
+    end_line(mut block)
+    true
+}

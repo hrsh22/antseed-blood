@@ -184,20 +184,21 @@ fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads:
 // --- back to the client ---
 
 fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    let at: u64 = 0
     while s.stage == .Answer {
-        let end = gateway.http1.head_end(s.up.rx.view_of()) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
-        let .Some(len) = end else { return }
-        let res = gateway.http1.read_response(s.up.rx.view_range(0, len)) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
-        s.up.rx.consume(len)
+        let end = gateway.http1.head_end(s.up.rx.view_range(at, s.up.rx.len())) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        let .Some(len) = end else { s.up.rx.consume(at); return }
+        let res = gateway.http1.read_response(s.up.rx.view_range(at, at + len)) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        at = at + len
         if res.status >= 200u16 { g.take_answer_head(mut s, res) }
     }
-    let data = std.bytes.Bytes.new()
-    s.intake.take(mut s.up.rx, mut data) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.broken(mut s, "the answer isn't valid HTTP"); return } }
-    if !data.is_empty() {
-        if s.counts { s.usage.push(data.view_of()) }
-        if s.first.len() < s.first_most { s.first.push_bytes(data.view_range(0, std.num.min(data.len(), s.first_most - s.first.len()))) }
+    let data = std.mem.replace(mut s.up.rx, std.bytes.Bytes.new())
+    let (start, end) = s.intake.block(mut data, at) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.broken(mut s, "the answer isn't valid HTTP"); return } }
+    if start < end {
+        if s.counts { s.usage.push(data.view_range(start, end)) }
+        if s.first.len() < s.first_most { s.first.push_bytes(data.view_range(start, start + std.num.min(end - start, s.first_most - s.first.len()))) }
         if s.stage == .Collect {
-            s.kept.push_bytes(data.view_of())
+            s.kept.push_bytes(data.view_range(start, end))
             // Only a short answer can be the one that's changed.
             if (s.rewrite == .Credits && s.kept.len() > MAX_REWRITTEN) || (s.rewrite == .No && s.kept.len() > MAX_LIST) {
                 s.put_head(s.res.status, .None)
@@ -206,13 +207,15 @@ fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) 
                 s.stage = .Stream
             }
         } else {
-            if s.copy.is_on() && !s.copy.add(mut g.shelf, data.view_of()) {
+            if s.copy.is_on() && !s.copy.add(mut g.shelf, data.view_range(start, end)) {
                 say("gateway stream too large to keep for a retry: tag=${s.tag}")
                 if s.away { g.abandon(mut s); return }
             }
-            if !s.away { s.pass_on(data.view_of()) }
+            if !s.away { gateway.pipe.forward(mut s.client.tx, mut data, start, end, s.chunked) }
         }
     }
+    data.clear()
+    s.up.rx = data
     if s.intake.is_done() { g.completed(mut s, mut asking)? } else { s.push_out(g.now) }
 }
 

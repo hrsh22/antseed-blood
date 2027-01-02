@@ -176,28 +176,61 @@ pub fn Body.of(framing: gateway.http1.Framing) -> Body {
 
 pub fn Body.is_done(b: Body) -> bool { b.done }
 
+/// Bytes belonging to a body without HTTP chunk framing.
+priv fn Body.plain(mut b: Body, available: u64) -> u64 {
+    if b.done { return 0 }
+    if b.framing is .UntilClose { return available }
+    let n = std.num.min(b.left, available)
+    b.left = b.left - n
+    b.done = b.left == 0
+    n
+}
+
 /// Moves the body's bytes from `rx` to `out`.
 pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { gateway.http1.Error } {
     if b.done || rx.is_empty() { return }
-    match b.framing {
-        .Empty => (),
-        .UntilClose => {
-            out.push_bytes(rx.view_of())
-            rx.clear()
-        }
-        .Sized { .. } => {
-            let n = std.num.min(b.left, rx.len())
-            out.push_bytes(rx.view_range(0, n))
-            rx.consume(n)
-            b.left = b.left - n
-            b.done = b.left == 0
-        }
-        .Chunked => {
-            let n = b.chunks.feed(rx.view_of(), mut out)?
-            rx.consume(n)
-            b.done = b.chunks.is_done()
+    let n = if b.framing is .Chunked {
+        let end = b.chunks.feed(rx.view_of(), mut out)?
+        b.done = b.chunks.is_done()
+        end
+    } else {
+        let len = b.plain(rx.len())
+        out.push_bytes(rx.view_range(0, len))
+        len
+    }
+    rx.consume(n)
+}
+
+/// A response owns its connection. Return just the payload range from
+/// this read, excluding headers, chunk framing and any bytes past the end.
+/// Keep the first span where it is. Only adjacent chunks need compacting.
+pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64, u64) fails { gateway.http1.Error } {
+    if from_byte >= rx.len() || b.done { return (0, 0) }
+    if !(b.framing is .Chunked) { return (from_byte, from_byte + b.plain(rx.len() - from_byte)) }
+    let at = from_byte
+    let first: u64 = 0
+    let end: u64 = 0
+    while b.chunks.part(rx.view_of(), mut at)? is .Some((lo, hi)) {
+        if end == 0 { first = lo; end = hi }
+        else {
+            rx.copy_within(end, lo, hi - lo)
+            end = end + (hi - lo)
         }
     }
+    b.done = b.chunks.is_done()
+    (first, end)
+}
+
+/// A full unframed block can go directly to an idle client. If a write
+/// is pending, append in order without disturbing its unsent prefix.
+pub fn forward(mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes, start: u64, end: u64, chunked: bool) {
+    if start == end { return }
+    if chunked {
+        if tx.is_empty() && gateway.http1.reframe(mut rx, start, end) { std.mem.swap(mut tx, mut rx) }
+        else { gateway.http1.put_chunk(mut tx, rx.view_range(start, end)) }
+    }
+    else if start == 0 && end == rx.len() && tx.is_empty() { std.mem.swap(mut tx, mut rx) }
+    else { tx.push_bytes(rx.view_range(start, end)) }
 }
 
 /// The other side closed the connection. True when that is how this body was meant to end.
