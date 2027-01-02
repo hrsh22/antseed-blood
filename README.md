@@ -109,7 +109,7 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
 | Free inference with `--native-buyer` | Blood chooses among configured peers and serves requests over encrypted connections |
-| Optional discovery of pinned ids | Antseed's signed discovery SDK at startup |
+| Optional discovery of pinned ids | Antseed's signed discovery SDK at startup and on refresh |
 | Account routing, payment authorization and settlement | Antseed's own buyer |
 
 While Antseed's gateway runs, its memory counts too. The timer starts when its last request finishes.

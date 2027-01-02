@@ -1,0 +1,114 @@
+/// The SDK checks the signatures and the announcement timestamps. Blood
+/// intersects each snapshot with the operator's pins and enforces expiry
+/// even when a later lookup cannot finish. Indexes never move under a stream.
+namespace antseed.proxy
+
+@derive(std.Json)
+struct Announcement { address: str, peerId: str, services: Vec<Service>, validUntil: u64 }
+
+struct Resolver { program: str, args: Vec<str>, pins: Vec<Seller> }
+
+fn Resolver.command(r: Resolver) -> std.sys.Command {
+    std.sys.Command {
+        program: r.program.clone(), args: r.args.clone(), cwd: "", env: .Some(Vec.new()), stdout: .Capture, stderr: .Inherit, timeout_ns: 0,
+    }
+}
+
+fn Config.update(mut cfg: Config, pins: Vec<Seller>, rows: Vec<Announcement>, now: u64) {
+    cfg.expires = std.u64.MAX
+    cfg.generation = cfg.generation + 1
+    cfg.validity.clear()
+    let index: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { index.insert(rows[i].peerId.clone(), i) }
+    for i in 0..pins.len() {
+        let pin = pins[i]
+        cfg.validity.push(std.u64.MAX)
+        if cfg.latest.len() <= i { cfg.latest.push(0) }
+        if pin.address != "discover" { continue }
+        let seller = Seller { peerId: pin.peerId.clone(), address: "", services: Vec.new() }
+        cfg.sellers[i] = seller
+        let j = index.get(pin.peerId) ?? continue
+        let row = rows[j]
+        // An old endpoint can still advertise a previously free service.
+        // Remember a newer withdrawal even if the old endpoint reappears.
+        if row.validUntil <= now || row.validUntil < cfg.latest[i] { continue }
+        cfg.latest[i] = row.validUntil
+        let address = std.sys.SocketAddr.parse(row.address) ?? continue
+        for service in pin.services {
+            for offer in row.services {
+                if service.model == offer.model && service.protocol == offer.protocol {
+                    cfg.sellers[i].services.push(service.clone())
+                    break
+                }
+            }
+        }
+        if cfg.sellers[i].services.is_empty() { continue }
+        cfg.sellers[i].address = address.text()
+        cfg.validity[i] = row.validUntil
+        cfg.expires = std.num.min(cfg.expires, row.validUntil)
+    }
+}
+
+fn Config.expire(mut cfg: Config, now: u64) {
+    if cfg.expires > now { return }
+    cfg.expires = std.u64.MAX
+    for i in 0..cfg.validity.len() {
+        if cfg.validity[i] <= now {
+            cfg.sellers[i].address = ""
+            cfg.sellers[i].services.clear()
+            cfg.validity[i] = std.u64.MAX
+        }
+        cfg.expires = std.num.min(cfg.expires, cfg.validity[i])
+    }
+}
+
+// Match packages/node/src/discovery/dht-node.ts DEFAULT_DHT_CONFIG.reannounceIntervalMs.
+const ANNOUNCE_NS: u64 = 300_000_000_000
+
+linear struct Refresh {
+    io: Option<std.sys.IoChild>,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    due: u64,
+}
+
+fn Refresh.close(move r: Refresh) needs { std.sys.Process } {
+    let Refresh { io, .. } = r
+    if move io is .Some(child) { (move child).abort() }
+}
+
+fn Refresh.start(mut r: Refresh, resolver: Resolver, now: u64) needs { std.sys.Process, std.sys.Stdio } {
+    if r.io is .Some(_) { return }
+    r.due = now + ANNOUNCE_NS
+    let child = std.sys.spawn_io(resolver.command(), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) catch { _ => { std.sys.Stdio.eprintln("could not start discovery"); return } }
+    r.bytes.clear()
+    let old = std.mem.replace(mut r.io, .Some(child))
+    if move old is .Some(prev) { (move prev).abort() }
+}
+
+// A nonblocking read can return before either EOF or child exit. Reap
+// only after both. A partial document is never a seller snapshot.
+fn Refresh.collect(mut r: Refresh) -> Option<Vec<Announcement>> needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(child) = move std.mem.replace(mut r.io, .None) else { return .None }
+    while true {
+        let n = child.read_stdout_within(mut r.bytes, 0) catch { err => {
+            if err.kind == std.sys.IoKind.TimedOut { break }
+            (move child).abort()
+            std.sys.Stdio.eprintln("could not read discovery results")
+            return .None
+        } }
+        if n != 0 { continue }
+        let .Some(exit) = child.try_wait() ?? .None else { break }
+        let _ = (move child).close_exit() ?? std.sys.Exit.Unknown
+        if exit == std.sys.Exit.Code(0u8) {
+            let decoded = try std.json.decode_bytes<Vec<Announcement>>(r.bytes.view_of())
+            if decoded is .Ok(rows) { return .Some(rows) }
+        }
+        std.sys.Stdio.eprintln("discovery refresh failed")
+        return .None
+    }
+    let old = std.mem.replace(mut r.io, .Some(child))
+    if move old is .Some(prev) { (move prev).abort() }
+    .None
+}

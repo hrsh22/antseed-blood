@@ -105,11 +105,19 @@ Pass `--native-discovery ./build/resolve-peers.mjs` to the gateway. The helper u
 pinned Antseed SDK to look up the configured ids and check signed, fresh metadata. It
 receives only the bootstrap settings and peer ids. The native buyer intersects verified
 zero-price offers with configured models and protocols. Unknown prices, conflicting
-paid terms, alternate billing models and failing services are excluded. The helper exits
-before the listener opens. Keep its Node executable, checkout and project files in place.
+paid terms, alternate billing models and failing services are excluded. The first lookup finishes
+before the listener opens. An empty, valid result leaves those models unavailable until
+a signed offer appears. Keep the Node executable, checkout and project files in place.
 
-This is a startup lookup. Restart the buyer to resolve a moved peer or apply changed
-offers. Continuous network discovery and account-wide selection remain in Antseed.
+The buyer refreshes its pins in the background every five minutes, matching Antseed's
+announcement interval. Send SIGHUP to the native buyer process for an immediate lookup.
+The helper exits after each lookup. Signed offers expire on the SDK's freshness schedule
+even if a refresh fails. A withdrawn service stops accepting new requests when the buyer
+applies the new snapshot. Active streams finish on their original connection. The status
+endpoint reports `discoveryGeneration` for each snapshot the buyer has applied.
+
+Network-wide seller selection and account discovery remain in Antseed. Changing the
+configured list of pins or permitted services requires restarting the buyer.
 
 ## Protocol and failure handling
 
@@ -145,12 +153,12 @@ The test client and seller were excluded. No account helper was resident at samp
 
 | Local free workload | Antseed buyer | Native buyer |
 | --- | ---: | ---: |
-| Buyer RSS | 169 MiB | 5 MiB |
-| Gateway plus buyer RSS | 177 MiB | 13 MiB |
-| Token preflight plus chat, p50 | 7.025 ms | 2.773 ms |
-| Token preflight plus chat, p95 | 8.117 ms | 3.642 ms |
+| Buyer RSS | 168 MiB | 5 MiB |
+| Gateway plus buyer RSS | 176 MiB | 13 MiB |
+| Token preflight plus chat, p50 | 6.977 ms | 2.700 ms |
+| Token preflight plus chat, p95 | 8.058 ms | 4.022 ms |
 
-The difference was 164 MiB for this free workload. The samples do not measure peak
+The difference was 163 MiB for this free workload. The samples do not measure peak
 allocations. Running both buyers preserves the cost of Antseed's account process.
 The fixture measures local protocol work and excludes remote inference time.
 

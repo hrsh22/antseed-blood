@@ -49,7 +49,7 @@ pub const USAGE: str = r#"antseed-blood gateway: an unofficial, small Antseed ga
     --no-buyer            Don't start a buyer. Use one you run yourself on the buyer port
     --native-buyer FILE   Run this Blood binary for configured free sellers instead of the CLI buyer
     --with-account-buyer N   Start Antseed on port N for account traffic. Blood handles free-only keys
-    --native-discovery FILE  Resolve configured peer ids using the Antseed discovery SDK on startup
+    --native-discovery FILE  Refresh configured peer ids using the Antseed discovery SDK
     --no-console          Serve only the API, without the console
     --public-url URL      Where the console is reached (env: ANTSEED_GATEWAY_PUBLIC_URL)
     --data-dir DIR        Antseed's data directory (default: ~/.antseed, env: ANTSEED_DATA_DIR)

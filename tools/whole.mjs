@@ -9,6 +9,7 @@
 //   key reads to work without the full gateway.
 //   COUNT_BENCH=1 times the free preflight and a preflight followed by a chat.
 //   COMPARE_REPORT_HELPER=1 repeats the console polls through the helper.
+import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -62,7 +63,7 @@ const node = [...sandbox, process.execPath];
 mkdirSync(join(root, 'seller'));
 const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream,
   ...(discovery ? ['openai-chat-completions', '--zero-price'] : [])],
-  { env: { PATH: process.env.PATH, HOME: join(root, 'seller') }, stdio: ['ignore', 'pipe', 'ignore'] });
+  { env: { PATH: process.env.PATH, HOME: join(root, 'seller') }, stdio: ['ignore', 'pipe', 'ignore', ...(discovery ? ['ipc'] : [])] });
 children.push(seller);
 const { address, dhtPort, peerId, model } = await new Promise((done, fail) => {
   createInterface({ input: seller.stdout }).once('line', (line) => done(JSON.parse(line)));
@@ -136,7 +137,7 @@ async function askPatiently(request) {
   let answer;
   for (let i = 0; i < 100 && ended === null; i++) {
     answer = await ask(request);
-    if (answer.status === 200) break;
+    if (answer.status === 200 || readFileSync(logFile, 'utf8').includes('not restarting it')) break;
     await sleep(300);
   }
   return answer;
@@ -271,6 +272,40 @@ check('60 at once, each with its own answer', many.every((one, i) => one.status 
 console.log(`     memory: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
 
 const before = running().find(({ what }) => what === 'buyer').pid;
+if (discovery && !dual) {
+  // Wait for the seller's signed change and the corresponding buyer snapshot.
+  // The stream is deliberately held by the provider through the withdrawal.
+  const secret = readFileSync(join(data, 'gateway/buyer-control.secret'), 'utf8').trim();
+  const readStatus = async () => {
+    const res = await fetch('http://127.0.0.1:' + buyer + '/_antseed/status', { headers: { 'x-antseed-gateway-auth': secret } });
+    return res.json();
+  };
+  async function announce(change) {
+    const ready = once(seller, 'message');
+    seller.send(change);
+    if ((await ready)[0] !== change) throw Error('unexpected seller response');
+    const beforeRefresh = (await readStatus()).discoveryGeneration;
+    process.kill(before, 'SIGHUP');
+    while ((await readStatus()).discoveryGeneration === beforeRefresh) {
+      const log = readFileSync(logFile, 'utf8');
+      if (/discovery refresh failed|could not (start|read) discovery/.test(log)) throw Error('discovery failed during ' + change);
+      await sleep(50);
+    }
+  }
+  const holding = once(seller, 'message');
+  const inFlight = ask({ body: chat('[hold]', true) });
+  const event = await Promise.race([holding, inFlight.then(reply => ['early response ' + reply.status])]);
+  if (event[0] !== 'holding') throw Error('seller did not pause, got ' + event[0]);
+  await announce('withdraw');
+  const denied = await ask({ body: chat('unavailable') });
+  check('withdrawn signed offer stops new dispatch', denied.status === 404, denied);
+  seller.send('release');
+  const finished = await inFlight;
+  check('in-flight answer survives withdrawal', finished.status === 200 && finished.answer.includes('[DONE]'), finished);
+  await announce('restore');
+  const restored = await ask({ body: chat('back') });
+  check('signed offer returns without restarting the buyer', restored.status === 200 && restored.answer.includes('You said: back'), restored);
+}
 process.kill(before, 'SIGKILL');
 await sleep(100);
 if (dual) {

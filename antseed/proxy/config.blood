@@ -13,9 +13,14 @@ struct Config {
     port: u16,
     secret: str,
     sellers: Vec<Seller>,
+    resolver: Option<Resolver> = .None,
+    validity: Vec<u64> = Vec.new(),
+    latest: Vec<u64> = Vec.new(),
+    expires: u64 = std.u64.MAX,
+    generation: u64 = 0,
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 struct Service { model: str, protocol: str }
 @derive(std.Json)
 struct Seller { address: str, peerId: str, services: Vec<Service> }
@@ -37,7 +42,7 @@ fn path_for(protocol: str) -> str {
 
 priv fn invalid(why: str) -> Problem { .Invalid { why: why.clone() } }
 
-fn sellers(text: str, discovery: str) -> Vec<Seller> needs { std.sys.Process } fails { Problem } {
+fn configure(mut out: Config, text: str, discovery: str) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     let bytes = std.bytes.of_str(text)
     let src = bytes.view_of()
     let root = shared.json.fields(src) ?? fail invalid("invalid config")
@@ -68,33 +73,20 @@ fn sellers(text: str, discovery: str) -> Vec<Seller> needs { std.sys.Process } f
             }
         }
     }
-    if pins.is_empty() { return cfg.nativeSellers }
+    out.sellers = cfg.nativeSellers
+    if pins.is_empty() { return }
     if discovery.is_empty() { fail invalid("address discover requires --native-discovery FILE") }
     let raw_network = root.get(src, "network") ?? fail invalid("missing discovery network")
-    let verified = discover(discovery, raw_network, pins)?
-    let ready: Vec<Seller> = Vec.new()
-    for pin in cfg.nativeSellers {
-        if pin.address != "discover" { ready.push(pin.clone()); continue }
-        for row in verified {
-            if row.peerId != pin.peerId { continue }
-            let address = std.sys.SocketAddr.parse(row.address) ?? fail invalid("invalid discovery endpoint")
-            let matches: Vec<Service> = Vec.new()
-            for service in pin.services {
-                for offer in row.services {
-                    if service.model == offer.model && service.protocol == offer.protocol { matches.push(service.clone()); break }
-                }
-            }
-            if !matches.is_empty() {
-                ready.push(Seller { peerId: pin.peerId.clone(), address: address.text(), services: matches })
-            }
-            break
-        }
-    }
-    if ready.is_empty() { fail invalid("no signed free offer matched the configured peers") }
-    ready
+    let resolver = Resolver { program: discovery.clone(), args: lookup_args(raw_network, pins)?, pins: out.sellers.clone() }
+    let result = std.sys.Process.run(resolver.command()) ?? fail invalid("Antseed discovery failed")
+    if result.status != std.sys.Exit.Code(0u8) { fail invalid("Antseed discovery failed") }
+    let rows = std.json.decode_bytes<Vec<Announcement>>(std.bytes.of_str(result.stdout).view_of()) ?? fail invalid("invalid discovery result")
+    out.update(resolver.pins, rows, antseed.dial.now_ms())
+    // A temporarily absent seller must be able to announce while we are running.
+    out.resolver = .Some(resolver)
 }
 
-priv fn discover(program: str, network: [u8], pins: Vec<str>) -> Vec<Seller> needs { std.sys.Process } fails { Problem } {
+priv fn lookup_args(network: [u8], pins: Vec<str>) -> Vec<str> fails { Problem } {
     let fields = shared.json.fields(network) ?? fail invalid("invalid network configuration")
     let nodes = fields.get(network, "bootstrapNodes") ?? fail invalid("missing network.bootstrapNodes")
     let endpoints = std.json.decode_bytes<Vec<str>>(nodes) ?? fail invalid("invalid network.bootstrapNodes")
@@ -111,12 +103,7 @@ priv fn discover(program: str, network: [u8], pins: Vec<str>) -> Vec<Seller> nee
     let args: Vec<str> = Vec.new()
     args.push(w.finish())
     for id in pins { args.push(id.clone()) }
-    // Resolve once before binding. No peer lookup, child process or file
-    // access is needed inside the socket loop.
-    let result = std.sys.Process.run(std.sys.Command {
-        program: program.clone(), args, cwd: "", env: .Some(Vec.new()), stdout: .Capture, stderr: .Inherit, timeout_ns: 0,
-    }) ?? fail invalid("Antseed discovery failed")
-    std.json.decode_bytes<Vec<Seller>>(std.bytes.of_str(result.stdout).view_of()) ?? fail invalid("invalid discovery result")
+    args
 }
 
 fn options() -> Config needs { Os } fails { Problem } {
@@ -148,5 +135,7 @@ fn options() -> Config needs { Os } fails { Problem } {
             shared.models.trim(saved)
         }
     if secret.is_empty() { fail invalid("empty gateway control secret") }
-    Config { port: port.to_u16(), secret, sellers: sellers(text, discovery)? }
+    let cfg = Config { port: port.to_u16(), secret, sellers: Vec.new() }
+    configure(mut cfg, text, discovery)?
+    cfg
 }

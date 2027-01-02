@@ -86,7 +86,7 @@ fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: 
     if c.method == "GET" {
         if c.path == "/v1/models" || c.path.starts_with("/v1/models/") { c.catalog(cfg.sellers, rule); return }
         match c.path {
-            "/_antseed/status" | "/healthz" => c.answer(200u16, status(peers, since)),
+            "/_antseed/status" | "/healthz" => c.answer(200u16, status(peers, since, cfg.generation)),
             "/_antseed/attributed-spend" => c.answer(200u16, "{\"bootId\":\"$boot\",\"cursor\":0,\"oldestSeq\":0,\"events\":[],\"capabilities\":[\"free-only-routing\"]}"),
             "/_antseed/route-preview" => c.preview(cfg.sellers, rule, peers),
             _ => c.error(404u16, "not_found", "Unsupported buyer operation"),
@@ -122,7 +122,7 @@ fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: 
     let direct = false
     for i in 0..cfg.sellers.len() {
         let seller = cfg.sellers[i]
-        if c.attempts.contains(i) || (!c.pin.is_empty() && c.pin != seller.peerId) { continue }
+        if peers[i].retiring || c.attempts.contains(i) || (!c.pin.is_empty() && c.pin != seller.peerId) { continue }
         let .Some(order) = priority(rule, seller.peerId, c.model) else { continue }
         let path = ""
         for offer in seller.services {

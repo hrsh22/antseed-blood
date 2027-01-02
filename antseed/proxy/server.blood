@@ -187,11 +187,38 @@ priv fn Loop.sweep(mut g: Loop) needs { Os, crypto.Crypto } {
     }
 }
 
-priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: std.os.Fd, signals: std.sys.SignalWatcher)
+// No request is resubmitted after it has sent any bytes. Retire the
+// old socket after the last in-flight request when an endpoint changes.
+priv fn Loop.refresh(mut g: Loop, mut cfg: Config, mut refresh: Refresh, now: u64, forced: bool) needs { Os } {
+    let .Some(resolver) = cfg.resolver else { return }
+    if forced || now >= refresh.due { refresh.start(resolver, now) }
+    let wall = antseed.dial.now_ms()
+    let result = refresh.collect()
+    if wall < cfg.expires && result is .None { return }
+    let old = cfg.sellers.clone()
+    if result is .Some(rows) { cfg.update(resolver.pins, rows, wall) }
+    cfg.expire(wall)
+    for i in 0..g.peers.len_linear() {
+        if old[i].address != cfg.sellers[i].address && g.peers[i].wire.is_open() {
+            g.peers[i].retiring = true
+        }
+    }
+    for i in 0..g.clients.len_linear() {
+        if g.clients[i].phase != .Queued { continue }
+        let slot = g.clients[i].slot
+        if !g.peers[slot].retiring && cfg.sellers[slot].services == old[slot].services { continue }
+        g.release(i)
+        g.clients[i].phase = .Ready
+    }
+}
+
+priv fn Loop.run(mut g: Loop, mut cfg: Config, id: antseed.eth.Identity, listener: std.os.Fd, signals: std.sys.SignalWatcher)
     needs { Os, std.os.Libc, crypto.Crypto, secp.Native } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let second: u64 = 1_000_000_000
     let tick = g.start + second
+    let refresh = Refresh { io: .None, due: g.start + ANNOUNCE_NS }
+    defer refresh.close()
     let stopping = false
     let first: u64 = 0
     while true {
@@ -219,7 +246,9 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
                 break
             }
         }
-        while std.sys.Signals.try_recv(signals)? is .Some(_) {
+        let forced = false
+        while std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            if signal == std.sys.Signal.Hup && cfg.resolver is .Some(_) { forced = true; continue }
             if stopping { return }
             stopping = true
             std.sys.Poll.deregister_fd(mut g.poll, listener.borrow())?
@@ -228,6 +257,9 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
             }
         }
         let after = std.sys.Clock.now()
+        if !stopping && cfg.resolver is .Some(_) && (after >= tick || forced || antseed.dial.now_ms() >= cfg.expires) {
+            g.refresh(mut cfg, mut refresh, after, forced)
+        }
         if after >= tick {
             for i in 0..g.peers.len_linear() {
                 g.peers[i].tick(after) catch { e => g.drop_peer(i, e) }
@@ -235,6 +267,7 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
             tick = after + second
         }
         for slot in 0..g.peers.len_linear() {
+            if g.peers[slot].retiring && g.peers[slot].active == 0 { g.peers[slot].reset(mut g.poll) }
             g.peers[slot].pending = false
             g.peers[slot].paused = false
         }
@@ -280,7 +313,7 @@ pub fn serve() needs { Os, std.os.Libc, crypto.Crypto, secp.Native } fails { Pro
         std.sys.Poll.register_fd(mut g.poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     }
     for _ in cfg.sellers { g.peers.push_linear(Peer.new()) }
-    g.run(cfg, id, listener, signals)?
+    g.run(mut cfg, id, listener, signals)?
 }
 
 priv fn Loop.close(move g: Loop) needs { Os } {

@@ -11,6 +11,7 @@ linear struct Peer {
     active: u64 = 0,
     pending: bool = false,
     paused: bool = false,
+    retiring: bool = false,
     sent: u64 = 0,
     connections: u64 = 0,
     cancelled: u64 = 0,
@@ -30,6 +31,7 @@ fn Peer.reset(mut p: Peer, mut poll: std.sys.Poller) needs { Os } {
     p.active = 0
     p.pending = false
     p.paused = false
+    p.retiring = false
     p.sent = 0
 }
 

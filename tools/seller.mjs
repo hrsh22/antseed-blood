@@ -34,6 +34,7 @@ const media = process.argv.includes('--media') ? {
 } : {};
 const mediaRequest = req => req.path === '/v1/images/edits' || req.path === '/v1/images/generations' || req.path === '/v1/audio/speech';
 const encode = (text) => new TextEncoder().encode(text);
+let releaseStream;
 const provider = {
   name: 'openai',
   services: [MODEL, ...Object.keys(media)],
@@ -102,6 +103,9 @@ const provider = {
     if (words.join('') === 'You said: [truncated]') lines.splice(-2);
     for (const line of lines) {
       await callbacks.onResponseChunk({ requestId: req.requestId, data: encode(line), done: false });
+      if (line === lines[0] && words.join('') === 'You said: [hold]' && process.send) {
+        await new Promise(done => { releaseStream = done; process.send('holding'); });
+      }
       await new Promise((r) => setTimeout(r, line === lines[0] ? pause + 5 : 5));
     }
     await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
@@ -118,6 +122,15 @@ const seller = new AntseedNode({
 });
 seller.registerProvider(provider);
 await seller.start();
+if (process.send) process.on('message', async action => {
+  if (action === 'release') { releaseStream(); return; }
+  if (action === 'withdraw') await seller.pauseAdvertising('test');
+  else if (action === 'restore') {
+    seller.resumeAdvertising();
+    await seller.refreshSellerMetadata();
+  } else throw Error('unknown seller action');
+  process.send(action);
+});
 console.log(JSON.stringify({ address: `127.0.0.1:${seller.signalingPort}`, peerId: seller.peerId, model: MODEL, dhtPort: dht.getPort() }));
 
 const stop = async () => {

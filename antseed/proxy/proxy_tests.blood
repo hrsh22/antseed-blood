@@ -45,3 +45,35 @@ test "a converted stream cannot turn unsupported tools or missing terminal event
         assert !out.to_str()?.contains("event: message_stop")
     }
 }
+
+test "refresh preserves pin positions, expires announcements and rejects a superseded free offer" {
+    let chat = Service { model: "echo", protocol: "openai-chat-completions" }
+    let offers = [chat.clone()].to_vec()
+    let pins = [
+        Seller { address: "discover", peerId: "first", services: offers.clone() },
+        Seller { address: "127.0.0.1:2", peerId: "second", services: offers.clone() },
+    ].to_vec()
+    let cfg = Config { sellers: pins.clone(), port: 1234u16, secret: "" }
+    let free = Announcement { address: "127.0.0.1:1", peerId: "first", services: offers.clone(), validUntil: 50 }
+    let rows = [free].to_vec()
+    cfg.update(pins, rows, 10)
+    assert cfg.sellers[0].services == offers && cfg.expires == 50
+    cfg.expire(49)
+    assert cfg.sellers[0].services == offers
+    cfg.expire(50)
+    assert cfg.sellers[0].services.is_empty()
+    assert cfg.sellers[1].services == offers && cfg.expires == std.u64.MAX
+    rows[0].validUntil = 100
+    cfg.update(pins, rows, 51)
+    assert cfg.sellers[0].services == offers
+    let newer = [Announcement { address: "127.0.0.1:3", peerId: "first", services: Vec.new(), validUntil: 110 }].to_vec()
+    cfg.update(pins, newer, 52)
+    assert cfg.sellers[0].services.is_empty()
+    cfg.update(pins, rows, 53)
+    assert cfg.sellers[0].services.is_empty() && cfg.sellers[1].services == offers
+    rows[0].validUntil = 120
+    rows[0].address = "127.0.0.1:4"
+    rows[0].services.push(Service { model: "another", protocol: chat.protocol.clone() })
+    cfg.update(pins, rows, 54)
+    assert cfg.sellers[0].services == offers && cfg.sellers[0].address == "127.0.0.1:4"
+}

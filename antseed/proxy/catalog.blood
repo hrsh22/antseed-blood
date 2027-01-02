@@ -124,7 +124,7 @@ fn Client.preview(mut c: Client, sellers: Vec<Seller>, rule: shared.policy.Polic
     c.answer(200u16, w.finish())
 }
 
-fn status(peers: Vec<Peer>, since: u64) -> str needs { std.sys.Clock } {
+fn status(peers: Vec<Peer>, since: u64, generation: u64) -> str needs { std.sys.Clock } {
     let connected: u64 = 0
     let connections: u64 = 0
     let active: u64 = 0
@@ -143,6 +143,7 @@ fn status(peers: Vec<Peer>, since: u64) -> str needs { std.sys.Clock } {
     w.begin_object()
     w.field_u64("peerCount", connected)
     w.field_u64("dhtNodeCount", 0)
+    w.field_u64("discoveryGeneration", generation)
     w.field_u64("uptimeMs", (std.sys.Clock.now() - since) / 1_000_000)
     w.field_u64("connectionsOpened", connections)
     w.field_u64("active", active)
