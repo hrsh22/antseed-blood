@@ -1,0 +1,79 @@
+/// Project stored selections through the CLI's route-selection.ts schema.
+/// A seller's extra fields must never become part of the console response.
+namespace gateway.store
+
+priv fn count_field(f: shared.json.Fields, src: [u8], name: str) -> Option<u64> {
+    let n = f.number(src, name) ?? return .None
+    if n < 0.0 || n > MAX_SAFE.to_f64() || std.f64.floor(n) != n { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn proportion(n: f64) -> f64 { if n < 0.0 { 0.0 } else if n > 1.0 { 1.0 } else { n } }
+
+priv fn reported(mut w: std.json.Writer, src: [u8]) {
+    let .Some(f) = shared.json.fields(src) else { return }
+    let .Some(n) = count_field(f, src, "requests") else { return }
+    let .Some(rate) = f.number(src, "successRate") else { return }
+    w.key("reported")
+    w.begin_object()
+    w.field_u64("requests", n)
+    metric(mut w, "successRate", .Some(proportion(rate)))
+    metric(mut w, "firstTokenMsP50", f.number(src, "firstTokenMsP50"))
+    metric(mut w, "tokensPerSecondP50", f.number(src, "tokensPerSecondP50"))
+    w.end_object()
+}
+
+fn selection(mut w: std.json.Writer, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let src = bytes.view_of()
+    let .Some(f) = shared.json.fields(src) else { w.null(); return true }
+    let pick = f.text(src, "pick") ?? ""
+    let order = f.text(src, "ordering") ?? ""
+    let record = f.text(src, "record") ?? ""
+    if !one_of(pick, ["spread", "best", "conversation", "exploration", "failover", "order"])
+        || !one_of(order, ["expected-cost", "trust", "price", "latency"])
+        || !one_of(record, ["model", "other-models", "none"]) { w.null(); return true }
+    let .Some(rate) = f.number(src, "successRate") else { w.null(); return true }
+    let .Some(obs) = f.number(src, "observations") else { w.null(); return true }
+    for name in ["expectedCostUsd", "expectedSeconds"] {
+        if f.number(src, name) is .None { w.null(); return true }
+    }
+    let counts = ["poolSize", "inFlight", "rank", "of", "attempt"]
+    for name in counts { if count_field(f, src, name) is .None { w.null(); return true } }
+    let reason = f.text(src, "lastFailureReason")
+    // JavaScript truncates at 200 UTF-16 units, possibly splitting a pair.
+    if reason is .Some(s) && s.len > 200 { return false }
+    w.begin_object()
+    for name in ["expectedCostUsd", "expectedPriceUsd", "expectedSeconds"] { metric(mut w, name, f.number(src, name)) }
+    metric(mut w, "successRate", .Some(proportion(rate)))
+    metric(mut w, "observations", .Some(if obs < 0.0 { 0.0 } else { obs }))
+    w.field_str("record", record)
+    for name in ["firstTokenMs", "tokensPerSecond", "lastSuccessAt", "lastFailureAt"] { metric(mut w, name, f.number(src, name)) }
+    w.field("lastFailureReason", reason)
+    for name in ["failing", "coolingDown", "stale"] {
+        w.field_bool(name, f.get(src, name) is .Some(raw) && shared.json.is_true(raw))
+    }
+    w.field_str("ordering", order)
+    w.field_bool("sharesTraffic", f.get(src, "sharesTraffic") is .Some(raw) && shared.json.is_true(raw))
+    if f.number(src, "trafficShare") is .Some(n) { metric(mut w, "trafficShare", .Some(proportion(n))) } else { w.field_null("trafficShare") }
+    w.field("poolSize", count_field(f, src, "poolSize"))
+    let channel = f.text(src, "channel") ?? ""
+    if one_of(channel, ["open", "new", "free"]) { w.field_str("channel", channel) } else { w.field_null("channel") }
+    for name in ["inFlight", "maxConcurrency", "routeChainPosition"] { w.field(name, count_field(f, src, name)) }
+    if f.get(src, "reported") is .Some(raw) { reported(mut w, raw) }
+    for name in ["rank", "of", "attempt"] { w.field(name, count_field(f, src, name)) }
+    w.field_str("pick", pick)
+    w.end_object()
+    true
+}
+
+priv fn one_of(value: str, choices: [str]) -> bool {
+    for item in choices { if item == value { return true } }
+    false
+}
+
+priv fn metric(mut w: std.json.Writer, name: str, value: Option<f64>) {
+    let .Some(n) = value else { w.field_null(name); return }
+    if n >= 0.0 && n <= MAX_SAFE.to_f64() && std.f64.floor(n) == n { w.field_u64(name, n.to_u64()) }
+    else { w.field_f64(name, n) }
+}

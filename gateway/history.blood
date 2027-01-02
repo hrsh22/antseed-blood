@@ -86,29 +86,7 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
     args.push(if search.is_empty() { .Null } else { .Text("%$literal%") })
     args.push(sqlite.int(limit + 1))
     let source = history_source(args.view_of())
-    let sql = """
-        WITH page AS (
-          SELECT r.tag, r.started_at, r.finished_at, r.key_id, k.label, COALESCE(r.workspace_id,k.workspace_id),
-            r.member_id, r.end_user, r.method, r.path, r.model, r.status, r.seller_peer_id, r.latency_ms,
-            r.first_token_ms, r.tokens_per_second, r.error_code, r.error_message, r.served_free,
-            r.usage_input_tokens, r.usage_cached_input_tokens, r.usage_output_tokens, r.video_action,
-            r.video_job_id, r.router_peer_id, r.router_service, r.router_rank, r.served_model
-          $source
-          ORDER BY r.started_at DESC,r.tag DESC LIMIT ?13
-        ), spend AS (
-          SELECT l.request_tag AS tag, -SUM(l.amount_usdc) AS spent,
-            -SUM(CASE WHEN l.routing_fee=1 THEN l.amount_usdc END) AS routing_spent,
-            SUM(l.routing_fee=0) AS inference_entries, SUM(l.input_tokens) AS i,
-            SUM(l.cached_input_tokens) AS c, SUM(l.output_tokens) AS o
-          FROM ledger_entries l WHERE l.kind='spend' AND l.request_tag IN (SELECT tag FROM page) GROUP BY l.request_tag
-        )
-        SELECT page.*, spend.spent, spend.routing_spent, spend.inference_entries, spend.i, spend.c, spend.o,
-          (SELECT -SUM(l.amount_usdc) FROM gateway_requests d JOIN ledger_entries l ON l.kind='spend' AND l.request_tag=d.tag
-            WHERE page.video_action='create' AND page.video_job_id IS NOT NULL AND d.video_job_id=page.video_job_id
-              AND d.key_id=page.key_id AND d.video_action='delivery')
-        FROM page LEFT JOIN spend ON spend.tag=page.tag ORDER BY page.started_at DESC,page.tag DESC
-        """
-    let rows = s.db.rows(sql, args.view_of())?
+    let rows = s.request_rows(source, args.view_of(), false)?
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("requests")
@@ -125,7 +103,53 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
     .Some(w.finish())
 }
 
-priv fn write_request(mut w: std.json.Writer, r: sqlite.Row) -> bool {
+/// Body columns are read only on the single-tag route. Keep the scope
+/// predicate in the query that reads the content.
+fn Store.detail(mut s: Store, tag: str, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let source = """
+        FROM gateway_requests r LEFT JOIN api_keys k ON k.id=r.key_id
+        WHERE r.tag=?2 AND (?1 IS NULL OR r.key_id IN (SELECT value FROM json_each(?1)))
+        """
+    let args: Vec<sqlite.Value> = Vec.new()
+    args.push(keys)
+    args.push(sqlite.text(tag))
+    let rows = s.request_rows(source, args.view_of(), true)?
+    if rows.len() != 1 { return .None }
+    let w = std.json.Writer.new()
+    if !write_request(mut w, rows[0], true) { return .None }
+    .Some(w.finish())
+}
+
+priv fn Store.request_rows(mut s: Store, source: str, args: [sqlite.Value], detail: bool) -> Vec<sqlite.Row> needs { sqlite.Native } fails { sqlite.Error } {
+    let bodies = if detail { "JOIN gateway_requests body ON body.tag=page.tag" } else { "" }
+    let extra = if detail { ", body.request_body, body.response_body, body.route_selection" } else { "" }
+    let order = if detail { "" } else { "ORDER BY r.started_at DESC,r.tag DESC LIMIT ?13" }
+    let sql = """
+        WITH page AS (
+          SELECT r.tag, r.started_at, r.finished_at, r.key_id, k.label, COALESCE(r.workspace_id,k.workspace_id) AS ws,
+            r.member_id, r.end_user, r.method, r.path, r.model, r.status, r.seller_peer_id, r.latency_ms,
+            r.first_token_ms, r.tokens_per_second, r.error_code, r.error_message, r.served_free,
+            r.usage_input_tokens, r.usage_cached_input_tokens, r.usage_output_tokens, r.video_action,
+            r.video_job_id, r.router_peer_id, r.router_service, r.router_rank, r.served_model
+          $source
+          $order
+        ), spend AS (
+          SELECT l.request_tag AS tag, -SUM(l.amount_usdc) AS spent,
+            -SUM(CASE WHEN l.routing_fee=1 THEN l.amount_usdc END) AS routing_spent,
+            SUM(l.routing_fee=0) AS inference_entries, SUM(l.input_tokens) AS i,
+            SUM(l.cached_input_tokens) AS c, SUM(l.output_tokens) AS o
+          FROM ledger_entries l WHERE l.kind='spend' AND l.request_tag IN (SELECT tag FROM page) GROUP BY l.request_tag
+        )
+        SELECT page.*, spend.spent, spend.routing_spent, spend.inference_entries, spend.i, spend.c, spend.o,
+          (SELECT -SUM(l.amount_usdc) FROM gateway_requests d JOIN ledger_entries l ON l.kind='spend' AND l.request_tag=d.tag
+            WHERE page.video_action='create' AND page.video_job_id IS NOT NULL AND d.video_job_id=page.video_job_id
+              AND d.key_id=page.key_id AND d.video_action='delivery')$extra
+        FROM page $bodies LEFT JOIN spend ON spend.tag=page.tag ORDER BY page.started_at DESC,page.tag DESC
+        """
+    s.db.rows(sql, args)?
+}
+
+priv fn write_request(mut w: std.json.Writer, r: sqlite.Row, detail: bool = false) -> bool {
     for i in [28u64, 29u64, 34u64] { if r.int(i) is .Some(n) && n < 0i64 { return false } }
     w.begin_object()
     w.field("tag", r.text(0))
@@ -176,6 +200,12 @@ priv fn write_request(mut w: std.json.Writer, r: sqlite.Row) -> bool {
         w.field("jobId", r.text(23))
         if r.count(34) is .Some(cost) { w.field_str("charged", gateway.limits.exact(cost)) } else { w.field_null("charged") }
         w.end_object()
+    }
+    if detail {
+        w.key("routeSelection")
+        if !selection(mut w, r.text(37) ?? "") { return false }
+        w.field("requestBody", r.text(35))
+        w.field("responseBody", r.text(36))
     }
     w.end_object()
     true

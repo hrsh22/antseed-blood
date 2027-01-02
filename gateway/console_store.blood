@@ -3,7 +3,7 @@
 namespace gateway.store
 
 @derive(Copy, Eq)
-pub enum ConsoleRead { Usage, Requests, Profile, Keys, DenyPeers }
+pub enum ConsoleRead { Usage, Requests, Profile, Keys, DenyPeers, Detail, Deliveries }
 
 struct Viewer {
     admin: bool,
@@ -145,7 +145,7 @@ priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: ConsoleRead, no
     if usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi)? }
 }
 
-priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, kind: ConsoleRead, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, kind: ConsoleRead, now: u64, subject: str) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     match kind {
         .Profile => if who.key is .Some(_) { s.visible_keys(who, q, now, true)? } else { s.profile(who)? },
         .Keys => s.visible_keys(who, q, now, false)?,
@@ -154,6 +154,11 @@ priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, ki
         .DenyPeers => if who.key is .Some(_) {
             .Some(r#"{"error":{"code":"forbidden","message":"This route is not available to this session"}}"#)
         } else { .None },
+        .Deliveries => s.deliveries(who, subject)?,
+        .Detail => {
+            let .Some(keys) = s.audience(who, "")? else { return .None }
+            s.detail(subject, move keys)?
+        }
         .Usage | .Requests => {
             let .Some(keys) = s.audience(who, param(q, "workspace"))? else { return .None }
             s.report(q, kind, now, move keys)?
@@ -161,11 +166,11 @@ priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, ki
     }
 }
 
-pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryParams, kind: ConsoleRead, now: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+pub fn Store.console(mut s: Store, hash: str, bearer: bool, q: std.url.QueryParams, kind: ConsoleRead, now: u64, subject: str) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let _ = s.db.run("BEGIN", [])?
     let viewer = s.viewer(hash, bearer, now) catch { e => { s.db.rollback(); fail e } }
     let .Some(who) = viewer else { s.db.rollback(); return .None }
-    let body = s.console_body(who, q, kind, now) catch { e => { s.db.rollback(); fail e } }
+    let body = s.console_body(who, q, kind, now, subject) catch { e => { s.db.rollback(); fail e } }
     if body is .None || !who.touch { s.db.rollback(); return body }
     s.touch_console(hash, bearer, now)?
     body
@@ -203,3 +208,37 @@ pub fn Store.branding(mut s: Store) -> Option<str> needs { sqlite.Native } fails
 
 @derive(std.Json)
 priv struct Branding { name: Option<str> = .None, logo: Option<str> = .None, logoDark: Option<str> = .None }
+
+/// Only workspace admins see deliveries. Even an admin of the default
+/// workspace needs an organization role to see verifier notifications.
+priv fn Store.deliveries(mut s: Store, who: Viewer, id: str) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    if who.key is .Some(_) { return .None }
+    let access = """
+        SELECT is_default FROM workspaces w WHERE id=?1 AND deleted_at IS NULL AND
+          (?2=1 OR EXISTS (SELECT 1 FROM workspace_members m
+            WHERE m.workspace_id=w.id AND m.member_id=?3 AND m.role='admin'))
+        """
+    let .Some(ws) = s.db.first(access, [sqlite.text(id), sqlite.int(if who.admin { 1 } else { 0 }), sqlite.text(who.member)])? else { return .None }
+    let verifier = who.admin && ws.count(0) == .Some(1)
+    let sql = """
+        SELECT id,destination_id,event_type,summary,ok,error,at FROM alert_deliveries
+        WHERE workspace_id=?1 AND (?2=1 OR event_type NOT LIKE 'verifier.%')
+        ORDER BY id DESC LIMIT 100
+        """
+    let rows = s.db.rows(sql, [sqlite.text(id), sqlite.int(if verifier { 1 } else { 0 })])?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field("id", r.int(0))
+        w.field("destinationId", r.text(1))
+        w.field("eventType", r.text(2))
+        w.field("summary", r.text(3))
+        w.field_bool("ok", r.count(4) == .Some(1))
+        w.field("error", r.text(5))
+        w.field("at", r.int(6))
+        w.end_object()
+    }
+    w.end_array()
+    .Some(w.finish())
+}

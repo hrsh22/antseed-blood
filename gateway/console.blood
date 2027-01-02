@@ -32,13 +32,25 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     let target = s.req.target.clone()
     let end = target.find("?") ?? target.len
     let path = target[0..end].clone()
+    let subject = ""
+    let prefix = "/console/api/requests/"
+    let suffix = "/alerts/deliveries"
     let local: Option<gateway.store.ConsoleRead> = match path {
         "/console/api/usage" => .Some(.Usage),
         "/console/api/requests" => .Some(.Requests),
         "/console/api/auth/me" => .Some(.Profile),
         "/console/api/keys" => .Some(.Keys),
         "/console/api/peers" => .Some(.DenyPeers),
-        _ => .None,
+        _ => if path.starts_with(prefix) && path.len > prefix.len {
+            subject = path[prefix.len..path.len].clone()
+            if subject.contains("/") || subject.contains("%") || subject.contains("\\") { return false }
+            .Some(.Detail)
+        } else if path.ends_with(suffix) {
+            let .Some(id) = workspace_id(path[0..path.len - suffix.len].clone()) else { return false }
+            if id.is_empty() { return false }
+            subject = id.clone()
+            .Some(.Deliveries)
+        } else { .None },
     }
     let seller = path == "/console/api/seller/status"
     let workspace = workspace_id(path)
@@ -80,7 +92,7 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     }
     let query = if end < target.len { target[end..target.len].clone() } else { "" }
     let params = std.url.QueryParams.parse(query) ?? return false
-    let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall)? else { return false }
+    let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall, subject)? else { return false }
     g.console_reply(mut s, body, if kind == .DenyPeers { 403u16 } else { 200u16 })
     true
 }

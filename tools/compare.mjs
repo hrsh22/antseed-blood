@@ -428,6 +428,18 @@ if (!['catalogues', 'uploads'].includes(only)) {
   auth.cli = token(null);
   auth.unprivileged = token(personal);
   auth.expiredToken = token(null, 1_000);
+  store.database.prepare('UPDATE gateway_requests SET request_body=?, response_body=? WHERE tag=?')
+    .run('{"private":"request"}', '{"private":"response"}', 'paid');
+  store.database.prepare('UPDATE gateway_requests SET route_selection=? WHERE tag=?')
+    .run(JSON.stringify({ record: 'model', ordering: 'latency', pick: 'best', rank: 1, of: 2, attempt: 1,
+      expectedCostUsd: 0.000125, expectedSeconds: 2, successRate: 1.2, observations: -1, poolSize: 2, inFlight: 1,
+      coolingDown: true, private: 'never', channel: 'open', reported: { requests: 10, successRate: 0.8, ignored: 1 } }), 'paid');
+  for (const ws of ['ws_default', teamId]) {
+    for (const type of ['limit.hit', 'verifier.down']) {
+      store.database.prepare('INSERT INTO alert_deliveries (workspace_id,destination_id,event_id,event_type,summary,ok,error,at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(ws, 'test', 'event', type, 'Saved notification', 0, 'unavailable', reportTo);
+    }
+  }
   store.recordRequestOutcome('free', { servedFree: true });
   store.recordRequestOutcome('paid', { router: { peerId: ROUTER, service: 'route', rank: 2 },
     sellerPeerId: SELLER, latencyMs: 230, firstTokenMs: 125, tokensPerSecond: 12.5 });
@@ -849,6 +861,13 @@ const groups = { consoleFiles: {
     return { ...next, page };
   },
   'console numeric status': consoleRead('requests?status=429&workspace=' + teamId, auth.teamAdmin),
+  'console owner alert deliveries': consoleRead('workspaces/ws_default/alerts/deliveries'),
+  'console token alert deliveries': consoleRead('workspaces/ws_default/alerts/deliveries', auth.token),
+  'console workspace admin delivery scope': consoleRead('workspaces/' + teamId + '/alerts/deliveries', auth.teamAdmin),
+  'console detail on own key': consoleRead('requests/paid', auth.report),
+  'console detail on workspace': consoleRead('requests/other?key=ignored', auth.teamAdmin),
+  'console detail on member key': consoleRead('requests/own', auth.personal),
+  'console detail on video': consoleRead('requests/create', auth.cli),
   'console totals': consoleRead(stats),
   'console key labels and split': consoleRead(stats + '&groupBy=key&splitBy=model', auth.token),
   'console workspace and members': consoleRead(stats + '&groupBy=workspace,member', auth.cli),
@@ -988,6 +1007,10 @@ const groups = { consoleFiles: {
     return { ...read, body: info };
   },
 }, consoleFallback: {
+  'hidden detail for unrelated key': consoleRead('requests/paid?key=' + keys.report.key.id, auth.open),
+  'hidden detail for member': consoleRead('requests/other', auth.personal),
+  'forbidden member alert history': consoleRead('workspaces/' + teamId + '/alerts/deliveries', auth.personal),
+  'forbidden key alert history': consoleRead('workspaces/ws_default/alerts/deliveries', auth.report),
   'forbidden workspace if membership disappears during lookup': async side => {
     const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
     const remove = () => db.prepare('DELETE FROM workspace_members WHERE member_id=?').run(auth.teamAdminId);
@@ -1372,7 +1395,7 @@ async function runGroup(group, cases, names, ports) {
     ].some(Boolean);
     if (group.startsWith('console')) {
       for (const answer of answers) {
-        const expected = name === 'console key peer labels still denied' ? 403 : group !== 'consoleFallback' ? 200 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
+        const expected = name === 'console key peer labels still denied' ? 403 : group !== 'consoleFallback' ? 200 : name.startsWith('hidden ') ? 404 : name.startsWith('forbidden ') ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
         assert.equal(answer.status, expected, name + ' ' + (answer.thrown ?? ''));
       }
       if (group === 'consoleReads' || group === 'consolePolls' || group === 'consoleFiles') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
