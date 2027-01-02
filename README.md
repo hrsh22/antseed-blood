@@ -119,7 +119,8 @@ answers every request unless you enable the native exporter.
 
 ### Native OpenTelemetry export
 
-Build the optional worker with `blood --frozen build exporter.main -o build/exporter` and
+On Ubuntu, install `libcurl4-openssl-dev` before building the optional worker.
+Build it with `blood --frozen build exporter.main -o build/exporter` and
 pass `--otlp-exporter ./build/exporter` to the gateway. The worker uses system libcurl
 for HTTP and HTTPS. Install its development headers before building. Run
 `BLOOD_OTLP=build/exporter node --no-warnings tools/children.mjs ../antseed-upstream`
