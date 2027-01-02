@@ -41,6 +41,7 @@ export function conversions(stock, buyer, native, compare) {
     }
   }
   richRequests(stock, buyer, native, compare);
+  richDirections(stock, buyer, native, compare);
   console.log('ok   request conversion in six directions');
 }
 
@@ -205,4 +206,88 @@ function richRequests(stock, buyer, native, compare) {
   run({ model: 'a', messages: [photo, ...Array.from({ length: 65 }, () => round).flat()] }, 'parallel calls + outputs');
   run({ ...request(0, 'answer'), tools: Array(60).fill(tool), response_format }, '60 tools + strict schema');
   console.log('ok   Chat → Responses tool history, images and structured output policy');
+}
+
+function richDirections(stock, buyer, native, compare) {
+  function history(i, data, strict = true) {
+    const url = 'data:image/png;base64,' + data;
+    const user = content => ({ role: 'user', content });
+    const text = { type: 'text', text: 'Describe 🌍' };
+    const name = 'describe', id = 'call_1', output = 'Result 🌈';
+    const args = { city: 'Montréal\n"☀"', num: 3 };
+    const parameters = { type: 'object', properties: { city: { type: 'string' }, num: { type: 'integer' } },
+      required: ['city', 'num'], additionalProperties: false };
+    const fn = { name, description: 'Weather', parameters, strict };
+    const schema = { name: 'result', schema: parameters, strict };
+    const spec = { name, arguments: JSON.stringify(args) };
+    return [
+      { messages: [
+        user([text, { type: 'image_url', image_url: { url } }]),
+        { role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: spec }] },
+        { role: 'tool', tool_call_id: id, content: output },
+      ], tools: [{ type: 'function', function: fn }], max_completion_tokens: 33,
+        response_format: { type: 'json_schema', json_schema: schema } },
+      { messages: [
+        user([text, { type: 'image', source: { type: 'base64', media_type: 'image/png', data } }]),
+        { role: 'assistant', content: [{ type: 'tool_use', id, name, input: args }] },
+        user([{ type: 'tool_result', tool_use_id: id, content: output }]),
+      ], tools: [{ name, description: fn.description, input_schema: parameters, strict }], max_tokens: 33,
+        output_config: { format: { type: 'json_schema', schema: parameters } } },
+      { input: [
+        user([{ ...text, type: 'input_text' }, { type: 'input_image', image_url: url }]),
+        { type: 'function_call', call_id: id, ...spec },
+        { type: 'function_call_output', call_id: id, output },
+      ], tools: [{ type: 'function', ...fn }], max_output_tokens: 33,
+        text: { format: { type: 'json_schema', ...schema } } },
+    ][i];
+  }
+  for (const [i, from] of protocols.entries()) for (const [j, to] of protocols.entries()) {
+    if (i === j) continue;
+    const opts = { from, to, structuredOutput: true };
+    const req = obj => ({ method: 'POST', headers, path: '/', body: encode({ model: 'fixture', stream: true, ...obj }) });
+    const check = (obj, options, fast) => {
+      const input = req(obj);
+      const result = native.convertRequest(input, options, '/', () => ({}));
+      if (fast !== undefined) assert.equal(!!result, fast, from + ' → ' + to);
+      assert.deepEqual(buyer.transformRequest(input, options), stock.transformRequest(input, options), from + ' → ' + to);
+    };
+    for (const strict of [true, false]) for (const structuredOutput of [true, false]) {
+      for (const streamRequested of [true, false, undefined]) {
+        check(history(i, 'YQ==', strict), { ...opts, streamRequested, structuredOutput }, true);
+      }
+    }
+    const obj = history(i, 'YQ==');
+    const turns = obj.input ?? obj.messages;
+    turns.pop();
+    check(obj, opts, true);
+    turns.push({ role: 'user', content: 'test'.repeat(2000) });
+    check(obj, opts, j === 1 ? false : true);
+    turns.pop();
+    turns[0].content[1] = i === 1 ? { type: 'image', source: { type: 'url', url: 'https://example.invalid/' } } :
+      i === 2 ? { type: 'input_image', image_url: 'https://example.invalid/' } :
+      { type: 'image_url', image_url: { url: 'https://example.invalid/' } };
+    check(obj, opts, true);
+    turns[0].content.push({ type: 'unknown' });
+    check(obj, opts, false);
+    const invalid = history(i, 'YQ==');
+    const fn = invalid.tools[0].function ?? invalid.tools[0];
+    (fn.parameters ?? fn.input_schema).required = [];
+    check(invalid, opts, i === 0 && j === 2);
+    if (j === 1) {
+      const limit = history(i, 'YQ==');
+      limit.tools = Array(20).fill(limit.tools[0]);
+      check(limit, opts, true);
+      limit.tools.push(limit.tools[0]);
+      check(limit, opts, false);
+      const broken = history(i, 'YQ==');
+      const call = i === 0 ? broken.messages[1].tool_calls[0].function : broken.input[1];
+      for (const args of ['not JSON', '[1,2]', '{"a":1,"a":2}', '{"n":9007199254740993}']) {
+        call.arguments = args;
+        check(broken, opts, false);
+      }
+    }
+    const input = req(history(i, 'YWFh'.repeat(25000)));
+    assert.ok(native.convertRequest(input, opts, '/', () => ({})));
+    compare('rich ' + i + '→' + j + ' image 100 KB', () => stock.transformRequest(input, opts), () => buyer.transformRequest(input, opts));
+  }
 }

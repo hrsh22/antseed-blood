@@ -1,0 +1,273 @@
+/// packages/api-adapter/src/canonical.ts. Transcode closed sets of parts
+/// directly between wire formats. Preserve the arguments as encoded by the
+/// sender unless the target explicitly requires an object instead of text.
+namespace buyer
+
+fn compact_object(src: [u8]) fails { std.json.Bad, UseJS } {
+    if !object_value(src) { fail UseJS {} }
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    if size(mut p, src)? != src.len || !p.at_end() { fail UseJS {} }
+}
+
+priv fn nonempty(s: [u8]) -> bool { string_value(s) && s.len > 2 }
+
+priv fn invocation(mut b: std.bytes.Bytes, source: u32, target: u32, id: [u8], name: [u8], args: [u8]) fails { std.json.Bad, UseJS } {
+    if !nonempty(id) || !nonempty(name) { fail UseJS {} }
+    if source == 1u32 { compact_object(args)? }
+    else if !string_value(args) { fail UseJS {} }
+    if target == 1u32 {
+        let at: u64 = 0
+        let decoded = std.json.get_str_bytes(args, mut at)?
+        compact_object(decoded.view_of())?
+        b.push_str("{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":")
+        b.push_bytes(id)
+        b.push_str(",\"name\":")
+        b.push_bytes(name)
+        b.push_str(",\"input\":")
+        b.push_bytes(decoded.view_of())
+        b.push_str("}]}")
+        return
+    }
+    if target == 2u32 {
+        b.push_str("{\"type\":\"function_call\",\"id\":")
+        call_id(mut b, id)?
+        b.push_str(",\"call_id\":")
+        call_id(mut b, id)?
+        b.push_byte(',')
+    } else {
+        b.push_str("{\"role\":\"assistant\",\"content\":")
+        b.push_str(if source == 1u32 { "\"\"" } else { "null" })
+        b.push_str(",\"tool_calls\":[{\"id\":")
+        b.push_bytes(id)
+        b.push_str(",\"type\":\"function\",\"function\":{")
+    }
+    b.push_str("\"name\":")
+    b.push_bytes(name)
+    b.push_str(",\"arguments\":")
+    if source == 1u32 { std.json.push_str_bytes(mut b, args) }
+    else { b.push_bytes(args) }
+    b.push_str(if target == 2u32 { "}" } else { "}}]}" })
+}
+
+priv fn result_part(mut b: std.bytes.Bytes, target: u32, id: [u8], value: [u8]) -> u64 fails { UseJS } {
+    if !nonempty(id) || !nonempty(value) { fail UseJS {} }
+    if target == 2u32 {
+        b.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+        call_id(mut b, id)?
+        b.push_str(",\"output\":")
+    } else {
+        b.push_str(if target == 0u32 { "{\"role\":\"tool\",\"tool_call_id\":" }
+            else { "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":" })
+        b.push_bytes(id)
+        b.push_str(",\"content\":")
+    }
+    b.push_bytes(value)
+    b.push_str(if target == 1u32 { "}]}" } else { "}" })
+    value.len - 2
+}
+
+priv fn image_url(mut b: std.bytes.Bytes, src: [u8], source: u32) fails { std.json.Bad, UseJS } {
+    if source == 2u32 {
+        if !nonempty(src) || std.bytes.ends_with(src, ",\"") { fail UseJS {} }
+        b.push_bytes(src)
+        return
+    }
+    let fields = rich_fields(src, ["type", "url", "media_type", "data"])?
+    let kind = fields.get(src, "type")
+    let url = fields.get(src, "url")
+    if std.bytes.eq(kind, "\"url\"") && nonempty(url) {
+        b.push_bytes(url)
+        return
+    }
+    let media = fields.get(src, "media_type")
+    let data = fields.get(src, "data")
+    if !std.bytes.eq(kind, "\"base64\"") || !nonempty(media) || !nonempty(data) { fail UseJS {} }
+    b.push_str("\"data:")
+    b.push_bytes(media[1..media.len - 1])
+    b.push_str(";base64,")
+    b.push_bytes(data[1..data.len])
+}
+
+priv fn image_source(mut b: std.bytes.Bytes, url: [u8]) fails { UseJS } {
+    if !nonempty(url) { fail UseJS {} }
+    b.push_str("{\"type\":\"image\",\"source\":{")
+    if std.bytes.starts_with(url, "\"data:") {
+        let split = std.bytes.find_byte(url, 6, url.len, ';')
+        if split <= 6 || split + 9 >= url.len || !std.bytes.starts_with(url[split..url.len], ";base64,") { fail UseJS {} }
+        if std.bytes.find_byte(url, 6, split, ',') != split || std.bytes.find_byte(url, 6, url.len, '\\') != url.len { fail UseJS {} }
+        // JS's data-URL regexp excludes Unicode line separators.
+        if std.bytes.find_byte(url, 6, url.len, 226) != url.len { fail UseJS {} }
+        b.push_str("\"type\":\"base64\",\"media_type\":\"")
+        b.push_bytes(url[6..split])
+        b.push_str("\",\"data\":\"")
+        b.push_bytes(url[split + 8..url.len])
+    } else {
+        b.push_str("\"type\":\"url\",\"url\":")
+        b.push_bytes(url)
+    }
+    b.push_str("}}")
+}
+
+priv fn picture(mut b: std.bytes.Bytes, src: [u8], part: ObjectFields, source: u32, target: u32) fails { std.json.Bad, UseJS } {
+    let kind = part.get(src, "type")
+    if !std.bytes.eq(kind, if source == 1u32 { "\"image\"" } else if source == 0u32 { "\"image_url\"" } else { "\"input_image\"" }) { fail UseJS {} }
+    let data = part.get(src, if source == 1u32 { "source" } else { "image_url" })
+    if target == 1u32 {
+        if source == 0u32 {
+            let fields = rich_fields(data, ["url", "detail"])?
+            image_source(mut b, fields.get(data, "url"))?
+        } else { image_source(mut b, data)? }
+        return
+    }
+    b.push_str(if target == 2u32 { "{\"type\":\"input_image\",\"image_url\":" }
+        else { "{\"type\":\"image_url\",\"image_url\":{\"url\":" })
+    image_url(mut b, data, source)?
+    b.push_str(if target == 2u32 { "}" } else { "}}" })
+}
+
+priv fn text_block(mut b: std.bytes.Bytes, target: u32, assistant: bool, text: [u8]) {
+    b.push_str("{\"type\":\"")
+    if target == 2u32 { b.push_str(if assistant { "output_" } else { "input_" }) }
+    b.push_str("text\",\"text\":")
+    b.push_bytes(text)
+    b.push_byte('}')
+}
+
+priv fn blocks(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32, assistant: bool) -> u64 fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    let block = ObjectFields { keys: Vec.new() }
+    let array = !string_value(src)
+    if array {
+        p.enter_array()?
+        if p.next_elem_kind()? is .None { fail UseJS {} }
+        block.read(mut p, src, ["type", "text", "source", "image_url", "id", "name", "input", "tool_use_id", "content"])?
+        let kind = block.get(src, "type")
+        if source == 1u32 && assistant && std.bytes.eq(kind, "\"tool_use\"") {
+            if block.keys.len() != 4 || p.next_elem_kind()? is .Some(_) { fail UseJS {} }
+            invocation(mut b, source, target, block.get(src, "id"), block.get(src, "name"), block.get(src, "input"))?
+            return 0
+        }
+        if source == 1u32 && !assistant && std.bytes.eq(kind, "\"tool_result\"") {
+            if block.keys.len() != 3 || p.next_elem_kind()? is .Some(_) { fail UseJS {} }
+            return result_part(mut b, target, block.get(src, "tool_use_id"), block.get(src, "content"))?
+        }
+    }
+    if target == 2u32 { b.push_str("{\"type\":\"message\",") } else { b.push_byte('{') }
+    b.push_str(if assistant { "\"role\":\"assistant\",\"content\":" } else { "\"role\":\"user\",\"content\":" })
+    let total: u64 = 0
+    let picture_seen = false
+    let first = true
+    loop {
+        let value = if array { block.get(src, "text") } else { src }
+        let kind = block.get(src, "type")
+        if array && block.keys.len() != 2 { fail UseJS {} }
+        let more = array && p.next_elem_kind()? is .Some(_)
+        if value.len > 0 {
+            let expected = if source != 2u32 { "\"text\"" } else if assistant { "\"output_text\"" } else { "\"input_text\"" }
+            if !nonempty(value) || (array && !std.bytes.eq(kind, expected)) { fail UseJS {} }
+        }
+        if first && target == 0u32 && !more && value.len > 0 {
+            b.push_bytes(value)
+            b.push_byte('}')
+            return value.len - 2
+        }
+        b.push_byte(if first { '[' } else { ',' })
+        if value.len > 0 {
+            text_block(mut b, target, assistant, value)
+            total = total + value.len - 1
+        } else {
+            if assistant { fail UseJS {} }
+            picture(mut b, src, block, source, target)?
+            picture_seen = true
+        }
+        if !more { break }
+        first = false
+        block.read(mut p, src, ["type", "text", "source", "image_url"])?
+    }
+    if target == 0u32 && !picture_seen { fail UseJS {} }
+    b.push_str("]}")
+    total
+}
+
+priv fn turn_parts(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32) -> bool fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_array()?
+    let msg = ObjectFields { keys: Vec.new() }
+    let first = true
+    let previous = false
+    let text: u64 = 0
+    while p.next_elem_kind()? is .Some(_) {
+        msg.read(mut p, src, ["role", "content", "type", "id", "name", "call_id", "arguments", "output", "tool_calls", "tool_call_id"])?
+        let role = msg.get(src, "role")
+        let content = msg.get(src, "content")
+        let kind = msg.get(src, "type")
+        let call = source == 2u32 && std.bytes.eq(kind, "\"function_call\"")
+        let assistant = std.bytes.eq(role, "\"assistant\"") || call
+        // Messages merges adjacent roles, Chat can fold consecutive calls
+        // into the preceding assistant turn. Leave these groups intact.
+        if !first {
+            if (target == 1u32 && previous == assistant) || (target == 0u32 && previous && assistant) { fail UseJS {} }
+            b.push_byte(',')
+        }
+        first = false
+        previous = assistant
+        if call {
+            invocation(mut b, source, target, msg.get(src, "call_id"), msg.get(src, "name"), msg.get(src, "arguments"))?
+        } else if source == 2u32 && std.bytes.eq(kind, "\"function_call_output\"") {
+            if role.len != 0 { fail UseJS {} }
+            text = text + result_part(mut b, target, msg.get(src, "call_id"), msg.get(src, "output"))?
+        } else if source == 0u32 && std.bytes.eq(role, "\"tool\"") {
+            if msg.keys.len() != 3 { fail UseJS {} }
+            text = text + result_part(mut b, target, msg.get(src, "tool_call_id"), content)?
+        } else if source == 0u32 && assistant && msg.get(src, "tool_calls").len > 0 {
+            if content.len != 0 && !std.bytes.eq(content, "null") && !std.bytes.eq(content, "\"\"") { fail UseJS {} }
+            let raw = msg.get(src, "tool_calls")
+            let items = std.json.Pull.with_surrogates(raw, .Reject)
+            items.enter_array()?
+            if items.next_elem_kind()? is .None { fail UseJS {} }
+            let fields = ObjectFields { keys: Vec.new() }
+            fields.read(mut items, raw, ["type", "id", "function"])?
+            if items.next_elem_kind()? is .Some(_) || !std.bytes.eq(fields.get(raw, "type"), "\"function\"") { fail UseJS {} }
+            let spec = fields.get(raw, "function")
+            let f = rich_fields(spec, ["name", "arguments"])?
+            invocation(mut b, source, target, fields.get(raw, "id"), f.get(spec, "name"), f.get(spec, "arguments"))?
+        } else {
+            if !assistant && !std.bytes.eq(role, "\"user\"") { fail UseJS {} }
+            if kind.len != 0 && (source != 2u32 || !std.bytes.eq(kind, "\"message\"")) { fail UseJS {} }
+            if msg.keys.len() != (if kind.len == 0 { 2u64 } else { 3u64 }) { fail UseJS {} }
+            text = text + blocks(mut b, content, source, target, assistant)?
+        }
+        // Upper bound on joined UTF-16 text. Let Antseed set cache
+        // breakpoints if the request could reach its synthesis threshold.
+        if target == 1u32 && text >= 6_000 { fail UseJS {} }
+    }
+    if first { fail UseJS {} }
+    previous
+}
+
+@derive(Copy)
+struct RenderMode { stream: bool, structured: bool }
+
+fn render_parts(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, source: u32, target: u32, mode: RenderMode) fails { std.json.Bad, UseJS } {
+    let stream = mode.stream
+    let structured = mode.structured
+    b.push_str(if target == 2u32 { ",\"input\":[" } else { ",\"messages\":[" })
+    let turns = root.get(src, if source == 2u32 { "input" } else { "messages" })
+    let prefill = turn_parts(mut b, turns, source, target)?
+    b.push_str(if stream || target == 2u32 { "],\"stream\":true" } else { "],\"stream\":false" })
+    if target == 0u32 && stream { b.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    let newer = root.get(src, "max_completion_tokens")
+    let tokens = if newer.len > 0 { newer } else { root.get(src, if source == 2u32 { "max_output_tokens" } else { "max_tokens" }) }
+    if tokens.len > 0 {
+        let number = std.json.Pull.with_surrogates(tokens, .Reject)
+        if number.read_u64()? > 9_007_199_254_740_991 || !number.at_end() { fail UseJS {} }
+        b.push_str(if target == 2u32 { ",\"max_output_tokens\":" } else { ",\"max_tokens\":" })
+        b.push_bytes(tokens)
+    } else if target == 1u32 { b.push_str(",\"max_tokens\":16384") }
+    let format = root.get(src, if source == 0u32 { "response_format" } else if source == 1u32 { "output_config" } else { "text" })
+    if structured && target == 1u32 && !prefill && format.len != 0 { output_format(mut b, format, source, target)? }
+    let tools = root.get(src, "tools")
+    if tools.len != 0 { functions(mut b, tools, source, target, structured)? }
+    if structured && target != 1u32 && format.len != 0 { output_format(mut b, format, source, target)? }
+    b.push_byte('}')
+}

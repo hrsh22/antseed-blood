@@ -1,13 +1,13 @@
 /// packages/api-adapter/src/{canonical,request-transform}.ts.
-/// Chat Completions to Responses. Copy the encoded strings, tool arguments
+/// Copy the encoded strings, tool arguments
 /// and schemas verbatim only after checking their JSON.stringify spelling.
 namespace buyer
 
 @derive(Copy)
-priv struct Field { key: u64, start: u64, end: u64 }
-priv struct ObjectFields { keys: Vec<Field> }
+struct Field { key: u64, start: u64, end: u64 }
+struct ObjectFields { keys: Vec<Field> }
 
-priv fn rich_fields(src: [u8], allowed: [str]) -> ObjectFields fails { std.json.Bad, UseJS } {
+fn rich_fields(src: [u8], allowed: [str]) -> ObjectFields fails { std.json.Bad, UseJS } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     let obj = ObjectFields { keys: Vec.with_capacity(allowed.len) }
     obj.read(mut p, src, allowed)?
@@ -17,7 +17,7 @@ priv fn rich_fields(src: [u8], allowed: [str]) -> ObjectFields fails { std.json.
 
 // Read each element directly on the enclosing array's cursor. Reuse the
 // field slots from the previous turn even across large histories.
-priv fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8], allowed: [str]) fails { std.json.Bad, UseJS } {
+fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8], allowed: [str]) fails { std.json.Bad, UseJS } {
     obj.keys.clear()
     p.enter_object()?
     let seen: u64 = 0
@@ -39,15 +39,15 @@ priv fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8]
     }
 }
 
-priv fn ObjectFields.get(obj: ObjectFields, src: [u8], name: str) -> [u8] from { src } {
+fn ObjectFields.get(obj: ObjectFields, src: [u8], name: str) -> [u8] from { src } {
     for item in obj.keys { if std.bytes.eq(src[item.key..item.start - 2], name) { return src[item.start..item.end] } }
     src[0..0]
 }
 
-priv fn string_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '"' }
-priv fn object_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '{' }
+fn string_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '"' }
+fn object_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '{' }
 
-priv fn call_id(mut b: std.bytes.Bytes, id: [u8]) fails { UseJS } {
+fn call_id(mut b: std.bytes.Bytes, id: [u8]) fails { UseJS } {
     if !string_value(id) || id.len == 2 { fail UseJS {} }
     if std.bytes.starts_with(id, "\"fc_") { b.push_bytes(id); return }
     b.push_str("\"fc_")
@@ -241,7 +241,7 @@ priv fn render_tools(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, stru
     }
 }
 
-fn rich_request(src: [u8], stream: u32, structured: bool, mut info: [u64]) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
+fn rich_request(src: [u8], source: u32, target: u32, stream: u32, structured: bool, mut info: [u64]) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
     // Only opaque subtrees need recursive compact-size checks. All other
     // objects are read field by field and only their strings are spliced.
     let i = std.bytes.find_byte(src, 0, src.len, '\\')
@@ -249,8 +249,16 @@ fn rich_request(src: [u8], stream: u32, structured: bool, mut info: [u64]) -> st
         if i + 1 >= src.len || src[i + 1] == 'u' || src[i + 1] == '/' { fail UseJS {} }
         i = std.bytes.find_byte(src, i + 2, src.len, '\\')
     }
-    let root = rich_fields(src, ["model", "messages", "stream", "max_tokens", "max_completion_tokens",
-        "tools", "tool_choice", "parallel_tool_calls", "response_format", "service"])?
+    let root = if source == 0u32 && target == 2u32 {
+        rich_fields(src, ["model", "messages", "stream", "max_tokens", "max_completion_tokens",
+            "tools", "tool_choice", "parallel_tool_calls", "response_format", "service"])?
+    } else if source == 0u32 {
+        rich_fields(src, ["model", "messages", "stream", "max_tokens", "max_completion_tokens", "tools", "response_format", "service"])?
+    } else if source == 1u32 {
+        rich_fields(src, ["model", "messages", "stream", "max_tokens", "tools", "output_config", "service"])?
+    } else {
+        rich_fields(src, ["model", "input", "stream", "max_output_tokens", "tools", "text", "service"])?
+    }
     let format = root.get(src, "response_format")
     let model = root.get(src, "model")
     if !string_value(model) || model.len == 2 { fail UseJS {} }
@@ -264,6 +272,10 @@ fn rich_request(src: [u8], stream: u32, structured: bool, mut info: [u64]) -> st
     let b = std.bytes.Bytes.with_capacity(src.len + 256)
     b.push_str("{\"model\":")
     b.push_bytes(model)
+    if source != 0u32 || target != 2u32 {
+        render_parts(mut b, src, root, source, target, RenderMode { stream: info[2] == 1, structured })?
+        return b
+    }
     b.push_str(",\"input\":[")
     rich_messages(mut b, root.get(src, "messages"))?
     b.push_str("],\"stream\":true")

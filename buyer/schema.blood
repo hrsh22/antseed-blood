@@ -1,0 +1,113 @@
+/// packages/api-adapter/src/canonical.ts. Prove strictness for closed
+/// object schemas with scalar leaves. Leave unions, optional properties,
+/// enums and other dialects to the adapter's full strictSchemaUnions.
+namespace buyer
+
+priv fn strict_object(schema: [u8]) fails { std.json.Bad, UseJS } {
+    // Antseed counts UTF-16 units. The wire length is an upper bound.
+    if schema.len > 15_000 { fail UseJS {} }
+    let segments: u64 = 1
+    for c in schema { if c == ',' { segments = segments + 1 } }
+    if segments > 1_000 { fail UseJS {} }
+    let obj = rich_fields(schema, ["type", "properties", "required", "additionalProperties", "title", "description"])?
+    if !std.bytes.eq(obj.get(schema, "type"), "\"object\"") ||
+        !std.bytes.eq(obj.get(schema, "additionalProperties"), "false") { fail UseJS {} }
+    let props = obj.get(schema, "properties")
+    let p = std.json.Pull.with_surrogates(props, .Reject)
+    let names = std.json.Pull.with_surrogates(obj.get(schema, "required"), .Reject)
+    p.enter_object()?
+    names.enter_array()?
+    let leaf = ObjectFields { keys: Vec.new() }
+    while p.next_field_key()? is .Some(key) {
+        if names.next_elem_kind()? is .None || !std.bytes.eq(key, names.read_str_raw()?) { fail UseJS {} }
+        leaf.read(mut p, props, ["type", "title", "description"])?
+        let t = leaf.get(props, "type")
+        if !std.bytes.eq(t, "\"string\"") && !std.bytes.eq(t, "\"number\"") && !std.bytes.eq(t, "\"integer\"") &&
+            !std.bytes.eq(t, "\"boolean\"") && !std.bytes.eq(t, "\"null\"") { fail UseJS {} }
+    }
+    if names.next_elem_kind()? is .Some(_) { fail UseJS {} }
+}
+
+fn output_format(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32) fails { std.json.Bad, UseJS } {
+    compact_object(src)?
+    let obj = rich_fields(src, ["type", "json_schema", "format"])?
+    if source == 0u32 && !std.bytes.eq(obj.get(src, "type"), "\"json_schema\"") { fail UseJS {} }
+    let spec = obj.get(src, if source == 0u32 { "json_schema" } else { "format" })
+    let fields = rich_fields(spec, ["type", "schema", "name", "strict", "description"])?
+    if source != 0u32 && !std.bytes.eq(fields.get(spec, "type"), "\"json_schema\"") { fail UseJS {} }
+    let schema = fields.get(spec, "schema")
+    if !object_value(schema) { fail UseJS {} }
+    if target == 1u32 {
+        if std.bytes.eq(fields.get(spec, "strict"), "false") { return }
+        strict_object(schema)?
+        b.push_str(",\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":")
+        b.push_bytes(schema)
+        b.push_str("}}")
+        return
+    }
+    b.push_str(if target == 0u32 { ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" }
+        else { ",\"text\":{\"format\":{\"type\":\"json_schema\"," })
+    if source == 1u32 {
+        strict_object(schema)?
+        b.push_str("\"name\":\"response\",\"schema\":")
+        b.push_bytes(schema)
+        b.push_str(",\"strict\":true")
+    } else {
+        // Responses -> Chat drops type while preserving all other field order.
+        let first = true
+        for item in fields.keys {
+            if std.bytes.eq(spec[item.key..item.start - 2], "type") { continue }
+            if !first { b.push_byte(',') }
+            first = false
+            b.push_bytes(spec[item.key - 1..item.end])
+        }
+    }
+    b.push_str("}}")
+}
+
+priv fn render_function(mut b: std.bytes.Bytes, spec: [u8], f: ObjectFields, source: u32, target: u32, structured: bool) -> bool fails { std.json.Bad, UseJS } {
+    let name = f.get(spec, "name")
+    let desc = f.get(spec, "description")
+    let params = f.get(spec, if source == 1u32 { "input_schema" } else { "parameters" })
+    if !string_value(name) || name.len == 2 { fail UseJS {} }
+    compact_object(params)?
+    let flag = f.get(spec, "strict")
+    let strict = structured && (std.bytes.eq(flag, "true") || (source == 2u32 && (flag.len == 0 || std.bytes.eq(flag, "null"))))
+    if strict { strict_object(params)? }
+    if target == 0u32 { b.push_str("{\"type\":\"function\",\"function\":{") }
+    else if target == 2u32 { b.push_str("{\"type\":\"function\",") }
+    else { b.push_byte('{') }
+    b.push_str("\"name\":")
+    b.push_bytes(name)
+    if string_value(desc) && desc.len > 2 { b.push_str(",\"description\":"); b.push_bytes(desc) }
+    b.push_str(if target == 1u32 { ",\"input_schema\":" } else { ",\"parameters\":" })
+    b.push_bytes(params)
+    if strict { b.push_str(",\"strict\":true") } else if target == 2u32 { b.push_str(",\"strict\":false") }
+    b.push_str(if target == 0u32 { "}}" } else { "}" })
+    strict
+}
+
+fn functions(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32, structured: bool) fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_array()?
+    let first = true
+    let count: u64 = 0
+    let tool = ObjectFields { keys: Vec.new() }
+    while p.next_elem_kind()? is .Some(_) {
+        if first { b.push_str(",\"tools\":["); first = false } else { b.push_byte(',') }
+        let strict = if source == 0u32 {
+            tool.read(mut p, src, ["type", "function"])?
+            if !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail UseJS {} }
+            let spec = tool.get(src, "function")
+            let f = rich_fields(spec, ["name", "description", "parameters", "strict"])?
+            render_function(mut b, spec, f, source, target, structured)?
+        } else {
+            tool.read(mut p, src, ["type", "name", "description", "input_schema", "parameters", "strict"])?
+            if source == 2u32 && !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail UseJS {} }
+            render_function(mut b, src, tool, source, target, structured)?
+        }
+        if strict { count = count + 1 }
+    }
+    if target == 1u32 && count > 20 { fail UseJS {} }
+    if !first { b.push_byte(']') }
+}
