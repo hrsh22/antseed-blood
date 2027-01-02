@@ -66,8 +66,38 @@ export function answers(stock, buyer, compare) {
       const r = { ...response(''), statusCode, body: encode({ error: { type: 'rate_limit_error', message: 'limited' } }) };
       assert.deepEqual(run(buyer, r), run(stock, r));
     }
+    for (const text of ['Hello ✓\\\nworld', '回答', '   ', 'X'.repeat(64000)]) {
+      const r = response(text);
+      const decoded = JSON.parse(new TextDecoder().decode(r.body));
+      const extra = [
+        { ...decoded, error: { message: 'failed' } },
+        { ...decoded, usage: { input_tokens: 19, output_tokens: 6, cache_creation_input_tokens: 2,
+          output_tokens_details: { reasoning_tokens: 4 }, completion_tokens_details: { reasoning_tokens: 4 } } },
+        { ...decoded, id: '', usage: null },
+        { ...decoded, ...[
+          { choices: [{ message: { content: text, refusal: 'refused' }, finish_reason: 'length' }] },
+          { content: [...decoded.content ?? [], { type: 'text', text: 'more' }] },
+          { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } },
+        ][i] },
+      ];
+      for (const body of extra) {
+        const rr = { ...r, body: encode(body) };
+        assert.deepEqual(run(buyer, rr), run(stock, rr));
+      }
+      const raw = new TextDecoder().decode(r.body);
+      for (const value of [raw.replace('"id":', '"id":"old","id":'), raw.slice(0, -1), raw + '{}', raw.replace('Hello', 'H\\u0065llo')]) {
+        const changed = { ...r, body: new TextEncoder().encode(value) };
+        assert.deepEqual(run(buyer, changed), run(stock, changed));
+      }
+      assert.deepEqual(buyer.transformResponseWithOutcome(r, { ...opts, streamRequested: true }),
+        stock.transformResponseWithOutcome(r, { ...opts, streamRequested: true }));
+    }
     const short = response("short answer");
     compare("reply " + i + "→" + j, () => run(stock, short), () => run(buyer, short), 100);
+    if (i === 1 && j === 0) {
+      const unicode = response('漢字'.repeat(16667));
+      compare('answer Unicode 100 KB', () => run(stock, unicode), () => run(buyer, unicode));
+    }
     const large = response('answer'.repeat(16667));
     compare('answer ' + i + '→' + j, () => run(stock, large), () => run(buyer, large));
   }

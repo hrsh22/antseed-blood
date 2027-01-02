@@ -320,6 +320,22 @@ static napi_value convert(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value plainReply(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], buffer, result;
+    bytes body;
+    uint32_t from, fields[8];
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2 || !read_bytes(env, args[0], &body)) return miss(env);
+    CHECK(napi_get_value_uint32(env, args[1], &from));
+    if (!antseed_plain_reply(body.data, body.len, from, fields, 8)) return miss(env);
+    void *data;
+    CHECK(napi_create_arraybuffer(env, sizeof fields, &data, &buffer));
+    memcpy(data, fields, sizeof fields);
+    CHECK(napi_create_typedarray(env, napi_uint32_array, 8, buffer, 0, &result));
+    return result;
+}
+
 static napi_value answer(napi_env env, napi_callback_info info) {
     size_t argc = 8;
     napi_value args[8];
@@ -334,10 +350,15 @@ static napi_value answer(napi_env env, napi_callback_info info) {
     destination dest = { env, NULL };
     bool ok = false;
     size_t i = 0;
-    for (; i < 5; i++) if (!read_text(env, args[i+1], &fields[i])) break;
+    bytes quoted = {0};
+    for (; i < 5; i++) {
+        if (i == 2 && read_bytes(env, args[3], &quoted)) continue;
+        if (!read_text(env, args[i+1], &fields[i])) break;
+    }
     if (i == 5) {
-        ok = antseed_answer(to, fields[0].data, fields[0].len, fields[1].data, fields[1].len,
-            fields[2].data, fields[2].len, fields[3].data, fields[3].len, fields[4].data, fields[4].len,
+        ok = antseed_answer(quoted.data ? to | 4u : to, fields[0].data, fields[0].len, fields[1].data, fields[1].len,
+            quoted.data ? quoted.data : fields[2].data, quoted.data ? quoted.len : fields[2].len,
+            fields[3].data, fields[3].len, fields[4].data, fields[4].len,
             created, turn, (uintptr_t)&dest);
     }
     for (i = 0; i < 5; i++) release(&fields[i]);
@@ -537,7 +558,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

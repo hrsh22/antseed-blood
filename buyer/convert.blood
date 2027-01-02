@@ -9,11 +9,16 @@ fn quoted(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, UseJS } {
     let text = p.read_str_raw()?
     if text.len == 0 { fail UseJS {} }
     // Blank messages and instructions are treated differently by each
-    // protocol. Require a non-whitespace, unescaped ASCII character.
+    // protocol. Accept visible ASCII immediately and check other text
+    // against the same Unicode whitespace set as the stream tracker.
     let i: u64 = 0
     while i < text.len {
         if text[i] == '\\' { i = i + 2; continue }
         if text[i] > 32 && text[i] < 127 { break }
+        if text[i] >= 128 {
+            if visible(text[i..text.len])? { break }
+            fail UseJS {}
+        }
         i = i + 1
     }
     if i >= text.len { fail UseJS {} }

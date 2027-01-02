@@ -15,7 +15,7 @@ priv const STOP: u32 = 128u32
 priv const LENGTH: u32 = 256u32
 priv const TOOL: u32 = 512u32
 
-priv fn visible(raw: [u8]) -> bool fails { UseJS } {
+fn visible(raw: [u8]) -> bool fails { UseJS } {
     // Match String.trim. A Unicode escape can hide whitespace.
     let pos: u64 = 0
     while pos < raw.len {

@@ -144,6 +144,26 @@ export function convertRequest(request, options, path, headersForTargetProtocol)
   return { request: { ...request, path, headers, body }, streamRequested, requestedModel, includeReasoning: false };
 }
 
+// The adapter interprets reported counts and maps them to the target's
+// usage object. Only these small values cross into JS as strings.
+export function plainAnswer(response, options, extractUsage, render, messageId) {
+  if (options.streamRequested || response.statusCode < 200 || response.statusCode >= 300) return null;
+  const from = protocols.indexOf(options.from), to = protocols.indexOf(options.to);
+  if (from < 0 || to < 0 || from === to) return null;
+  const src = response.body;
+  const spans = native.plainReply(src, from);
+  if (!spans) return null;
+  const field = i => JSON.parse(utf8.decode(src.subarray(spans[i], spans[i+1])));
+  const id = field(0), model = field(2);
+  const usage = extractUsage(spans[6] ? { usage: field(6) } : {}, options.from);
+  // Use the official renderer for the small protocol-specific usage
+  // fields, including cached and reasoning counts. Text stays in Blood.
+  const metadata = render({ id, model, usage, stopReason: 'stop', output: [] });
+  const finish = to === 0 ? metadata.choices[0].finish_reason : to === 1 ? metadata.stop_reason : messageId(id);
+  return native.answer(to, id, model, src.subarray(spans[4], spans[5]), finish,
+    JSON.stringify(metadata.usage), metadata.created ?? metadata.created_at ?? 0, from === 0 ? 2 : 0);
+}
+
 export function encodeAnswer(protocol, body, canonical) {
   if (canonical.reasoning || canonical.output.length !== 1) return null;
   const item = canonical.output[0];
