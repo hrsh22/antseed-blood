@@ -1,5 +1,5 @@
 /// antseed-blood: unofficial Antseed programs written in Blood.
 Workspace {
-    members: ["antseed", "buyer", "gateway", "secp", "sqlite"]
+    members: ["antseed", "buyer", "gateway", "secp", "shared", "sqlite"]
     toolchain: "0.0.30"
 }

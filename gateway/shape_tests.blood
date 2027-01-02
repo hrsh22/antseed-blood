@@ -116,7 +116,7 @@ test "model lists hide the same models" {
     for i in 0..rows.len() {
         let row = gateway.testkit.row(rows, i)
         let models = gateway.testkit.node(row, "models")
-        let policy = gateway.policy.Policy {}
+        let policy = shared.policy.Policy {}
         if models.is_array() { policy.models = .Some([gateway.testkit.text_at(models, k) ?? "" for k in 0..models.len()]) }
         let body = gateway.testkit.text(row, "body")
         let (status, changed) = gateway.shape.visible_models(bytes(body).view_of(), policy, gateway.testkit.flag(row, "hide"))

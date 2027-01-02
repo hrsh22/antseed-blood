@@ -41,19 +41,19 @@ fn Gateway.trouble(mut g: Gateway, mut s: Session, why: str) needs { gateway.Os,
 /// Answers something that isn't a request at all.
 fn Gateway.unreadable(mut g: Gateway, mut s: Session, status: u16) needs { gateway.Os } {
     s.req.minor = 1u8
-    gateway.http1.put_status(mut s.client.tx, status)
-    gateway.http1.put_header(mut s.client.tx, "connection", "close")
-    gateway.http1.put_header(mut s.client.tx, "content-length", "0")
-    gateway.http1.end_line(mut s.client.tx)
+    shared.http1.put_status(mut s.client.tx, status)
+    shared.http1.put_header(mut s.client.tx, "connection", "close")
+    shared.http1.put_header(mut s.client.tx, "content-length", "0")
+    shared.http1.end_line(mut s.client.tx)
     g.flush(mut s)
 }
 
-priv fn status_of(e: gateway.http1.Error) -> u16 { match e { .Bad => 400u16, .HeadTooLarge => 431u16 } }
+priv fn status_of(e: shared.http1.Error) -> u16 { match e { .Bad => 400u16, .HeadTooLarge => 431u16 } }
 
 fn Gateway.take_head(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    let end = gateway.http1.head_end(s.client.rx.view_of()) catch { e => { g.unreadable(mut s, status_of(e)); return } }
+    let end = shared.http1.head_end(s.client.rx.view_of()) catch { e => { g.unreadable(mut s, status_of(e)); return } }
     let .Some(len) = end else { return }
-    s.req = gateway.http1.read_request(s.client.rx.view_range(0, len)) catch { e => { g.unreadable(mut s, status_of(e)); return } }
+    s.req = shared.http1.read_request(s.client.rx.view_range(0, len)) catch { e => { g.unreadable(mut s, status_of(e)); return } }
     s.client.rx.consume(len)
     s.started = g.wall
     s.due = g.now + 300_000
@@ -78,7 +78,7 @@ fn Gateway.take_head(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
     if !g.identify(mut s)? { return }
     s.limit = MAX_BODY
     s.handed = s.route.kind == .Official || g.extras()?.exports
-    if !s.handed && gateway.http1.find(s.req.headers, "x-antseed-spending-auth") is .Some(_) {
+    if !s.handed && shared.http1.find(s.req.headers, "x-antseed-spending-auth") is .Some(_) {
         g.refuse(mut s, 400u16, "invalid_request_error", "spending_auth_not_allowed", "Client-supplied spending authorizations are not allowed on the API gateway")
         return
     }
@@ -87,8 +87,8 @@ fn Gateway.take_head(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
 
 /// Finds out who is asking. False when nobody who may.
 fn Gateway.identify(mut g: Gateway, mut s: Session) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    let given = gateway.http1.value(s.req.headers, "authorization")
-    let secret = if given.starts_with("Bearer ") { gateway.models.trim(given["Bearer ".len..given.len]) } else { "" }
+    let given = shared.http1.value(s.req.headers, "authorization")
+    let secret = if given.starts_with("Bearer ") { shared.models.trim(given["Bearer ".len..given.len]) } else { "" }
     let found = if secret.is_empty() { Option<gateway.store.Key>.None } else { g.store.key(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of())))? }
     let .Some(key) = found else {
         say("gateway rejected authentication: ${s.req.method} ${s.req.target}")
@@ -119,12 +119,12 @@ fn Gateway.unauthorized(mut g: Gateway, mut s: Session, code: str, message: str)
 }
 
 fn Gateway.expect_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    s.intake = gateway.pipe.Body.of(s.req.framing)
+    s.intake = shared.pipe.Body.of(s.req.framing)
     if s.req.framing is .Sized { len } {
         if len > s.limit { g.too_large(mut s); return }
         s.body = std.bytes.Bytes.with_capacity(len)
     }
-    if std.text.ascii_lower_str(gateway.http1.value(s.req.headers, "expect")) == "100-continue" { s.client.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); let _ = s.client.flush() }
+    if std.text.ascii_lower_str(shared.http1.value(s.req.headers, "expect")) == "100-continue" { s.client.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); let _ = s.client.flush() }
     s.stage = .Body
     g.take_body(mut s, mut asking)?
 }
@@ -151,21 +151,21 @@ fn Gateway.take_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
 // --- the rules ---
 
 /// Narrows a policy by one that is stored at a lower level. `.None` when that one can't be read.
-fn Gateway.narrowed(mut g: Gateway, policy: gateway.policy.Policy, stored: Option<str>) -> Option<gateway.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
+fn Gateway.narrowed(mut g: Gateway, policy: shared.policy.Policy, stored: Option<str>) -> Option<shared.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some(json) = stored else { return .Some(policy.clone()) }
-    let lists = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
-    let ids = gateway.policy.list_ids(json) catch { gateway.policy.Broken => return .None }
+    let lists = shared.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    let ids = shared.policy.list_ids(json) catch { shared.policy.Broken => return .None }
     for id in ids {
         if g.store.peer_list(id)? is .Some(peers) {
             lists.ids.push(id.clone())
             lists.members.push(peers)
         }
     }
-    let below = gateway.policy.read(json, lists) catch { gateway.policy.Broken => return .None }
+    let below = shared.policy.read(json, lists) catch { shared.policy.Broken => return .None }
     .Some(policy.narrow(below))
 }
 
-fn Gateway.policy_for(mut g: Gateway, s: Session, preset: Option<str>) -> Option<gateway.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
+fn Gateway.policy_for(mut g: Gateway, s: Session, preset: Option<str>) -> Option<shared.policy.Policy> needs { sqlite.Native } fails { sqlite.Error } {
     let levels: Vec<Option<str>> = Vec.new()
     levels.push(g.store.setting("routing.default", g.now)?)
     if s.who.workspace is .Some(w) {
@@ -176,19 +176,19 @@ fn Gateway.policy_for(mut g: Gateway, s: Session, preset: Option<str>) -> Option
     levels.push(s.who.key.policy.clone())
     levels.push(s.who.key.owner_policy.clone())
     levels.push(preset.clone())
-    let policy = gateway.policy.Policy {}
+    let policy = shared.policy.Policy {}
     for level in levels {
         let .Some(next) = g.narrowed(policy, level)? else { return .None }
         policy = next
     }
-    let tee = std.text.ascii_lower_str(gateway.models.trim(gateway.http1.value(s.req.headers, "x-antseed-require-tee")))
-    .Some(if tee.is_empty() || tee == "0" || tee == "false" { policy } else { policy.narrow(gateway.policy.Policy.requires_tee()) })
+    let tee = std.text.ascii_lower_str(shared.models.trim(shared.http1.value(s.req.headers, "x-antseed-require-tee")))
+    .Some(if tee.is_empty() || tee == "0" || tee == "false" { policy } else { policy.narrow(shared.policy.Policy.requires_tee()) })
 }
 
 /// The request is complete: decides whether it may go to the buyer.
 fn Gateway.prepare(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    let kind = gateway.http1.find(s.req.headers, "content-type")
-    let user = gateway.http1.value(s.req.headers, "x-antseed-end-user")
+    let kind = shared.http1.find(s.req.headers, "content-type")
+    let user = shared.http1.value(s.req.headers, "x-antseed-end-user")
     let asked = gateway.shape.asked(s.body.view_of(), kind, user)
     s.model = asked.model.clone()
     let preset_policy: Option<str> = .None
@@ -223,7 +223,7 @@ fn Gateway.prepare(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) need
     s.chosen_free = policy.is_free_only()
     s.zero_cap = (paid || lists_models) && s.who.has_zero_cap()
     // A cap of $0 can never pay a seller, so only free ones are left.
-    if s.zero_cap { policy = policy.narrow(gateway.policy.Policy.free_only()) }
+    if s.zero_cap { policy = policy.narrow(shared.policy.Policy.free_only()) }
     if (paid || s.model is .Some(_)) && !policy.allows_model(s.model) {
         let message = if s.model is .Some(name) { "Model \"$name\" is not allowed for this API key" } else { "This API key may only use specific models; name one in the request" }
         g.refuse(mut s, 403u16, "permission_error", "model_not_allowed", message)
@@ -289,7 +289,7 @@ fn Gateway.no_free_buyer(mut g: Gateway, mut s: Session) needs { gateway.Os } {
 }
 
 /// The buyer said whether it keeps free requests free.
-fn Gateway.probed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, bound: bool, move pipe: gateway.pipe.Pipe) needs { gateway.Os, sqlite.Native } {
+fn Gateway.probed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, bound: bool, move pipe: shared.pipe.Pipe) needs { gateway.Os, sqlite.Native } {
     let old = std.mem.replace(mut s.up, move pipe)
     (move old).close(mut g.poll)
     s.bound = bound && s.up.is_open()
@@ -378,19 +378,19 @@ fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os
 fn Session.buyer_head(s: Session, port: u16, secret: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("${s.req.method} ${s.route.path} HTTP/1.1\r\n")
-    for h in s.req.headers { if !gateway.shape.is_kept_back(h.name) { gateway.http1.put_header(mut out, h.name, h.value) } }
+    for h in s.req.headers { if !gateway.shape.is_kept_back(h.name) { shared.http1.put_header(mut out, h.name, h.value) } }
     let other_wallet = s.who.key.identity != "default"
-    for h in s.orders { if !(other_wallet && h.name == "x-antseed-gateway-auth") { gateway.http1.put_header(mut out, h.name, h.value) } }
+    for h in s.orders { if !(other_wallet && h.name == "x-antseed-gateway-auth") { shared.http1.put_header(mut out, h.name, h.value) } }
     if other_wallet {
-        gateway.http1.put_header(mut out, "x-antseed-buyer-identity", s.who.key.identity)
-        gateway.http1.put_header(mut out, "x-antseed-gateway-auth", secret)
+        shared.http1.put_header(mut out, "x-antseed-buyer-identity", s.who.key.identity)
+        shared.http1.put_header(mut out, "x-antseed-gateway-auth", secret)
     }
-    gateway.http1.put_header(mut out, "x-antseed-system-proxy-source", gateway.shape.source(s.req.headers))
-    gateway.http1.put_header(mut out, "x-antseed-attribution-tag", s.tag)
-    gateway.http1.put_header(mut out, "host", "127.0.0.1:$port")
-    gateway.http1.put_header(mut out, "connection", "close")
-    gateway.http1.put_header(mut out, "content-length", "${s.body.len()}")
-    gateway.http1.end_line(mut out)
+    shared.http1.put_header(mut out, "x-antseed-system-proxy-source", gateway.shape.source(s.req.headers))
+    shared.http1.put_header(mut out, "x-antseed-attribution-tag", s.tag)
+    shared.http1.put_header(mut out, "host", "127.0.0.1:$port")
+    shared.http1.put_header(mut out, "connection", "close")
+    shared.http1.put_header(mut out, "content-length", "${s.body.len()}")
+    shared.http1.end_line(mut out)
     out
 }
 
@@ -408,12 +408,12 @@ fn Session.official_head(s: Session) -> std.bytes.Bytes {
             "cf-connecting-ip" | "forwarded" | "x-real-ip" => !local,
             _ => !local && h.name.starts_with("x-forwarded-"),
         }
-        if !dropped { gateway.http1.put_header(mut out, h.name, h.value) }
+        if !dropped { shared.http1.put_header(mut out, h.name, h.value) }
     }
-    if !local { gateway.http1.put_header(mut out, "x-forwarded-for", s.peer) }
-    gateway.http1.put_header(mut out, "connection", "close")
-    if !(s.req.framing is .Empty) { gateway.http1.put_header(mut out, "content-length", "${s.body.len()}") }
-    gateway.http1.end_line(mut out)
+    if !local { shared.http1.put_header(mut out, "x-forwarded-for", s.peer) }
+    shared.http1.put_header(mut out, "connection", "close")
+    if !(s.req.framing is .Empty) { shared.http1.put_header(mut out, "content-length", "${s.body.len()}") }
+    shared.http1.end_line(mut out)
     out
 }
 

@@ -95,19 +95,19 @@ pub fn clip(text: str, most: u64) -> str {
 }
 
 priv fn filled(text: str) -> Option<str> {
-    let t = gateway.models.trim(text)
+    let t = shared.models.trim(text)
     if t.is_empty() { .None } else { .Some(t) }
 }
 
 /// Reads a request. `user_header` is the client's `x-antseed-end-user`, empty when it sent none.
 pub fn asked(body: [u8], content_type: Option<str>, user_header: str) -> Asked {
     let is_json = if content_type is .Some(kind) { kind.contains("json") } else { true }
-    let root = if is_json && body.len > 0 { gateway.json.fields(body) } else { Option<gateway.json.Fields>.None }
+    let root = if is_json && body.len > 0 { shared.json.fields(body) } else { Option<shared.json.Fields>.None }
     let named = ""
     let model: Option<str> = .None
     if root is .Some(f) {
         // `service` wins over `model`, even when it isn't a name.
-        let raw = if f.given(body, "service") is .Some(service) { gateway.json.text(service) } else { f.text(body, "model") }
+        let raw = if f.given(body, "service") is .Some(service) { shared.json.text(service) } else { f.text(body, "model") }
         if raw is .Some(text) { model = filled(text) }
         named = f.text(body, "user") ?? ""
     } else if content_type is .Some(kind) && std.text.ascii_lower_str(kind).starts_with("multipart/form-data") {
@@ -124,7 +124,7 @@ priv const MAX_FORM_TEXT: u64 = 4096
 
 /// The boundary a `multipart/form-data` content type names.
 pub fn boundary(content_type: str) -> Option<str> {
-    let kind = gateway.models.trim(content_type)
+    let kind = shared.models.trim(content_type)
     let low = std.text.ascii_lower_str(kind)
     if !low.starts_with("multipart/form-data") { return .None }
     let at = "multipart/form-data".len
@@ -184,7 +184,7 @@ priv fn part_name(head: [u8]) -> Option<str> {
         at = end + 2
         if line.len < wanted.len || !std.bytes.eq_ignore_ascii_case(line, 0, wanted.len, wanted) { continue }
         if std.bytes.find_any2(line, '\r', '\n') is .Some(_) { continue }
-        return disposition_name(gateway.models.trim(gateway.http1.latin1(line[wanted.len..line.len])))
+        return disposition_name(shared.models.trim(shared.http1.latin1(line[wanted.len..line.len])))
     }
     .None
 }
@@ -267,7 +267,7 @@ priv fn prepended(first: std.bytes.Bytes, list: Option<[u8]>) -> std.bytes.Bytes
     let out = std.bytes.Bytes.new()
     out.push_byte('[')
     out.push_bytes(first.view_of())
-    if list is .Some(raw) && gateway.json.items(raw) is .Some(items) {
+    if list is .Some(raw) && shared.json.items(raw) is .Some(items) {
         for (from, to) in items {
             out.push_byte(',')
             out.push_bytes(raw[from..to])
@@ -279,17 +279,17 @@ priv fn prepended(first: std.bytes.Bytes, list: Option<[u8]>) -> std.bytes.Bytes
 
 /// `prompt`, then the client's own text when it sent one.
 priv fn joined(prompt: str, own: Option<[u8]>) -> std.bytes.Bytes {
-    let text = if own is .Some(raw) { gateway.json.text(raw) ?? "" } else { "" }
+    let text = if own is .Some(raw) { shared.json.text(raw) ?? "" } else { "" }
     quoted(if text.is_empty() { prompt } else { "$prompt\n\n$text" })
 }
 
 /// The body with the preset under it: its model, its settings where the client has none, and its prompt first.
 /// `body` has to be a JSON object.
 pub fn with_preset(body: [u8], preset: Preset, prefix: str) -> Option<std.bytes.Bytes> {
-    let .Some(own) = gateway.json.fields(body) else { return .None }
+    let .Some(own) = shared.json.fields(body) else { return .None }
     let params_text = std.bytes.of_str(preset.params)
     let params = params_text.view_of()
-    let .Some(extra) = gateway.json.fields(params) else { return .None }
+    let .Some(extra) = shared.json.fields(params) else { return .None }
     let prompt = filled(preset.prompt ?? "")
     let special = if prompt is .None { "" } else {
         match prefix { "/v1/chat/completions" => "messages", "/v1/messages" => "system", "/v1/responses" => "instructions", _ => "" }
@@ -299,13 +299,13 @@ pub fn with_preset(body: [u8], preset: Preset, prefix: str) -> Option<std.bytes.
         let given = if own.get(body, special) is .Some(raw) { Option.Some(raw) } else { extra.get(params, special) }
         first = match special {
             "messages" => {
-                let message = gateway.json.Object.new()
+                let message = shared.json.Object.new()
                 message.text("role", "system")
                 message.text("content", words)
                 prepended(message.finish(), given)
             }
-            "system" if (if given is .Some(raw) { gateway.json.is_array(raw) } else { false }) => {
-                let block = gateway.json.Object.new()
+            "system" if (if given is .Some(raw) { shared.json.is_array(raw) } else { false }) => {
+                let block = shared.json.Object.new()
                 block.text("type", "text")
                 block.text("text", words)
                 prepended(block.finish(), given)
@@ -314,7 +314,7 @@ pub fn with_preset(body: [u8], preset: Preset, prefix: str) -> Option<std.bytes.
         }
     }
     let model = quoted(preset.model)
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     // The order is the one JavaScript gives: the preset's names first, each with the value that won.
     for i in 0..extra.names.len() {
         let name = extra.names[i]
@@ -378,31 +378,31 @@ priv fn source_name(text: str) -> str {
 }
 
 /// Which program sent the request, as the buyer records it.
-pub fn source(headers: Vec<gateway.http1.Header>) -> str {
-    let originator = source_name(gateway.http1.value(headers, "originator"))
+pub fn source(headers: Vec<shared.http1.Header>) -> str {
+    let originator = source_name(shared.http1.value(headers, "originator"))
     if !originator.is_empty() { return if originator.starts_with("cursor") { "cursor" } else { originator } }
     for h in headers { if h.name.starts_with("x-cursor-") { return "cursor" } }
-    let agent = gateway.models.trim(gateway.http1.value(headers, "user-agent"))
+    let agent = shared.models.trim(shared.http1.value(headers, "user-agent"))
     let end: u64 = 0
     while end < agent.len && agent.byte(end) != '/' && !std.text.is_ascii_space(agent.byte(end)) { end = end + 1 }
     if source_name(agent[0..end]).starts_with("cursor") { "cursor" } else { "public-tunnel" }
 }
 
 /// A header that holds a number, as JavaScript reads one.
-pub fn number(headers: Vec<gateway.http1.Header>, name: str) -> Option<f64> {
-    let text = gateway.models.trim(gateway.http1.value(headers, name))
+pub fn number(headers: Vec<shared.http1.Header>, name: str) -> Option<f64> {
+    let text = shared.models.trim(shared.http1.value(headers, name))
     if text.is_empty() { return .None }
     let n = std.num.parse_f64(text) catch { std.Malformed => return .None }
     if n == n && n <= std.f64.MAX && n >= -std.f64.MAX { .Some(n) } else { .None }
 }
 
 /// A header that holds a time in milliseconds.
-pub fn millis(headers: Vec<gateway.http1.Header>, name: str) -> Option<u64> {
+pub fn millis(headers: Vec<shared.http1.Header>, name: str) -> Option<u64> {
     if number(headers, name) is .Some(n) && n >= 0.0 && n < 9.0e15 { .Some(n.to_u64()) } else { .None }
 }
 
 /// Whether the seller charges nothing, going by the prices the buyer puts on the answer.
-pub fn is_free_seller(headers: Vec<gateway.http1.Header>) -> bool {
+pub fn is_free_seller(headers: Vec<shared.http1.Header>) -> bool {
     let input = number(headers, "x-antseed-input-usd-per-million") ?? 1.0
     let output = number(headers, "x-antseed-output-usd-per-million") ?? 1.0
     let cached = number(headers, "x-antseed-cached-input-usd-per-million") ?? 0.0
@@ -428,7 +428,7 @@ priv fn squeezed(text: str) -> str {
     out
 }
 
-priv fn words(f: gateway.json.Fields, src: [u8], name: str) -> Option<str> {
+priv fn words(f: shared.json.Fields, src: [u8], name: str) -> Option<str> {
     if f.text(src, name) is .Some(text) { filled(text) } else { .None }
 }
 
@@ -444,7 +444,7 @@ pub fn problem(body: [u8], status: u16) -> Problem {
     let text = std.text.from_utf8_lossy(body[0..std.num.min(body.len, 16_384)])
     let src_text = std.bytes.of_str(text)
     let src = src_text.view_of()
-    let .Some(root) = gateway.json.fields(src) else {
+    let .Some(root) = shared.json.fields(src) else {
         // JSON that isn't an object says nothing. Anything else is quoted.
         let at = std.json.skip_ws(src, 0)
         let ok = true
@@ -458,7 +458,7 @@ pub fn problem(body: [u8], status: u16) -> Problem {
     let outer = or_else(words(root, src, "message"), words(root, src, "detail"))
     let code = or_else(words(root, src, "code"), words(root, src, "type"))
     let message = outer.clone()
-    if root.get(src, "error") is .Some(raw) && gateway.json.fields(raw) is .Some(inner) {
+    if root.get(src, "error") is .Some(raw) && shared.json.fields(raw) is .Some(inner) {
         code = or_else(words(inner, raw, "code"), words(inner, raw, "type"))
         message = or_else(words(inner, raw, "message"), outer)
     }
@@ -473,9 +473,9 @@ pub fn out_of_credits_text(workspace: str, wallet: Option<str>) -> str {
 
 /// How the buyer's "too few credits" answer ends its message. `.None` for any other answer.
 pub fn out_of_credits(body: [u8]) -> Option<str> {
-    let .Some(root) = gateway.json.fields(body) else { return .None }
+    let .Some(root) = shared.json.fields(body) else { return .None }
     let .Some(raw) = root.get(body, "error") else { return .None }
-    let .Some(inner) = gateway.json.fields(raw) else { return .None }
+    let .Some(inner) = shared.json.fields(raw) else { return .None }
     let .Some(message) = inner.text(raw, "message") else { return .None }
     let fault = "antseed_buyer_fault"
     if (inner.text(raw, "type") ?? "") == fault && message.ends_with("(insufficient_deposits)") { return .Some(" (insufficient_deposits)") }
@@ -484,13 +484,13 @@ pub fn out_of_credits(body: [u8]) -> Option<str> {
 
 /// The same error with another message. Only the message changes.
 pub fn with_message(body: [u8], message: str) -> std.bytes.Bytes {
-    let out = gateway.json.Object.new()
-    let .Some(root) = gateway.json.fields(body) else { return out.finish() }
+    let out = shared.json.Object.new()
+    let .Some(root) = shared.json.fields(body) else { return out.finish() }
     for i in 0..root.names.len() {
         let raw = root.at(body, i)
         if root.names[i] != "error" { out.raw(root.names[i], raw); continue }
-        let .Some(inner) = gateway.json.fields(raw) else { continue }
-        let changed = gateway.json.Object.new()
+        let .Some(inner) = shared.json.fields(raw) else { continue }
+        let changed = shared.json.Object.new()
         for k in 0..inner.names.len() {
             if inner.names[k] == "message" { changed.text("message", message) } else { changed.raw(inner.names[k], inner.at(raw, k)) }
         }
@@ -501,45 +501,45 @@ pub fn with_message(body: [u8], message: str) -> std.bytes.Bytes {
 
 /// A key's page with what its running requests hold added. Antseed's own gateway doesn't know about those.
 pub fn with_held(body: [u8], held: u64) -> Option<std.bytes.Bytes> {
-    let .Some(root) = gateway.json.fields(body) else { return .None }
+    let .Some(root) = shared.json.fields(body) else { return .None }
     let .Some(data) = root.get(body, "data") else { return .None }
-    let .Some(page) = gateway.json.fields(data) else { return .None }
+    let .Some(page) = shared.json.fields(data) else { return .None }
     let .Some(old) = page.get(data, "held") else { return .None }
-    let .Some(part) = gateway.json.fields(old) else { return .None }
-    let changed = gateway.json.Object.new()
+    let .Some(part) = shared.json.fields(old) else { return .None }
+    let changed = shared.json.Object.new()
     for i in 0..part.names.len() {
         let name = part.names[i]
         let known = std.num.parse_f64(part.text(old, name) ?? "") catch { std.Malformed => return .None }
         let amount = std.f64.floor(known * 1_000_000.0 + 0.5).to_u64()
         changed.text(name, gateway.limits.exact(if name == "video_usd" { amount } else { amount + held }))
     }
-    let inner = gateway.json.Object.new()
+    let inner = shared.json.Object.new()
     let changed_bytes = changed.finish()
     for i in 0..page.names.len() { inner.raw(page.names[i], if page.names[i] == "held" { changed_bytes.view_of() } else { page.at(data, i) }) }
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     out.raw("data", inner.finish().view_of())
     .Some(out.finish())
 }
 
 // --- model lists ---
 
-priv fn is_shown(entry: [u8], policy: gateway.policy.Policy, hide_video: bool) -> bool {
-    let .Some(f) = gateway.json.fields(entry) else { return policy.models is .None }
+priv fn is_shown(entry: [u8], policy: shared.policy.Policy, hide_video: bool) -> bool {
+    let .Some(f) = shared.json.fields(entry) else { return policy.models is .None }
     if hide_video && (f.text(entry, "type") ?? "") == "video" { return false }
     if policy.models is .None { return true }
     if f.text(entry, "id") is .Some(id) && policy.allows_model(.Some(id)) { return true }
     let .Some(aliases) = f.get(entry, "aliases") else { return false }
-    let .Some(items) = gateway.json.items(aliases) else { return false }
+    let .Some(items) = shared.json.items(aliases) else { return false }
     for (from, to) in items {
-        if gateway.json.text(aliases[from..to]) is .Some(name) && policy.allows_model(.Some(name)) { return true }
+        if shared.json.text(aliases[from..to]) is .Some(name) && policy.allows_model(.Some(name)) { return true }
     }
     false
 }
 
 /// A list of models without the ones this key may not use. One model it may not use reads as one that isn't there.
-pub fn visible_models(body: [u8], policy: gateway.policy.Policy, hide_video: bool) -> (u16, Option<std.bytes.Bytes>) {
-    let .Some(root) = gateway.json.fields(body) else { return (200u16, .None) }
-    if root.get(body, "data") is .Some(data) && gateway.json.items(data) is .Some(entries) {
+pub fn visible_models(body: [u8], policy: shared.policy.Policy, hide_video: bool) -> (u16, Option<std.bytes.Bytes>) {
+    let .Some(root) = shared.json.fields(body) else { return (200u16, .None) }
+    if root.get(body, "data") is .Some(data) && shared.json.items(data) is .Some(entries) {
         let kept = std.bytes.Bytes.new()
         kept.push_byte('[')
         for (from, to) in entries {
@@ -548,7 +548,7 @@ pub fn visible_models(body: [u8], policy: gateway.policy.Policy, hide_video: boo
             kept.push_bytes(data[from..to])
         }
         kept.push_byte(']')
-        let out = gateway.json.Object.new()
+        let out = shared.json.Object.new()
         for i in 0..root.names.len() {
             if root.names[i] == "data" { out.raw("data", kept.view_of()) } else { out.raw(root.names[i], root.at(body, i)) }
         }
@@ -556,54 +556,54 @@ pub fn visible_models(body: [u8], policy: gateway.policy.Policy, hide_video: boo
     }
     let .Some(id) = root.text(body, "id") else { return (200u16, .None) }
     if is_shown(body, policy, hide_video) { return (200u16, .None) }
-    let inner = gateway.json.Object.new()
+    let inner = shared.json.Object.new()
     inner.text("message", "Model \"$id\" was not found on the network.")
     inner.text("type", "invalid_request_error")
     inner.text("code", "model_not_found")
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     out.raw("error", inner.finish().view_of())
     (404u16, .Some(out.finish()))
 }
 
 // --- how a seller was picked ---
 
-priv fn one_of(f: gateway.json.Fields, src: [u8], name: str, options: [str]) -> Option<str> {
+priv fn one_of(f: shared.json.Fields, src: [u8], name: str, options: [str]) -> Option<str> {
     let .Some(text) = f.text(src, name) else { return .None }
     for option in options { if option == text { return .Some(text) } }
     .None
 }
 
 /// A whole number that JavaScript can hold exactly.
-priv fn is_count(f: gateway.json.Fields, src: [u8], name: str) -> bool {
+priv fn is_count(f: shared.json.Fields, src: [u8], name: str) -> bool {
     if f.number(src, name) is .Some(n) { n >= 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n } else { false }
 }
 
-priv fn put_number(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+priv fn put_number(mut out: shared.json.Object, f: shared.json.Fields, src: [u8], name: str) {
     if f.number(src, name) is .Some(_) && f.get(src, name) is .Some(raw) { out.raw(name, raw) } else { put_word(mut out, name, "null") }
 }
 
-priv fn put_count(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+priv fn put_count(mut out: shared.json.Object, f: shared.json.Fields, src: [u8], name: str) {
     if is_count(f, src, name) { put_number(mut out, f, src, name) } else { put_word(mut out, name, "null") }
 }
 
 /// A share between 0 and 1. Anything outside is moved to the nearer end.
-priv fn put_share(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
+priv fn put_share(mut out: shared.json.Object, f: shared.json.Fields, src: [u8], name: str) {
     let n = f.number(src, name) ?? 0.5
     if n < 0.0 { put_word(mut out, name, "0") } else if n > 1.0 { put_word(mut out, name, "1") } else { put_number(mut out, f, src, name) }
 }
 
-priv fn put_flag(mut out: gateway.json.Object, f: gateway.json.Fields, src: [u8], name: str) {
-    let on = if f.get(src, name) is .Some(raw) { gateway.json.is_true(raw) } else { false }
+priv fn put_flag(mut out: shared.json.Object, f: shared.json.Fields, src: [u8], name: str) {
+    let on = if f.get(src, name) is .Some(raw) { shared.json.is_true(raw) } else { false }
     put_word(mut out, name, if on { "true" } else { "false" })
 }
 
-priv fn put_word(mut out: gateway.json.Object, name: str, word: str) { out.raw(name, std.bytes.of_str(word).view_of()) }
+priv fn put_word(mut out: shared.json.Object, name: str, word: str) { out.raw(name, std.bytes.of_str(word).view_of()) }
 
 /// What a seller says about how it served everyone lately.
 priv fn reported(raw: [u8]) -> Option<std.bytes.Bytes> {
-    let .Some(f) = gateway.json.fields(raw) else { return .None }
+    let .Some(f) = shared.json.fields(raw) else { return .None }
     if !is_count(f, raw, "requests") || f.number(raw, "successRate") is .None { return .None }
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     put_count(mut out, f, raw, "requests")
     put_share(mut out, f, raw, "successRate")
     put_number(mut out, f, raw, "firstTokenMsP50")
@@ -617,13 +617,13 @@ pub fn selection(header: str) -> Option<str> {
     if header.is_empty() || header.len > 2048 { return .None }
     let plain = std.enc.base64_decode_vec_with(std.bytes.of_str(header).view_of(), .Url, .Lenient) catch { std.Malformed => return .None }
     let src = plain.view_of()
-    let .Some(f) = gateway.json.fields(src) else { return .None }
+    let .Some(f) = shared.json.fields(src) else { return .None }
     for name in ["expectedCostUsd", "expectedSeconds", "successRate", "observations"] { if f.number(src, name) is .None { return .None } }
     for name in ["poolSize", "inFlight", "rank", "of", "attempt"] { if !is_count(f, src, name) { return .None } }
     let .Some(record) = one_of(f, src, "record", ["model", "other-models", "none"]) else { return .None }
     let .Some(ordering) = one_of(f, src, "ordering", ["expected-cost", "trust", "price", "latency"]) else { return .None }
     let .Some(pick) = one_of(f, src, "pick", ["spread", "best", "conversation", "exploration", "failover", "order"]) else { return .None }
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     put_number(mut out, f, src, "expectedCostUsd")
     put_number(mut out, f, src, "expectedPriceUsd")
     put_number(mut out, f, src, "expectedSeconds")

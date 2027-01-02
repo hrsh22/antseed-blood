@@ -127,7 +127,7 @@ fn report_filters(alias: str, args: [sqlite.Value]) -> str {
 priv fn Store.report(mut s: Store, q: std.url.QueryParams, kind: ConsoleRead, now: u64, move keys: sqlite.Value) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let workspace = param(q, "workspace")
     let usage = kind == .Usage
-    let router = gateway.models.trim(param(q, "router")).lower()
+    let router = shared.models.trim(param(q, "router")).lower()
     if !router.is_empty() {
         if router.len != 40 { return .None }
         for i in 0..40 { if std.enc.hex_nibble(router.byte(i)) is .None { return .None } }

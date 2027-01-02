@@ -15,8 +15,8 @@ priv fn Session.matches_list(s: Session, other: Session) -> bool {
 }
 
 fn Session.shareable(s: Session) -> bool {
-    let media = std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type"))
-    if s.res.status != 200u16 || gateway.models.trim(media[0..media.find(";") ?? media.len]) != "application/json" { return false }
+    let media = std.text.ascii_lower_str(shared.http1.value(s.res.headers, "content-type"))
+    if s.res.status != 200u16 || shared.models.trim(media[0..media.find(";") ?? media.len]) != "application/json" { return false }
     if s.res.framing is .Sized { len } && len > MAX_LIST { return false }
     for h in s.res.headers {
         if h.name == "set-cookie" || h.name == "content-encoding" || h.name == "www-authenticate" { return false }
@@ -27,9 +27,9 @@ fn Session.shareable(s: Session) -> bool {
 fn Session.complete_list(s: Session) -> bool {
     if s.kept.len() > MAX_LIST || s.intake.trailer("x-antseed-stream-error") is .Some(_) { return false }
     let data = s.kept.view_of()
-    let .Some(root) = gateway.json.fields(data) else { return false }
+    let .Some(root) = shared.json.fields(data) else { return false }
     let .Some(models) = root.get(data, "data") else { return false }
-    gateway.json.is_array(models)
+    shared.json.is_array(models)
 }
 
 /// Called before finished sessions disappear. A disconnected leader or an
@@ -90,7 +90,7 @@ priv fn Gateway.publish(mut g: Gateway, mut sessions: Vec<Session>, leader: u64)
         if i != leader {
             if sessions[i].stage != .List || sessions[i].listing != token { continue }
             sessions[i].res = res.clone()
-            sessions[i].buyer_request = gateway.http1.find(res.headers, "x-antseed-request-id")
+            sessions[i].buyer_request = shared.http1.find(res.headers, "x-antseed-request-id")
             sessions[i].outcome = outcome_of(res, gateway.shape.MODELS)
             sessions[i].first = sessions[leader].first.clone()
         }

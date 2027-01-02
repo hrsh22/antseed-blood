@@ -23,7 +23,7 @@ fn installation(c: gateway.config.Config) -> Option<Installation> needs { gatewa
 }
 
 priv fn env_text(name: str) -> str needs { std.sys.Env } {
-    gateway.models.trim(std.sys.Env.var(name) ?? "")
+    shared.models.trim(std.sys.Env.var(name) ?? "")
 }
 
 priv fn install_method(script: str) -> Option<Method> needs { gateway.Os, std.os.Libc } {

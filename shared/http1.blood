@@ -2,7 +2,7 @@
 ///
 /// Strict where a message could be read two ways. Nothing is ever passed on as it was received: each
 /// side gets a head and a body written here, so the two sides can't disagree about where a body ends.
-namespace gateway.http1
+namespace shared.http1
 
 @derive(Copy, Eq, Show)
 pub enum Error {

@@ -178,7 +178,7 @@ priv fn savings(usage: [gateway.store.ModelUsage], prices: [Price]) -> Option<st
     let paid = 0.0
     let requests: u64 = 0
     for row in usage {
-        let i = index.get(gateway.models.canonical_key(row.model)) ?? continue
+        let i = index.get(shared.models.canonical_key(row.model)) ?? continue
         let price = prices[i]
         let cached = std.num.min(row.cached, row.input)
         let cost = ((row.input - cached).to_f64() * price.input + cached.to_f64() * price.cached + row.output.to_f64() * price.output) / 1_000_000.0

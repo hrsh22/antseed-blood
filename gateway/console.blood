@@ -4,11 +4,11 @@ namespace gateway.server
 
 priv const CONSOLE_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
-priv fn console_cookie(headers: Vec<gateway.http1.Header>) -> str {
-    for part in gateway.http1.value(headers, "cookie").split(";") {
+priv fn console_cookie(headers: Vec<shared.http1.Header>) -> str {
+    for part in shared.http1.value(headers, "cookie").split(";") {
         let i = part.find("=") ?? part.len
-        if i < part.len && gateway.models.trim(part[0..i]) == "antseed_console" {
-            return gateway.models.trim(part[i + 1..part.len])
+        if i < part.len && shared.models.trim(part[0..i]) == "antseed_console" {
+            return shared.models.trim(part[i + 1..part.len])
         }
     }
     ""
@@ -43,12 +43,12 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     let seller = path == "/console/api/seller/status"
     let workspace = workspace_id(path)
     let branding = path == "/console/api/branding"
-    if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
+    if target.contains("#") || g.extras()?.exports || shared.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
     if local is .None && workspace is .None && !seller && !branding && path != "/console/api/status" && path != "/console/api/update" { return g.serve_console(mut s, path) }
     if s.req.method != "GET" { return false }
-    let auth = gateway.http1.value(s.req.headers, "authorization")
+    let auth = shared.http1.value(s.req.headers, "authorization")
     let bearer = auth.starts_with("Bearer ")
-    let secret = if bearer { gateway.models.trim(auth[7..auth.len]) } else { console_cookie(s.req.headers) }
+    let secret = if bearer { shared.models.trim(auth[7..auth.len]) } else { console_cookie(s.req.headers) }
     if branding && secret.is_empty() && !bearer {
         let .Some(body) = g.store.branding()? else { return false }
         g.console_reply(mut s, body)
@@ -90,7 +90,7 @@ fn Gateway.console_reply(mut g: Gateway, mut s: Session, body: str, status: u16 
     g.answer(mut s, status, console_headers("no-store"), std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
 }
 
-fn console_headers(cache: str) -> Vec<gateway.http1.Header> {
+fn console_headers(cache: str) -> Vec<shared.http1.Header> {
     [
         header("cache-control", cache), header("x-content-type-options", "nosniff"),
         header("referrer-policy", "no-referrer"), header("x-frame-options", "DENY"),
@@ -102,7 +102,7 @@ fn console_headers(cache: str) -> Vec<gateway.http1.Header> {
 /// files, or a seller has ever run here, leave the full view to Antseed.
 priv fn Gateway.no_seller(g: Gateway) -> bool needs { gateway.Os } {
     if std.sys.Env.var_non_empty("ANTSEED_ENV_FILE") is .Some(_) || (std.sys.Fs.exists(".env.local") ?? true) || (std.sys.Fs.exists(".env") ?? true) { return false }
-    let dir = gateway.models.trim(std.sys.Env.var("ANTSEED_SELLER_DATA_DIR") ?? "")
+    let dir = shared.models.trim(std.sys.Env.var("ANTSEED_SELLER_DATA_DIR") ?? "")
     if dir.is_empty() { dir = g.config.data_dir.clone() }
     !(std.sys.Fs.exists("$dir/daemon.state.json") ?? true) && !(std.sys.Fs.exists("$dir/seller-events.jsonl") ?? true)
 }

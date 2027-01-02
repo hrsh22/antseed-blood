@@ -63,7 +63,7 @@ fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Valu
     let .Some((at, tag)) = before_page(param(q, "before")) else { return .None }
     let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
     let limit = std.num.max(1, std.num.min(200, size))
-    let search = gateway.models.trim(param(q, "q"))
+    let search = shared.models.trim(param(q, "q"))
     if search.len > 200 { return .None }
     let status = param(q, "status")
     let code: sqlite.Value = match status {

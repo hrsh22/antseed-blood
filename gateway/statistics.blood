@@ -14,8 +14,8 @@ priv fn dimension(name: str) -> bool {
 priv fn grouping(q: std.url.QueryParams) -> Option<(str, str)> {
     let parts = param(q, "groupBy").split(",")
     if parts.len() > 2 { return .None }
-    let group = gateway.models.trim(parts.get_cloned(0) ?? "")
-    let second = gateway.models.trim(parts.get_cloned(1) ?? "")
+    let group = shared.models.trim(parts.get_cloned(0) ?? "")
+    let second = shared.models.trim(parts.get_cloned(1) ?? "")
     let split = param(q, "splitBy")
     if !second.is_empty() {
         if !split.is_empty() { return .None }

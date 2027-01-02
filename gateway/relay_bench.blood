@@ -6,17 +6,17 @@ priv fn relay(mut b: std.perf.Bencher, size: u64, chunks: u64) -> u64 {
     let payload = std.bytes.Bytes.new()
     for _ in 0..size { payload.push_byte('a') }
     let wire = std.bytes.Bytes.new()
-    let mode = if chunks == 0 { gateway.http1.Framing.Sized(size) } else { gateway.http1.Framing.Chunked }
+    let mode = if chunks == 0 { shared.http1.Framing.Sized(size) } else { shared.http1.Framing.Chunked }
     if chunks == 0 { wire.push_bytes(payload.view_of()) }
-    else { for _ in 0..chunks { gateway.http1.put_chunk(mut wire, payload.view_of()) } }
+    else { for _ in 0..chunks { shared.http1.put_chunk(mut wire, payload.view_of()) } }
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let sum: u64 = 0
     while b.step() {
         rx.push_bytes(wire.view_of())
-        let body = gateway.pipe.Body.of(mode)
+        let body = shared.pipe.Body.of(mode)
         let (start, end) = body.block(mut rx, 0) ?? return 0
-        gateway.pipe.forward(mut tx, mut rx, start, end, chunks != 0)
+        shared.pipe.forward(mut tx, mut rx, start, end, chunks != 0)
         rx.clear()
         sum = sum.wrapping_add(tx.len())
         tx.clear()

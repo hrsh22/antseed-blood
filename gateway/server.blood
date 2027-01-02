@@ -98,24 +98,24 @@ enum Rewrite { No, Models, Credits, Held }
 /// One client's connection, and the one that serves it.
 linear struct Session {
     indexed: Sockets = Sockets {},
-    client: gateway.pipe.Pipe,
+    client: shared.pipe.Pipe,
     asset: Asset,
-    up: gateway.pipe.Pipe,
+    up: shared.pipe.Pipe,
     stage: Stage,
     /// When `stage` has lasted too long.
     due: u64,
     peer: str,
 
-    req: gateway.http1.Request,
+    req: shared.http1.Request,
     route: gateway.shape.Route,
-    intake: gateway.pipe.Body,
+    intake: shared.pipe.Body,
     body: std.bytes.Bytes,
     limit: u64,
     /// The request arrived completely.
     whole: bool,
 
     who: gateway.budget.Who,
-    policy: gateway.policy.Policy,
+    policy: shared.policy.Policy,
     model: Option<str>,
     user: Option<str>,
     /// The policy came from the key's settings, not from a cap of $0.
@@ -131,7 +131,7 @@ linear struct Session {
     /// Antseed's own gateway answers this.
     handed: bool,
     /// What tells the buyer about the policy.
-    orders: Vec<gateway.http1.Header>,
+    orders: Vec<shared.http1.Header>,
     round: u64,
     since: u64,
 
@@ -143,7 +143,7 @@ linear struct Session {
     ended: bool,
     request_text: Option<str>,
 
-    res: gateway.http1.Response,
+    res: shared.http1.Response,
     head_sent: bool,
     chunked: bool,
     rewrite: Rewrite,
@@ -178,15 +178,15 @@ priv fn no_key() -> gateway.store.Key {
 
 priv const NEVER: u64 = 0xFFFF_FFFF_FFFF
 
-fn Session.new(move client: gateway.pipe.Pipe, peer: str, due: u64) -> Session {
+fn Session.new(move client: shared.pipe.Pipe, peer: str, due: u64) -> Session {
     Session {
-        client, asset: Asset { fd: .None, pos: 0, size: 0 }, up: gateway.pipe.Pipe.none(), stage: .Head, due, peer: peer.clone(),
-        req: gateway.http1.Request { method: "GET", target: "", minor: 1u8, headers: Vec.new(), framing: .Empty },
-        route: gateway.shape.Route { kind: .Free, prefix: "", path: "" }, intake: gateway.pipe.Body.of(.Empty), body: std.bytes.Bytes.new(), limit: 0, whole: false,
-        who: gateway.budget.Who { key: no_key(), member: .None, workspace: .None }, policy: gateway.policy.Policy {}, model: .None, user: .None,
+        client, asset: Asset { fd: .None, pos: 0, size: 0 }, up: shared.pipe.Pipe.none(), stage: .Head, due, peer: peer.clone(),
+        req: shared.http1.Request { method: "GET", target: "", minor: 1u8, headers: Vec.new(), framing: .Empty },
+        route: gateway.shape.Route { kind: .Free, prefix: "", path: "" }, intake: shared.pipe.Body.of(.Empty), body: std.bytes.Bytes.new(), limit: 0, whole: false,
+        who: gateway.budget.Who { key: no_key(), member: .None, workspace: .None }, policy: shared.policy.Policy {}, model: .None, user: .None,
         chosen_free: false, zero_cap: false, needs_free: false, bound: false, handed: false, orders: Vec.new(), round: 0, since: 0,
         head: std.bytes.Bytes.new(), sent: 0, tag: "", started: 0, ended: false, request_text: .None,
-        res: gateway.http1.Response { status: 0u16, headers: Vec.new(), framing: .Empty }, head_sent: false, chunked: false, rewrite: .No, kept: std.bytes.Bytes.new(), ending: "",
+        res: shared.http1.Response { status: 0u16, headers: Vec.new(), framing: .Empty }, head_sent: false, chunked: false, rewrite: .No, kept: std.bytes.Bytes.new(), ending: "",
         outcome: gateway.store.Outcome {}, buyer_request: .None, responded: 0, counts: false, usage: gateway.usage.Reader.new(""), first: std.bytes.Bytes.new(), first_most: 0,
         print: "", copy: gateway.keep.Copy.none(), away: false, replaying: false, over: false, unheard: false,
     }
@@ -231,7 +231,7 @@ fn Gateway.look(mut g: Gateway) needs { std.sys.Clock } {
     g.wall = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
 }
 
-priv fn header(name: str, value: str) -> gateway.http1.Header { gateway.http1.Header { name: name.clone(), value: value.clone() } }
+priv fn header(name: str, value: str) -> shared.http1.Header { shared.http1.Header { name: name.clone(), value: value.clone() } }
 
 /// Asks a program on this machine something.
 fn Gateway.ask(mut g: Gateway, mut asking: Vec<Asking>, move what: What, q: gateway.call.Question) needs { gateway.Os } {
@@ -241,7 +241,7 @@ fn Gateway.ask(mut g: Gateway, mut asking: Vec<Asking>, move what: What, q: gate
     asking.push_linear(Asking { what, call })
 }
 
-fn Gateway.pass(g: Gateway) -> gateway.http1.Header { header("x-antseed-gateway-auth", g.secret) }
+fn Gateway.pass(g: Gateway) -> shared.http1.Header { header("x-antseed-gateway-auth", g.secret) }
 
 // --- the loop ---
 
@@ -254,9 +254,9 @@ fn Gateway.extras(mut g: Gateway) -> Extras needs { sqlite.Native } fails { sqli
     let .Some(json) = g.store.setting("observability", g.now)? else { return extras }
     let bytes = std.bytes.of_str(json)
     let src = bytes.view_of()
-    let .Some(f) = gateway.json.fields(src) else { return extras }
+    let .Some(f) = shared.json.fields(src) else { return extras }
     extras.exports = !(f.text(src, "otlpEndpoint") ?? "").is_empty()
-    extras.keeps_text = if f.get(src, "logContent") is .Some(raw) { gateway.json.is_true(raw) } else { false }
+    extras.keeps_text = if f.get(src, "logContent") is .Some(raw) { shared.json.is_true(raw) } else { false }
     extras.trims = f.number(src, "retentionDays") is .Some(_)
     extras
 }
@@ -355,7 +355,7 @@ fn Gateway.accept(mut g: Gateway, mut sessions: Vec<Session>) needs { gateway.Os
         // Small pieces of an answer go out at once.
         std.os.set_option(fd, 6i32, std.os.TCP_NODELAY, 1i32) ?? ()
         let peer = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd) ?? 0u32).text()
-        let pipe = gateway.pipe.Pipe.of(move fd, g.token())
+        let pipe = shared.pipe.Pipe.of(move fd, g.token())
         pipe.watch(mut g.poll, true, false)
         sessions.push_linear(Session.new(move pipe, peer, g.now + 60_000))
     }
@@ -574,12 +574,12 @@ fn Gateway.settled(mut g: Gateway, more: bool) needs { gateway.Os, sqlite.Native
 
 /// The buyer's address for one of its wallets.
 priv fn wallet_of(src: [u8], identity: str) -> Option<str> {
-    let .Some(f) = gateway.json.fields(src) else { return .None }
+    let .Some(f) = shared.json.fields(src) else { return .None }
     let .Some(raw) = f.get(src, "identities") else { return .None }
-    let .Some(items) = gateway.json.items(raw) else { return .None }
+    let .Some(items) = shared.json.items(raw) else { return .None }
     for (from, to) in items {
         let one = raw[from..to]
-        let .Some(entry) = gateway.json.fields(one) else { continue }
+        let .Some(entry) = shared.json.fields(one) else { continue }
         if (entry.text(one, "name") ?? "") == identity { return entry.text(one, "address") }
     }
     .None
@@ -619,7 +619,7 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
         g.spend_at = g.now + 2_000
     }
     if g.now >= g.policy_at && !is_asked(asking, is_policy) {
-        let nothing = gateway.policy.Policy {}
+        let nothing = shared.policy.Policy {}
         g.ask(mut asking, .Policy, gateway.call.Question {
             port, path: "/_antseed/route-preview?model=__probe__", headers: [g.pass(), header("x-antseed-routing-policy", nothing.header())], wait: 5_000,
         })

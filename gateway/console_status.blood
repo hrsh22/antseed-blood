@@ -129,7 +129,7 @@ fn Gateway.read_status(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, 
 fn Gateway.status_body(mut g: Gateway, hash: str, bearer: bool, call: gateway.call.Call) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some(cli) = g.installation else { return .None }
     let .Some(x402) = g.config.topups else { return .None }
-    let url = std.url.parse(gateway.models.trim(g.config.public_url)) ?? return .None
+    let url = std.url.parse(shared.models.trim(g.config.public_url)) ?? return .None
     if (url.scheme != "http" && url.scheme != "https") || url.path != "/" { return .None }
     let .Some(admin) = g.store.console_admin(hash, bearer, g.wall)? else { return .None }
     let details = exposure(url, g.config.host.text(), cli.personal, admin)

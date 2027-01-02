@@ -1,5 +1,5 @@
 /// One connection that never waits: what has arrived on it, and what still has to be sent.
-namespace gateway.pipe
+namespace shared.pipe
 
 /// How an attempt to read, write or connect went.
 @derive(Copy, Eq, Show)
@@ -37,7 +37,7 @@ pub fn Pipe.of(move fd: std.os.Fd, token: u64) -> Pipe {
     Pipe { fd: .Some(fd), token, reads: false, writes: false, lost: false, connecting: false, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
 }
 
-priv fn Pipe.put(mut p: Pipe, move fd: std.os.Fd) needs { gateway.Os } {
+priv fn Pipe.put(mut p: Pipe, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
     let old = std.mem.replace(mut p.fd, .Some(fd))
     if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
 }
@@ -56,9 +56,14 @@ priv fn step_of(e: std.sys.IoError) -> Step {
 }
 
 /// Starts connecting to a program on this machine. Ends an earlier connection first.
-pub fn Pipe.dial(mut p: Pipe, mut poll: std.sys.Poller, port: u16, token: u64) -> Step needs { gateway.Os } {
+pub fn Pipe.dial(mut p: Pipe, mut poll: std.sys.Poller, port: u16, token: u64) -> Step needs { std.sys.Net, std.sys.Poll } {
+    p.dial_to(mut poll, std.sys.SocketAddr.localhost(port), token)
+}
+
+/// Starts a nonblocking TCP connection to a configured peer.
+pub fn Pipe.dial_to(mut p: Pipe, mut poll: std.sys.Poller, address: std.sys.SocketAddr, token: u64) -> Step needs { std.sys.Net, std.sys.Poll } {
     p.drop(mut poll)
-    let start = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) catch { e => return step_of(e) }
+    let start = std.sys.Net.connect_start(address) catch { e => return step_of(e) }
     p.token = token
     match move start {
         .Connected { fd } => {
@@ -74,7 +79,7 @@ pub fn Pipe.dial(mut p: Pipe, mut poll: std.sys.Poller, port: u16, token: u64) -
 }
 
 /// Learns how connecting went, once the connection can be written to.
-pub fn Pipe.settle(mut p: Pipe) -> Step needs { gateway.Os } {
+pub fn Pipe.settle(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
     let .Some(fd) = p.fd else { return .Failed }
     std.sys.Net.connect_finish(fd) catch { e => return step_of(e) }
     p.connecting = false
@@ -82,14 +87,14 @@ pub fn Pipe.settle(mut p: Pipe) -> Step needs { gateway.Os } {
 }
 
 /// Reads once, up to `most` bytes, onto the end of `rx`.
-pub fn Pipe.read(mut p: Pipe, most: u64) -> Step needs { gateway.Os } {
+pub fn Pipe.read(mut p: Pipe, most: u64) -> Step needs { std.sys.Net, std.sys.Poll } {
     let .Some(fd) = p.fd else { return .Failed }
     let n = std.sys.Net.recv_upto(fd, mut p.rx, most) catch { e => return step_of(e) }
     if n == 0 { .Ended } else { .Moved }
 }
 
 /// Sends `tx` as far as the connection takes it.
-pub fn Pipe.flush(mut p: Pipe) -> Step needs { gateway.Os } {
+pub fn Pipe.flush(mut p: Pipe) -> Step needs { std.sys.Net, std.sys.Poll } {
     let sent: u64 = 0
     let step = Step.Moved
     {
@@ -109,7 +114,7 @@ pub fn Pipe.flush(mut p: Pipe) -> Step needs { gateway.Os } {
 }
 
 /// Sends `data` from `at` on, without copying it. Returns how far it got.
-pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs { gateway.Os } {
+pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(fd) = p.fd else { return (.Failed, at) }
     let sent = at
     while sent < data.len() {
@@ -121,7 +126,7 @@ pub fn Pipe.send(p: Pipe, data: std.bytes.Bytes, at: u64) -> (Step, u64) needs {
 }
 
 /// Asks the poller to report when this can be read or written.
-pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bool) needs { gateway.Os } {
+pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bool) needs { std.sys.Net, std.sys.Poll } {
     if p.reads == reads && p.writes == writes { return }
     let .Some(fd) = p.fd else { return }
     let known = p.reads || p.writes
@@ -141,12 +146,12 @@ pub fn Pipe.watch(mut p: Pipe, mut poll: std.sys.Poller, reads: bool, writes: bo
 }
 
 /// Tells the other side that nothing more will come.
-pub fn Pipe.finish(p: Pipe) needs { gateway.Os } {
+pub fn Pipe.finish(p: Pipe) needs { std.sys.Net, std.sys.Poll } {
     if p.fd is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
 }
 
 /// Ends the connection and forgets everything on it. The place can be used again.
-pub fn Pipe.drop(mut p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
+pub fn Pipe.drop(mut p: Pipe, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     p.watch(mut poll, false, false)
     let old = std.mem.replace(mut p.fd, .None)
     if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
@@ -157,7 +162,7 @@ pub fn Pipe.drop(mut p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
     p.tx = std.bytes.Bytes.new()
 }
 
-pub fn Pipe.close(move p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
+pub fn Pipe.close(move p: Pipe, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     p.drop(mut poll)
     let Pipe { fd, .. } = p
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
@@ -166,12 +171,12 @@ pub fn Pipe.close(move p: Pipe, mut poll: std.sys.Poller) needs { gateway.Os } {
 // --- bodies ---
 
 /// Takes a message's body out of what has arrived.
-pub struct Body { priv framing: gateway.http1.Framing, priv left: u64, priv chunks: gateway.http1.Chunks, priv done: bool }
+pub struct Body { priv framing: shared.http1.Framing, priv left: u64, priv chunks: shared.http1.Chunks, priv done: bool }
 
-pub fn Body.of(framing: gateway.http1.Framing) -> Body {
+pub fn Body.of(framing: shared.http1.Framing) -> Body {
     let left = if framing is .Sized { len } { len } else { 0 }
     let done = framing is .Empty || (framing is .Sized { .. } && left == 0)
-    Body { framing, left, chunks: gateway.http1.Chunks.new(), done }
+    Body { framing, left, chunks: shared.http1.Chunks.new(), done }
 }
 
 pub fn Body.is_done(b: Body) -> bool { b.done }
@@ -187,7 +192,7 @@ priv fn Body.plain(mut b: Body, available: u64) -> u64 {
 }
 
 /// Moves the body's bytes from `rx` to `out`.
-pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { gateway.http1.Error } {
+pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { shared.http1.Error } {
     if b.done || rx.is_empty() { return }
     let n = if b.framing is .Chunked {
         let end = b.chunks.feed(rx.view_of(), mut out)?
@@ -204,7 +209,7 @@ pub fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes)
 /// A response owns its connection. Return just the payload range from
 /// this read, excluding headers, chunk framing and any bytes past the end.
 /// Keep the first span where it is. Only adjacent chunks need compacting.
-pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64, u64) fails { gateway.http1.Error } {
+pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64, u64) fails { shared.http1.Error } {
     if from_byte >= rx.len() || b.done { return (0, 0) }
     if !(b.framing is .Chunked) { return (from_byte, from_byte + b.plain(rx.len() - from_byte)) }
     let at = from_byte
@@ -226,8 +231,8 @@ pub fn Body.block(mut b: Body, mut rx: std.bytes.Bytes, from_byte: u64) -> (u64,
 pub fn forward(mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes, start: u64, end: u64, chunked: bool) {
     if start == end { return }
     if chunked {
-        if tx.is_empty() && gateway.http1.reframe(mut rx, start, end) { std.mem.swap(mut tx, mut rx) }
-        else { gateway.http1.put_chunk(mut tx, rx.view_range(start, end)) }
+        if tx.is_empty() && shared.http1.reframe(mut rx, start, end) { std.mem.swap(mut tx, mut rx) }
+        else { shared.http1.put_chunk(mut tx, rx.view_range(start, end)) }
     }
     else if start == 0 && end == rx.len() && tx.is_empty() { std.mem.swap(mut tx, mut rx) }
     else { tx.push_bytes(rx.view_range(start, end)) }
@@ -240,4 +245,4 @@ pub fn Body.end(mut b: Body) -> bool {
 }
 
 /// What came after a chunked body.
-pub fn Body.trailer(b: Body, name: str) -> Option<str> { gateway.http1.find(b.chunks.trailers, name) }
+pub fn Body.trailer(b: Body, name: str) -> Option<str> { shared.http1.find(b.chunks.trailers, name) }

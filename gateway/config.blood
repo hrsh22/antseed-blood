@@ -66,7 +66,7 @@ pub fn port_of(text: str) -> Option<u16> {
 
 /// A path as the official program reads it: `~` is the home directory, and the rest starts here.
 priv fn path_of(text: str, otherwise: str, home: str) -> str needs { std.sys.Fs } fails { Problem } {
-    let raw = gateway.models.trim(text)
+    let raw = shared.models.trim(text)
     if raw.is_empty() { return otherwise.clone() }
     if raw == "~" { return home.clone() }
     if raw.starts_with("~/") { return "$home/${raw[2..raw.len]}" }
@@ -89,14 +89,14 @@ pub fn from_file(text: str) -> Option<(u16, u64)> {
     let found = FromFile {}
     let bytes = std.bytes.of_str(text)
     let src = bytes.view_of()
-    let .Some(root) = gateway.json.fields(src) else { return .None }
-    if root.get(src, "buyer") is .Some(buyer) && gateway.json.fields(buyer) is .Some(f) {
+    let .Some(root) = shared.json.fields(src) else { return .None }
+    if root.get(src, "buyer") is .Some(buyer) && shared.json.fields(buyer) is .Some(f) {
         if f.number(buyer, "proxyPort") is .Some(n) && n >= 1.0 && n < 65_536.0 { found.port = n.to_u64().to_u16() }
     }
-    if root.get(src, "payments") is .Some(payments) && gateway.json.fields(payments) is .Some(f) {
+    if root.get(src, "payments") is .Some(payments) && shared.json.fields(payments) is .Some(f) {
         // Usually a text, since amounts can be large.
         let given = if f.text(payments, "maxPerRequestUsdc") is .Some(t) {
-            std.num.parse_f64(gateway.models.trim(t)) ?? 0.0
+            std.num.parse_f64(shared.models.trim(t)) ?? 0.0
         } else { f.number(payments, "maxPerRequestUsdc") ?? 300_000.0 }
         found.hold = if given >= 0.0 && given <= 9007199254740991.0 && std.f64.floor(given) == given { given.to_u64() } else { 0 }
     }
@@ -167,7 +167,7 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
     // Antseed's loadEnvFromFiles runs in the CLI, after this process starts.
     // Leave those files (which can contain credentials) to the CLI.
     if facilitator is .Some(value) {
-        c.topups = .Some(std.text.ascii_lower_str(gateway.models.trim(value)) != "off")
+        c.topups = .Some(std.text.ascii_lower_str(shared.models.trim(value)) != "off")
     } else if std.sys.Env.var_non_empty("ANTSEED_ENV_FILE") is .None && !(std.sys.Fs.exists(".env.local") ?? true) && !(std.sys.Fs.exists(".env") ?? true) {
         c.topups = .Some(true)
     }
@@ -184,7 +184,7 @@ priv fn trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Prob
         std.sys.IoError { kind, .. } => if kind is .NotFound { return .None } else { fail .Other { why: "can't read $path: $kind" } }
         std.Malformed => fail .Other { why: "$path isn't text" }
     }
-    let t = gateway.models.trim(text)
+    let t = shared.models.trim(text)
     if t.is_empty() { .None } else { .Some(t) }
 }
 
@@ -197,7 +197,7 @@ priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Problem } {
 /// own gateway does, and never replaced: the buyer may have read it already.
 pub fn Config.secret(c: Config) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem } {
     if std.sys.Env.var("ANTSEED_GATEWAY_CONTROL_SECRET") is .Some(given) {
-        let t = gateway.models.trim(given)
+        let t = shared.models.trim(given)
         if !t.is_empty() { return t }
     }
     let path = std.path.join(c.data_dir, "gateway/buyer-control.secret")

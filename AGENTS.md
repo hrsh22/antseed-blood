@@ -49,8 +49,8 @@ If the gateway differs on purpose, list it under `onPurpose` in `compare.mjs` an
 |---|---|
 | `gateway/main`, `config`, `os` | The command line, settings, and which parts of the system are used |
 | `gateway/server`, `intake`, `reply` | The loop, requests on their way in, and answers on their way out |
-| `gateway/pipe`, `http1`, `call` | Connections that never wait, HTTP/1.1, and small questions to the buyer |
-| `gateway/policy`, `limits`, `budget`, `models`, `shape`, `usage`, `json` | Rules, caps and what requests look like, mostly without I/O |
+| `shared/pipe`, `shared/http1`, `gateway/call` | Connections that never wait, HTTP/1.1, and small questions to the buyer |
+| `shared/policy`, `shared/models`, `shared/json`, `gateway/limits`, `budget`, `shape`, `usage` | Rules, caps and what requests look like, mostly without I/O |
 | `gateway/keep` | Answers kept for a client that loses its connection and asks again |
 | `gateway/store`, `feed` | The database, and payments the buyer reports |
 | `gateway/child` | Starting and stopping the buyer and Antseed's own gateway |

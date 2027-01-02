@@ -3,7 +3,7 @@
 /// Matches the parts of Antseed's `apps/cli/src/routing-policy/policy.ts` that a request goes through.
 /// Policies are set for the whole gateway, a workspace, a member, a key and a preset. Each level can only
 /// take away from the one above it. The buyer applies the result, which it gets in a header.
-namespace gateway.policy
+namespace shared.policy
 
 /// The policy's JSON isn't a policy. The request is refused, since ignoring it would lift a restriction.
 @derive(Copy, Eq, Show)
@@ -78,7 +78,7 @@ priv fn flag_of(v: std.json.Value, name: str) -> Option<bool> fails { Broken } {
 
 /// A seller's id without the case and the `0x` it may be written with.
 priv fn peer_id(text: str) -> str {
-    let id = gateway.models.trim(text).lower()
+    let id = shared.models.trim(text).lower()
     if id.starts_with("0x") { id[2..id.len].clone() } else { id }
 }
 
@@ -168,8 +168,8 @@ priv fn distinct_models(models: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let keys: Vec<str> = Vec.new()
     for raw in models {
-        let model = gateway.models.trim(raw)
-        let key = gateway.models.policy_key(model)
+        let model = shared.models.trim(raw)
+        let key = shared.models.policy_key(model)
         if model.is_empty() || keys.contains(key) { continue }
         keys.push(key)
         out.push(model)
@@ -181,7 +181,7 @@ priv fn read_routes(v: std.json.Value) -> Vec<Route> fails { Broken } {
     let .Object { keys, .. } = v else { fail Broken {} }
     let out: Vec<Route> = Vec.new()
     for i in 0..keys.len() {
-        let model = gateway.models.trim(keys[i])
+        let model = shared.models.trim(keys[i])
         if model.is_empty() { continue }
         let .Some(entry) = v.get_view(keys[i]) else { fail Broken {} }
         let .Some(ids) = list_of(entry, "peerIds")? else { fail Broken {} }
@@ -225,8 +225,8 @@ priv fn lower(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 priv fn both_models(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>> {
     match (a, b) {
         (.Some(x), .Some(y)) => {
-            let keys = [gateway.models.policy_key(model) for model in y]
-            .Some([model.clone() for model in x if keys.contains(gateway.models.policy_key(model))])
+            let keys = [shared.models.policy_key(model) for model in y]
+            .Some([model.clone() for model in x if keys.contains(shared.models.policy_key(model))])
         }
         (.Some(x), .None) => .Some(x.clone()),
         (_, other) => other.clone(),
@@ -235,9 +235,9 @@ priv fn both_models(a: Option<Vec<str>>, b: Option<Vec<str>>) -> Option<Vec<str>
 
 /// Adds a route under the ones above it. A strict route stays strict and can only lose sellers.
 priv fn add_route(mut routes: Vec<Route>, move route: Route) {
-    let key = gateway.models.policy_key(route.model)
+    let key = shared.models.policy_key(route.model)
     for i in 0..routes.len() {
-        if gateway.models.policy_key(routes[i].model) != key { continue }
+        if shared.models.policy_key(routes[i].model) != key { continue }
         if !routes[i].strict {
             routes[i].strict = route.strict
             routes[i].peers = route.peers.clone()
@@ -280,9 +280,9 @@ pub fn Policy.narrow(p: Policy, below: Policy) -> Policy {
 pub fn Policy.allows_model(p: Policy, model: Option<str>) -> bool {
     let .Some(models) = p.models else { return true }
     let .Some(name) = model else { return false }
-    let key = gateway.models.policy_key(name)
+    let key = shared.models.policy_key(name)
     if key.is_empty() { return false }
-    for allowed in models { if gateway.models.policy_key(allowed) == key { return true } }
+    for allowed in models { if shared.models.policy_key(allowed) == key { return true } }
     false
 }
 

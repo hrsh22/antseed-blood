@@ -3,7 +3,7 @@
 /// Matches Antseed's `packages/protocol/src/model-identity.ts` and the model rules in
 /// `apps/cli/src/routing-policy/policy.ts`. The buyer compares names the same way, so the gateway
 /// must not see two models where the buyer sees one.
-namespace gateway.models
+namespace shared.models
 
 priv const FAMILIES: [str; 4] = ["opus", "sonnet", "haiku", "fable"]
 /// Model families whose version can be written with any punctuation: `gpt-5.6`, `gpt-5-6`, `gpt-56`.

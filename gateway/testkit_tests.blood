@@ -74,6 +74,6 @@ priv fn arranged(v: std.json.Value) -> str {
 }
 
 /// The header pairs of a row.
-pub fn headers(n: std.json.DocNode) -> Vec<gateway.http1.Header> {
-    [gateway.http1.Header { name: text_at(row(n, i), 0) ?? "", value: text_at(row(n, i), 1) ?? "" } for i in 0..n.len()]
+pub fn headers(n: std.json.DocNode) -> Vec<shared.http1.Header> {
+    [shared.http1.Header { name: text_at(row(n, i), 0) ?? "", value: text_at(row(n, i), 1) ?? "" } for i in 0..n.len()]
 }

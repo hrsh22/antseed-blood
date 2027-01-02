@@ -7,29 +7,29 @@ priv const MAX_REWRITTEN: u64 = 16_384
 priv const MAX_PROBLEM: u64 = 16_384
 
 priv fn error_body(kind: str, code: str, message: str) -> std.bytes.Bytes {
-    let inner = gateway.json.Object.new()
+    let inner = shared.json.Object.new()
     inner.text("message", message)
     inner.text("type", kind)
     inner.text("code", code)
-    let out = gateway.json.Object.new()
+    let out = shared.json.Object.new()
     out.raw("error", inner.finish().view_of())
     out.finish()
 }
 
 /// Answers the client without the buyer.
-fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [gateway.http1.Header], body: [u8], media: str = "application/json") needs { gateway.Os } {
+fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [shared.http1.Header], body: [u8], media: str = "application/json") needs { gateway.Os } {
     s.reply_head(status, extra, body.len, media)
     if s.req.method != "HEAD" { s.client.tx.push_bytes(body) }
     g.flush(mut s)
 }
 
-fn Session.reply_head(mut s: Session, status: u16, extra: [gateway.http1.Header], size: u64, media: str) {
-    gateway.http1.put_status(mut s.client.tx, status)
-    gateway.http1.put_header(mut s.client.tx, "content-type", media)
-    for h in extra { gateway.http1.put_header(mut s.client.tx, h.name, h.value) }
-    gateway.http1.put_header(mut s.client.tx, "connection", "close")
-    gateway.http1.put_header(mut s.client.tx, "content-length", "$size")
-    gateway.http1.end_line(mut s.client.tx)
+fn Session.reply_head(mut s: Session, status: u16, extra: [shared.http1.Header], size: u64, media: str) {
+    shared.http1.put_status(mut s.client.tx, status)
+    shared.http1.put_header(mut s.client.tx, "content-type", media)
+    for h in extra { shared.http1.put_header(mut s.client.tx, h.name, h.value) }
+    shared.http1.put_header(mut s.client.tx, "connection", "close")
+    shared.http1.put_header(mut s.client.tx, "content-length", "$size")
+    shared.http1.end_line(mut s.client.tx)
     s.head_sent = true
 }
 
@@ -196,14 +196,14 @@ fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads:
 fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
     let at: u64 = 0
     while s.stage == .Answer {
-        let end = gateway.http1.head_end(s.up.rx.view_range(at, s.up.rx.len())) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        let end = shared.http1.head_end(s.up.rx.view_range(at, s.up.rx.len())) catch { shared.http1.Error.Bad | shared.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
         let .Some(len) = end else { s.up.rx.consume(at); return }
-        let res = gateway.http1.read_response(s.up.rx.view_range(at, at + len)) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
+        let res = shared.http1.read_response(s.up.rx.view_range(at, at + len)) catch { shared.http1.Error.Bad | shared.http1.Error.HeadTooLarge => { g.unavailable(mut s, false); return } }
         at = at + len
         if res.status >= 200u16 { g.take_answer_head(mut s, res) }
     }
     let data = std.mem.replace(mut s.up.rx, std.bytes.Bytes.new())
-    let (start, end) = s.intake.block(mut data, at) catch { gateway.http1.Error.Bad | gateway.http1.Error.HeadTooLarge => { g.broken(mut s, "the answer isn't valid HTTP"); return } }
+    let (start, end) = s.intake.block(mut data, at) catch { shared.http1.Error.Bad | shared.http1.Error.HeadTooLarge => { g.broken(mut s, "the answer isn't valid HTTP"); return } }
     if start < end {
         if s.counts { s.usage.push(data.view_range(start, end)) }
         if s.first.len() < s.first_most { s.first.push_bytes(data.view_range(start, start + std.num.min(end - start, s.first_most - s.first.len()))) }
@@ -221,7 +221,7 @@ fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) 
                 say("gateway stream too large to keep for a retry: tag=${s.tag}")
                 if s.away { g.abandon(mut s); return }
             }
-            if !s.away { gateway.pipe.forward(mut s.client.tx, mut data, start, end, s.chunked) }
+            if !s.away { shared.pipe.forward(mut s.client.tx, mut data, start, end, s.chunked) }
         }
     }
     data.clear()
@@ -230,11 +230,11 @@ fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) 
 }
 
 fn Session.pass_on(mut s: Session, data: [u8]) {
-    if s.chunked { gateway.http1.put_chunk(mut s.client.tx, data) } else { s.client.tx.push_bytes(data) }
+    if s.chunked { shared.http1.put_chunk(mut s.client.tx, data) } else { s.client.tx.push_bytes(data) }
 }
 
-priv fn short(headers: Vec<gateway.http1.Header>, name: str) -> Option<str> {
-    let text = gateway.shape.clip(gateway.http1.value(headers, name), 200)
+priv fn short(headers: Vec<shared.http1.Header>, name: str) -> Option<str> {
+    let text = gateway.shape.clip(shared.http1.value(headers, name), 200)
     if text.is_empty() { .None } else { .Some(text) }
 }
 
@@ -245,28 +245,28 @@ priv fn is_peer_id(text: str) -> bool {
 }
 
 /// What the answer's head says about who served it, for the log.
-priv fn outcome_of(res: gateway.http1.Response, prefix: str) -> gateway.store.Outcome {
+priv fn outcome_of(res: shared.http1.Response, prefix: str) -> gateway.store.Outcome {
     let h = res.headers
     let o = gateway.store.Outcome {
-        seller: short(h, "x-antseed-peer-id"), served_model: short(h, "x-antseed-service"), selection: gateway.shape.selection(gateway.http1.value(h, "x-antseed-route-selection")),
+        seller: short(h, "x-antseed-peer-id"), served_model: short(h, "x-antseed-service"), selection: gateway.shape.selection(shared.http1.value(h, "x-antseed-route-selection")),
         latency_ms: gateway.shape.millis(h, "x-antseed-latency-ms"),
     }
     if res.status < 400u16 { o.first_token_ms = gateway.shape.millis(h, "x-antseed-first-token-ms") }
-    let router = std.text.ascii_lower_str(gateway.models.trim(gateway.http1.value(h, "x-antseed-router-peer-id")))
+    let router = std.text.ascii_lower_str(shared.models.trim(shared.http1.value(h, "x-antseed-router-peer-id")))
     if is_peer_id(router) {
         o.router = .Some(router)
         o.router_service = short(h, "x-antseed-router-service")
         if gateway.shape.number(h, "x-antseed-router-rank") is .Some(n) && n > 0.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n { o.router_rank = .Some(n.to_u64()) }
     }
     // Images and speech have a price of their own, so free tokens don't make them free.
-    let unit = gateway.http1.value(h, "x-antseed-unit-priced")
+    let unit = shared.http1.value(h, "x-antseed-unit-priced")
     let per_unit = unit == "1" || (unit != "0" && prefix == gateway.shape.SPEECH)
-    o.free = gateway.http1.value(h, "x-antseed-free-tier") == "covered" || (!per_unit && gateway.shape.is_free_seller(h))
+    o.free = shared.http1.value(h, "x-antseed-free-tier") == "covered" || (!per_unit && gateway.shape.is_free_seller(h))
     o
 }
 
-fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: gateway.http1.Response) needs { gateway.Os } {
-    s.intake = gateway.pipe.Body.of(if s.req.method == "HEAD" { .Empty } else { res.framing })
+fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: shared.http1.Response) needs { gateway.Os } {
+    s.intake = shared.pipe.Body.of(if s.req.method == "HEAD" { .Empty } else { res.framing })
     s.res = res
     s.responded = g.wall
     s.stage = .Stream
@@ -282,9 +282,9 @@ fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: gateway.ht
         return
     }
     let status = s.res.status
-    let kind = std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type"))
+    let kind = std.text.ascii_lower_str(shared.http1.value(s.res.headers, "content-type"))
     s.outcome = outcome_of(s.res, s.route.prefix)
-    s.buyer_request = gateway.http1.find(s.res.headers, "x-antseed-request-id")
+    s.buyer_request = shared.http1.find(s.res.headers, "x-antseed-request-id")
     if status >= 400u16 { s.first_most = std.num.max(s.first_most, MAX_PROBLEM) }
     else if s.model is .Some(_) && !kind.starts_with("video/") && !kind.starts_with("audio/") {
         s.counts = true
@@ -300,17 +300,17 @@ fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: gateway.ht
 
 /// Starts the client's answer. `len` is its length when it was changed here.
 fn Session.put_head(mut s: Session, status: u16, len: Option<u64>) {
-    gateway.http1.put_status(mut s.client.tx, status)
-    for h in s.res.headers { if !gateway.shape.is_hop_by_hop(h.name) && h.name != "content-length" { gateway.http1.put_header(mut s.client.tx, h.name, h.value) } }
-    gateway.http1.put_header(mut s.client.tx, "connection", "close")
-    if !s.handed { gateway.http1.put_header(mut s.client.tx, "x-antseed-gateway-tag", s.tag) }
+    shared.http1.put_status(mut s.client.tx, status)
+    for h in s.res.headers { if !gateway.shape.is_hop_by_hop(h.name) && h.name != "content-length" { shared.http1.put_header(mut s.client.tx, h.name, h.value) } }
+    shared.http1.put_header(mut s.client.tx, "connection", "close")
+    if !s.handed { shared.http1.put_header(mut s.client.tx, "x-antseed-gateway-tag", s.tag) }
     let size = if len is .Some(_) { len } else if s.res.framing is .Sized { len: known } { Option.Some(known) } else { Option<u64>.None }
-    if size is .Some(n) { gateway.http1.put_header(mut s.client.tx, "content-length", "$n") }
+    if size is .Some(n) { shared.http1.put_header(mut s.client.tx, "content-length", "$n") }
     else if !(s.res.framing is .Empty) && s.req.minor == 1u8 {
-        gateway.http1.put_header(mut s.client.tx, "transfer-encoding", "chunked")
+        shared.http1.put_header(mut s.client.tx, "transfer-encoding", "chunked")
         s.chunked = s.req.method != "HEAD"
     }
-    gateway.http1.end_line(mut s.client.tx)
+    shared.http1.end_line(mut s.client.tx)
     s.head_sent = true
 }
 
@@ -365,7 +365,7 @@ fn Gateway.completed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
                 s.stage = if s.copy.is_on() { .Kept } else { .Gone }
                 return
             }
-            if s.chunked { gateway.http1.put_last_chunk(mut s.client.tx) }
+            if s.chunked { shared.http1.put_last_chunk(mut s.client.tx) }
             g.flush(mut s)
         }
     }
@@ -435,7 +435,7 @@ fn Gateway.left(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nativ
     }
     let waiting = s.stage == .Connect || s.stage == .List
     let streamed = s.stage == .Stream && s.route.kind == .Paid && s.res.status == 200u16
-        && std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type")).starts_with("text/event-stream")
+        && std.text.ascii_lower_str(shared.http1.value(s.res.headers, "content-type")).starts_with("text/event-stream")
     if waiting || s.stage == .Answer || (streamed && !s.over) {
         if !s.tag.is_empty() && !s.ended { say("gateway client closed before the buyer answered: key=${s.who.key.id}") }
         s.buyer_request = .None
@@ -454,7 +454,7 @@ fn Gateway.abandon(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Na
 }
 
 /// A client asks for an answer again: it gets everything from the start, and then the rest as it comes.
-fn Gateway.rejoin(mut g: Gateway, mut s: Session, move client: gateway.pipe.Pipe, minor: u8) needs { gateway.Os, sqlite.Native } {
+fn Gateway.rejoin(mut g: Gateway, mut s: Session, move client: shared.pipe.Pipe, minor: u8) needs { gateway.Os, sqlite.Native } {
     let old = std.mem.replace(mut s.client, move client)
     (move old).close(mut g.poll)
     s.away = false
@@ -478,7 +478,7 @@ fn Gateway.replay(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
         if !more {
             s.replaying = false
             if s.over {
-                if s.chunked { gateway.http1.put_last_chunk(mut s.client.tx) }
+                if s.chunked { shared.http1.put_last_chunk(mut s.client.tx) }
                 g.flush(mut s)
             }
             return

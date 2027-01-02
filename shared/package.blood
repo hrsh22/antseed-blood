@@ -1,0 +1,6 @@
+/// HTTP, JSON and routing rules shared by both programs.
+Package {
+    name: "shared"
+    version: "0.1.0"
+    caps: [.Net]
+}

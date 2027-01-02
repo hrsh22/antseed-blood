@@ -9,8 +9,8 @@ test "model names have the official keys" {
     for i in 0..rows.len() {
         let row = gateway.testkit.row(rows, i)
         let name = gateway.testkit.text_at(row, 0) ?? ""
-        tally.same("canonical `$name`", gateway.models.canonical_key(name), gateway.testkit.text_at(row, 1) ?? "")
-        tally.same("policy `$name`", gateway.models.policy_key(name), gateway.testkit.text_at(row, 2) ?? "")
+        tally.same("canonical `$name`", shared.models.canonical_key(name), gateway.testkit.text_at(row, 1) ?? "")
+        tally.same("policy `$name`", shared.models.policy_key(name), gateway.testkit.text_at(row, 2) ?? "")
     }
     assert tally.wrong == 0
 }
@@ -23,15 +23,15 @@ test "pinned sellers are split off as the official code does" {
         let row = gateway.testkit.row(rows, i)
         let name = gateway.testkit.text_at(row, 0) ?? ""
         let want = gateway.testkit.row(row, 1)
-        let (model, peer) = if gateway.models.pinned(name) is .Some(p) { (p.model, p.peer) } else { (name.clone(), "") }
+        let (model, peer) = if shared.models.pinned(name) is .Some(p) { (p.model, p.peer) } else { (name.clone(), "") }
         tally.same("model of `$name`", model, gateway.testkit.text(want, "model"))
         tally.same("seller of `$name`", peer, gateway.testkit.node(want, "peerId").as_str() ?? "")
     }
     assert tally.wrong == 0
 }
 
-priv fn saved_lists(root: std.json.DocNode) -> gateway.policy.Lists {
-    let saved = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
+priv fn saved_lists(root: std.json.DocNode) -> shared.policy.Lists {
+    let saved = shared.policy.Lists { ids: Vec.new(), members: Vec.new() }
     for name in ["fast", "cheap", "none"] {
         let list = gateway.testkit.node(gateway.testkit.node(root, "lists"), name)
         saved.ids.push(name.clone())
@@ -49,8 +49,8 @@ test "policies combine to the official result" {
     for i in 0..rows.len() {
         let row = gateway.testkit.row(rows, i)
         let levels = gateway.testkit.node(row, "levels")
-        let p = gateway.policy.Policy {}
-        for k in 0..levels.len() { p = p.narrow(gateway.policy.read(gateway.testkit.text_at(levels, k) ?? "", saved)?) }
+        let p = shared.policy.Policy {}
+        for k in 0..levels.len() { p = p.narrow(shared.policy.read(gateway.testkit.text_at(levels, k) ?? "", saved)?) }
         tally.same("policy $i", p.json(), gateway.testkit.text(row, "sent"))
         tally.same("header $i", p.header(), gateway.testkit.text(row, "header"))
         tally.check("matters $i", p.matters() == gateway.testkit.flag(row, "matters"))
@@ -67,12 +67,12 @@ test "policies combine to the official result" {
 }
 
 test "a policy that can't be read is refused" {
-    let saved = gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }
+    let saved = shared.policy.Lists { ids: Vec.new(), members: Vec.new() }
     for bad in [
         "", "[]", "1", "{\"allowedPeerIds\":null}", "{\"allowedPeerIds\":[1]}", "{\"maxInputUsdPerMillion\":\"0\"}", "{\"minTrustScore\":-1}",
         "{\"requireTee\":\"yes\"}", "{\"sort\":\"best\"}", "{\"modelRoutes\":{\"a\":{}}}", "{\"allowedPeerGroups\":{}}", "{\"allowedPeerGroups\":[1]}",
     ] {
-        let read: Result<gateway.policy.Policy, gateway.policy.Broken> = try gateway.policy.read(bad, saved)
+        let read: Result<shared.policy.Policy, shared.policy.Broken> = try shared.policy.read(bad, saved)
         if read is .Ok(_) { let _ = dbg("read $bad") }
         assert read is .Err(_)
     }

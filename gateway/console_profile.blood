@@ -23,7 +23,7 @@ fn write_limits(mut w: std.json.Writer, name: str, row: sqlite.Row, start: u64) 
 /// form, which retains list references that the execution policy expands.
 fn write_policy(mut w: std.json.Writer, name: str, policy: Option<str>) -> bool {
     let .Some(raw) = policy else { w.field_null(name); return true }
-    let _ = gateway.policy.read(raw, gateway.policy.Lists { ids: Vec.new(), members: Vec.new() }) ?? return false
+    let _ = shared.policy.read(raw, shared.policy.Lists { ids: Vec.new(), members: Vec.new() }) ?? return false
     w.key(name)
     w.raw(raw) ?? return false
     true

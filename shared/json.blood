@@ -2,7 +2,7 @@
 ///
 /// A request can be tens of megabytes, and a gateway only needs a few of its fields. As in JavaScript, the
 /// last of two fields with one name counts.
-namespace gateway.json
+namespace shared.json
 
 /// The fields of an object: each name, and where its value is in the text.
 pub struct Fields { pub names: Vec<str>, priv from: Vec<u64>, priv to: Vec<u64> }

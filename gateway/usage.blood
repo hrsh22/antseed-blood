@@ -113,9 +113,9 @@ pub fn Reader.finish(mut r: Reader) -> Option<Tokens> {
 /// A count as JavaScript's `Number` would read it, rounded down. Anything odd is 0.
 priv fn count(raw: Option<[u8]>) -> u64 {
     let .Some(value) = raw else { return 0 }
-    let n = if gateway.json.text(value) is .Some(text) { std.num.parse_f64(gateway.models.trim(text)) ?? 0.0 }
-        else if gateway.json.is_true(value) { 1.0 }
-        else { gateway.json.number(value) ?? 0.0 }
+    let n = if shared.json.text(value) is .Some(text) { std.num.parse_f64(shared.models.trim(text)) ?? 0.0 }
+        else if shared.json.is_true(value) { 1.0 }
+        else { shared.json.number(value) ?? 0.0 }
     if n >= 1.0 && n < 9.0e15 { n.to_u64() } else { 0 }
 }
 
@@ -146,7 +146,7 @@ priv fn may_report(src: [u8], event: bool) -> bool {
 /// Reads the usage of a body or an event: its own, or the one of the response or message inside it.
 priv fn tokens_of(src: [u8], event: bool = false) -> Option<Tokens> {
     if !may_report(src, event) { return .None }
-    let .Some(root) = gateway.json.fields(src) else { return .None }
+    let .Some(root) = shared.json.fields(src) else { return .None }
     let own = root.span("usage")
     let response = inner_usage(root, src, "response")
     let message = inner_usage(root, src, "message")
@@ -164,27 +164,27 @@ priv fn is_object_at(src: [u8], span: Option<(u64, u64)>) -> bool { if span is .
 priv fn is_composite_at(src: [u8], span: Option<(u64, u64)>) -> bool { if span is .Some((from, _)) { src[from] == '{' || src[from] == '[' } else { false } }
 
 /// Where the usage inside the field `name` is.
-priv fn inner_usage(root: gateway.json.Fields, src: [u8], name: str) -> Option<(u64, u64)> {
+priv fn inner_usage(root: shared.json.Fields, src: [u8], name: str) -> Option<(u64, u64)> {
     let .Some((start, end)) = root.span(name) else { return .None }
-    let .Some(parts) = gateway.json.fields(src[start..end]) else { return .None }
+    let .Some(parts) = shared.json.fields(src[start..end]) else { return .None }
     if parts.span("usage") is .Some((from, to)) { .Some((start + from, start + to)) } else { .None }
 }
 
-priv fn first(f: gateway.json.Fields, src: [u8], names: [str]) -> Option<[u8]> from { src } {
+priv fn first(f: shared.json.Fields, src: [u8], names: [str]) -> Option<[u8]> from { src } {
     for name in names { if f.given(src, name) is .Some(raw) { return .Some(raw) } }
     .None
 }
 
 /// The `cached_tokens` of a details object, and whether it has one at all.
-priv fn details(f: gateway.json.Fields, src: [u8], name: str) -> (bool, Option<u64>) {
+priv fn details(f: shared.json.Fields, src: [u8], name: str) -> (bool, Option<u64>) {
     let .Some(raw) = f.get(src, name) else { return (false, .None) }
-    let .Some(inner) = gateway.json.fields(raw) else { return (false, .None) }
+    let .Some(inner) = shared.json.fields(raw) else { return (false, .None) }
     let .Some(value) = inner.get(raw, "cached_tokens") else { return (false, .None) }
-    (true, if gateway.json.is_null(value) { .None } else { .Some(count(.Some(value))) })
+    (true, if shared.json.is_null(value) { .None } else { .Some(count(.Some(value))) })
 }
 
 priv fn read(src: [u8]) -> Tokens {
-    let .Some(f) = gateway.json.fields(src) else { return Tokens {} }
+    let .Some(f) = shared.json.fields(src) else { return Tokens {} }
     let base = count(first(f, src, ["prompt_tokens", "input_tokens"]))
     let output = count(first(f, src, ["completion_tokens", "output_tokens"]))
     let (prompt_has, prompt_cached) = details(f, src, "prompt_tokens_details")

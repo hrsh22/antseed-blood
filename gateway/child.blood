@@ -20,7 +20,7 @@ priv fn environment(changes: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
 priv fn node_options() -> str needs { std.sys.Env } {
     let given = std.sys.Env.var("NODE_OPTIONS") ?? ""
     if given.contains("semi-space") || given.contains("semi_space") { return given }
-    gateway.models.trim("$given --max-semi-space-size=2")
+    shared.models.trim("$given --max-semi-space-size=2")
 }
 
 priv fn globals(c: gateway.config.Config) -> Vec<str> {

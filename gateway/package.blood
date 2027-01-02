@@ -10,6 +10,7 @@ Package {
     // Only for what the standard library's sockets don't offer: a client's address and sending at once.
     ffi: Ffi {}
     deps: [
+        Dep { name: "shared", caps: [.Net] },
         Dep { name: "sqlite", allow_ffi: true, caps: [] },
     ]
 }
