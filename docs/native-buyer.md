@@ -1,52 +1,168 @@
-# Native buyer design
+# Native buyer
 
-The optional build still runs Node. The next experiment is a Blood process that can serve
-a known free seller without keeping a second full buyer resident. This is a proposal.
-The gateway continues to start Antseed by default.
+The Blood buyer can serve explicitly selected free sellers without keeping a Node buyer
+running. It uses a temporary identity and cannot authorize payments. The default gateway
+command still starts Antseed's own account buyer.
 
-## First runnable slice
+## Choose a mode
 
-1. Use an explicit local test configuration with one fixed seller and model. Start the
-   native buyer through the gateway's existing child lifecycle. Match the health and model
-   responses the gateway consumes, then implement one streaming chat request.
-2. Reuse the request readers under `buyer/` with a native output sink. The current Node-API
-   sink borrows bytes for one synchronous call. A native writer must own the request and
-   any pending output across socket writes. Discard field positions on body replacement.
-3. Adapt the free-only `antseed ask` path to a long-lived connection. Keep socket I/O outside
-   `antseed.link`. Drive `feed`, `next` and `tick` from readiness events. Preserve per-request
-   IDs through cancellation, late frames and reconnects. Release a request once, on its
-   terminal event or disconnect. A blocked downstream must leave other clients runnable.
-4. Use a throwaway test identity and the loopback fixture from `tools/seller.mjs`. Refuse
-   any request for authorization, a paid route or a change of seller. Stop on failed
-   verification. Never attempt another dispatch after an ambiguous send.
+| Gateway options | How requests are handled |
+| --- | --- |
+| No buyer flags | Antseed handles the buyer role, including accounts. |
+| `--native-buyer FILE` | The gateway starts Blood for free inference and model listings. No account buyer runs. |
+| `--native-buyer FILE --with-account-buyer PORT` | Blood handles free-only policies and zero-spend keys. Antseed handles other keys and account operations on the separate port. Both processes stay resident. |
 
-## Keep the financial boundary in Antseed
+A failure on the native path never triggers a retry through the account buyer. Only a
+connection that failed **before dispatch** may be replaced by another eligible free peer.
+A provider rate limit is returned to the client with its retry header when present.
 
-For a normal account, Antseed retains credentials, peer discovery, final seller choice,
-price checks, session authorization, encrypted transport, usage verification, receipts,
-settlement and retries. The free-only experiment cannot make these decisions. Keep the
-existing buyer for account traffic until Antseed exposes a supported delegation interface.
+## Try the isolated test
 
-A future local interface could take the unmodified request and return an opaque request
-handle, ordered response frames and one terminal result. Restrict the channel to the
-supervising account. Bind each handle to its connection, propagate cancellation once and
-reject stale handles after reconnect. Antseed must retain the original billable bytes.
-Blood may translate the response for the client after that boundary. Private keys and
-payment authorizations never cross it. If the helper exits during dispatch, surface the
-interruption. Replaying a possibly accepted prompt could generate a second charge.
+Use Blood 0.0.30, Node 24 and a built Antseed 0.1.294 checkout as described in the
+[project test instructions](../README.md#tests). From the repository root, run
 
-## Decide from measurements
+```sh
+mkdir -p build
+blood --frozen build antseed.main -o build/antseed
+blood --frozen build gateway.main -o build/gateway
+node --no-warnings tools/native-buyer.mjs ../antseed-upstream
+BLOOD_NATIVE_BUYER=build/antseed node --no-warnings tools/whole.mjs ../antseed-upstream
+```
 
-Use the same fake model, content, concurrency and machine for all runs. Compare the
-official buyer, the optional Node build and the free-only process. Record cold startup,
-idle and peak resident memory for the **whole process tree**, CPU per completed turn,
-first-byte and last-byte latency, and bytes copied per request. Include any helper and
-report free and account modes separately. A smaller gateway alone proves little about
-total memory.
+These programs use temporary homes, isolated sellers, random loopback ports and a fake model.
+The second test also exercises the gateway's API keys, spending limits, reports and crash
+recovery. To exercise the account boundary against the same local fixture, run
 
-Before enabling a route, compare headers, response bytes, logs, cancellation and terminal
-outcomes against Antseed. Exercise fragmented packets, mixed control frames, seller
-disconnects, slow readers, shutdown and restart with concurrent requests. The existing
-`tools/buyer.mjs`, `tools/children.mjs` and `tools/whole.mjs` provide fixtures for these
-checks. Keep the existing launch path if a helper duplicates the resident Node buyer or
-if the extra process adds latency without a measured resource benefit.
+```sh
+BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 \
+  node --no-warnings tools/whole.mjs ../antseed-upstream
+```
+
+The test stops the two buyers independently. A free-only request must fail while Blood is
+unavailable, even if the account buyer can serve the same model. No test authorizes a payment.
+
+## Configure a seller
+
+Add `nativeSellers` under the existing `buyer` object in a test gateway configuration. Replace
+the example address, peer id and model with the values printed by
+`node tools/seller.mjs ../antseed-upstream` in a separate terminal.
+
+```json
+{
+  "buyer": {
+    "nativeSellers": [
+      {
+        "address": "127.0.0.1:PORT",
+        "peerId": "<40 hexadecimal digits>",
+        "services": [
+          { "model": "echo-1", "protocol": "openai-chat-completions" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Each fixed address is an explicit operator choice. A model listing describes configured
+offers and does not prove a seller is online. The encrypted handshake authenticates the
+specified peer before any prompt leaves the buyer. The buyer rejects a request for payment
+even if the configuration describes that route as free.
+
+With a test data directory that already contains an Antseed gateway key, start the gateway
+using available local ports. Here the public client uses port 18379 and the buyer binds
+only to loopback on 18378.
+
+```sh
+./build/gateway --native-buyer ./build/antseed --config "$CONFIG" \
+  --data-dir "$DATA" --port 18379 --buyer-port 18378
+```
+
+Only add `--with-account-buyer 18380` to enable the separate Antseed account route.
+Ordinary keys in this mode can spend according to their Antseed settings. Use a zero-spend
+key or a free-only routing policy to select Blood. The native process does not implement
+named wallet identities, account balances, settlement, top-ups or video jobs.
+
+The gateway authenticates loopback calls with its existing control secret. A standalone
+`./build/antseed buyer start --config "$CONFIG" --data-dir "$DATA" --port 18378`
+requires that secret in `$DATA/gateway/buyer-control.secret` or
+`ANTSEED_GATEWAY_CONTROL_SECRET`. The gateway passes the native child a restricted
+environment. The child still reads the specified configuration and data directory.
+
+## Optional signed discovery
+
+Use `"address": "discover"` in place of an address while retaining the peer id and
+service list. Supply `network.bootstrapNodes` as an array of `host:port` strings.
+For isolated tests, `network.allowPrivateIPs: true` requires loopback bootstrap hosts
+and permits only loopback metadata lookups. Build the helper with
+
+```sh
+node tools/build-discovery.mjs ../antseed-upstream
+BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs \
+  node --no-warnings tools/whole.mjs ../antseed-upstream
+```
+
+Pass `--native-discovery ./build/resolve-peers.mjs` to the gateway. The helper uses the
+pinned Antseed SDK to look up the configured ids and check signed, fresh metadata. It
+receives only the bootstrap settings and peer ids. The native buyer intersects verified
+zero-price offers with configured models and protocols. Unknown prices, conflicting
+paid terms, alternate billing models and failing services are excluded. The helper exits
+before the listener opens. Keep its Node executable, checkout and project files in place.
+
+This is a startup lookup. Restart the buyer to resolve a moved peer or apply changed
+offers. Continuous network discovery and account-wide selection remain in Antseed.
+
+## Protocol and failure handling
+
+- Same-protocol inference preserves the request and response payloads, including tools
+  and media. Peer prefixes and service aliases are normalized before dispatch. Gateway
+  credentials, cookies and routing headers are excluded from seller requests.
+- Supported text protocols are `openai-chat-completions`, `anthropic-messages` and
+  `openai-responses`. The buyer prefers a matching protocol at the same policy rank.
+  Text requests, JSON replies and fragmented streams can be translated in all six
+  directions. Complex cross-protocol tool, reasoning, refusal and mixed-content replies
+  still require a matching seller or the account buyer. Unsupported translations fail or
+  end an in-progress stream without a successful terminal event.
+- `openai-images` supports generations and multipart edits. `openai-audio-speech`
+  supports binary speech responses. Use a matching protocol for these requests.
+- Routing applies model restrictions, peer allowlists, blocklists, pins and strict routes.
+  A static peer id cannot establish trust, third-party verification or TEE attestation.
+  A requirement without proof excludes the peer. The free-only capability probe and its
+  request use one authenticated socket.
+- Each peer has one multiplexed encrypted link. Uploads advance with socket readiness.
+  A blocked downstream can pause reads for other streams on the same seller connection.
+  Other connections remain runnable. Cancellation targets a request id. A second stop
+  signal interrupts draining.
+- Authenticated `/_antseed/status` reports connected peers, links opened, active requests,
+  completions, cancellations and failures. `/_antseed/route-preview?model=NAME` lists
+  configured candidates under the supplied policy. Neither endpoint reports a balance.
+
+## Measurements
+
+On an Apple M4, three runs per mode used the same Blood gateway, loopback seller and
+100 KB chat, with 31 timed samples per run after warm-up. The table reports medians of
+run-level measurements. Resident memory was sampled after a burst of 60 requests.
+The test client and seller were excluded. No account helper was resident at sampling.
+
+| Local free workload | Antseed buyer | Native buyer |
+| --- | ---: | ---: |
+| Buyer RSS | 169 MiB | 5 MiB |
+| Gateway plus buyer RSS | 177 MiB | 13 MiB |
+| Token preflight plus chat, p50 | 7.025 ms | 2.773 ms |
+| Token preflight plus chat, p95 | 8.117 ms | 3.642 ms |
+
+The difference was 164 MiB for this free workload. The samples do not measure peak
+allocations. Running both buyers preserves the cost of Antseed's account process.
+The fixture measures local protocol work and excludes remote inference time.
+
+```sh
+FREE_BENCH=1 COUNT_BENCH=1 node --no-warnings tools/whole.mjs ../antseed-upstream
+BLOOD_NATIVE_BUYER=build/antseed COUNT_BENCH=1 node --no-warnings tools/whole.mjs ../antseed-upstream
+UPLOAD_BENCH=1 node --no-warnings tools/native-buyer.mjs ../antseed-upstream
+blood --frozen bench --hw antseed/framing_bench.blood
+```
+
+The last benchmark isolates construction of the plaintext envelope before encryption.
+For a 100,000-byte body, the median of three runs was 6,463 cycles for direct framing,
+17,231 for separate buffers and 6,411 for one plain copy. Direct framing took 1.466 µs,
+about 68 GB/s of payload on this in-memory benchmark. Socket, encryption and seller costs
+are separate.

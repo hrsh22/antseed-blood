@@ -9,7 +9,8 @@ The official TypeScript is the protocol. Where its written spec disagrees, the c
 the payment contract's signing version is `1`, not the `7` in the spec. This repo follows Antseed
 0.1.294 (commit `d85f9a167`). Each module names the official file it matches.
 
-The goal is the gateway. Antseed's buyer, sellers, contracts and console stay Antseed's own and unchanged.
+The gateway and the optional buyer for free sellers are in Blood. Antseed owns account traffic,
+payments, contracts, sellers and the console UI.
 Don't add payment, wallet or seller-finding code unless an issue asks for it.
 
 ## Before you say it works
@@ -50,7 +51,7 @@ If the gateway differs on purpose, list it under `onPurpose` in `compare.mjs` an
 | `gateway/main`, `config`, `os` | The command line, settings, and which parts of the system are used |
 | `gateway/server`, `intake`, `reply` | The loop, requests on their way in, and answers on their way out |
 | `shared/pipe`, `shared/http1`, `gateway/call` | Connections that never wait, HTTP/1.1, and small questions to the buyer |
-| `shared/policy`, `shared/models`, `shared/json`, `gateway/limits`, `budget`, `shape`, `usage` | Rules, caps and what requests look like, mostly without I/O |
+| `shared/policy`, `shared/models`, `shared/json`, `gateway/limits`, `budget`, `shape`, `shared/usage`, `shared/form` | Rules, caps and what requests look like, mostly without I/O |
 | `gateway/keep` | Answers kept for a client that loses its connection and asks again |
 | `gateway/store`, `feed` | The database, and payments the buyer reports |
 | `gateway/child` | Starting and stopping the buyer and Antseed's own gateway |
@@ -60,4 +61,6 @@ If the gateway differs on purpose, list it under `onPurpose` in `compare.mjs` an
 | `antseed/frame`, `httpmsg`, `wire`, `payment` | Message formats |
 | `antseed/handshake`, `secure`, `link` | The encrypted connection, without I/O |
 | `antseed/dial`, `main` | Sockets and the command line |
+| `antseed/proxy/` | Native buyer, configured peers, multiplexing and stream conversion |
+| `adapter/`, `buyer/` | Pure protocol adapters and Node-API buyer operations |
 | `tools/` | Official answers for the tests, and the tests that run official programs |

@@ -3,9 +3,10 @@ namespace antseed
 
 priv const USAGE: str = r#"antseed-blood: an unofficial Antseed buyer
 
-  antseed buyer start --config FILE --data-dir DIR --port PORT
+  antseed buyer start --config FILE --data-dir DIR --port PORT [--native-discovery FILE]
 
     Serves explicitly configured free peers over authenticated loopback HTTP.
+    For peers with address "discover", pass the helper from tools/build-discovery.mjs.
 
   antseed ask --seller HOST:PORT --peer PEER_ID --model NAME [--json] TEXT
 

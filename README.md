@@ -1,11 +1,12 @@
 # antseed-blood
 
-An unofficial rewrite of the [Antseed](https://github.com/Antseed/antseed) gateway in
-[Blood](https://blood-lang.org), to make it use far less memory.
+An unofficial [Blood](https://blood-lang.org) implementation of the
+[Antseed](https://github.com/Antseed/antseed) gateway and a buyer for free sellers.
 
 The gateway is the program your apps talk to. It checks the key, applies your rules and spending caps,
-and writes the log. This one does that in about 5 MiB instead of about 250. Antseed's buyer still
-finds sellers and pays them. Antseed still owns the contracts, the console UI and sign-in.
+and writes the log. It starts Antseed's account buyer by default. The
+[native buyer](docs/native-buyer.md) can serve explicitly configured free sellers without
+a resident Node process. Antseed handles account payments, contracts, the console UI and sign-in.
 
 **Early and experimental.** Nobody has audited it. It isn't made or endorsed by the Antseed team, and
 Blood itself is pre-release. Keep a copy of `~/.antseed` before you try it on a gateway you rely on.
@@ -24,7 +25,7 @@ in both cases.
 | A short request, 20 at once, half / 99% | 3.1 / 6.8 ms | 5.6 / 11.1 ms |
 | Processor time per short request | 0.16 ms | 0.34 ms |
 
-The buyer is Antseed's own, but this gateway starts it with a Node setting that makes it keep less memory for
+For the default account path, the gateway starts Antseed's buyer with a Node setting that makes it keep less memory for
 itself (`--max-semi-space-size=2`). With a local seller, that took the real buyer from 229 to 161 MiB when
 idle, and from 341 to 215 MiB after 1,200 requests, without making it slower. To choose another size, put
 that option in `NODE_OPTIONS`.
@@ -107,7 +108,9 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 | Console usage reports and request history | This gateway for supported reads with a valid session or management token |
 | Console status, branding and update information | This gateway for supported polls, with Antseed handling registry checks and active updates |
 | Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
-| Finding sellers, choosing one, paying | Antseed's buyer, always |
+| Free inference with `--native-buyer` | Blood chooses among configured peers and serves requests over encrypted connections |
+| Optional discovery of pinned ids | Antseed's signed discovery SDK at startup |
+| Account routing, payment authorization and settlement | Antseed's own buyer |
 
 While Antseed's gateway runs, its memory counts too. The timer starts when its last request finishes.
 Only requests that reach the helper reset it. The next visit after shutdown can take a few extra seconds.
@@ -236,7 +239,14 @@ credentials.
 - Alerts about refused requests or missing credits aren't sent for requests it answers itself. Other alerts can come a little later.
 - Open video jobs and open chats don't see each other's reserved amounts, so together they can go slightly over a cap.
 
-## Optional buyer build
+## Native buyer
+
+For free sellers, build `antseed.main` and pass the executable to the gateway with
+`--native-buyer`. The [setup and test guide](docs/native-buyer.md) covers static addresses,
+signed discovery, limits of protocol translation, and how to run Antseed separately for account
+traffic. The standalone process cannot pay and never retries a free request on a paid route.
+
+## Optional Node buyer build
 
 The gateway still runs the official CLI by default. To try the native buyer operations, start with
 a built Antseed 0.1.294 checkout (see Tests below), Node 24 with its headers and a C compiler.
@@ -319,13 +329,14 @@ time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 wit
 
 The identity measurement starts with a parsed object for Antseed and the validated offsets
 from routing for the optional build. The SSE measurement starts with a complete JSON reply.
-These operations overlap and their savings cannot be added. For the proposed process split
-and how to measure its memory cost, see [Native buyer design](docs/native-buyer.md).
+These operations overlap and their savings cannot be added. See the
+[native buyer measurements](docs/native-buyer.md#measurements) for whole-process results.
 
 ## Tests
 
 ```sh
 blood test                                                    # no network needed
+blood bench --hw antseed/framing_bench.blood                 # direct framing versus a plain copy
 blood bench --hw gateway/relay_bench.blood                   # in-memory HTTP body forwarding
 node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway streams  # concurrent event delivery
 node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway prompts  # timed uploads with byte checks
@@ -394,9 +405,8 @@ against them. `tools/gateway-vectors.mjs` and `tools/vectors.mjs` make them agai
 
 ## Also here: asking a seller directly
 
-`antseed/` is an earlier experiment: a small program that asks one seller you name, over Antseed's
-encrypted connection. It can't pay, so it only works with sellers that serve for free. The gateway doesn't
-use it, and it's on hold.
+The native executable also has a one-shot command to ask a free seller directly. It uses
+the same encrypted link as the persistent buyer.
 
 ```sh
 blood build antseed.main -o build/antseed
