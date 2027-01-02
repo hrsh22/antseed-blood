@@ -408,6 +408,29 @@ static napi_value packet(napi_env env, napi_callback_info info) {
     return id;
 }
 
+static napi_value packets(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3], buffer, result;
+    bytes prefix, chunk;
+    uint32_t max, fields[32];
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 3 || !read_bytes(env, args[0], &prefix) || !read_bytes(env, args[1], &chunk)) return miss(env);
+    CHECK(napi_get_value_uint32(env, args[2], &max));
+    uint64_t n = antseed_packets(prefix.data, prefix.len, chunk.data, chunk.len, max, fields, 32);
+    if (!n) return miss(env);
+    if (--n == 0) {
+        CHECK(napi_create_uint32(env, 0, &result));
+        return result;
+    }
+    if (n > SIZE_MAX / sizeof(uint32_t)) return miss(env);
+    void *data;
+    CHECK(napi_create_arraybuffer(env, n * sizeof(uint32_t), &data, &buffer));
+    if (n <= 32) memcpy(data, fields, n * sizeof(uint32_t));
+    else if (antseed_packets(prefix.data, prefix.len, chunk.data, chunk.len, max, data, n) != n + 1) return miss(env);
+    CHECK(napi_create_typedarray(env, napi_uint32_array, n, buffer, 0, &result));
+    return result;
+}
+
 static napi_value incoming(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2], id, value;
@@ -558,7 +581,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

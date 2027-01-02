@@ -1,6 +1,5 @@
 /// packages/protocol/src/framing.ts and request-codec.ts. Fast path for
-/// complete HTTP replies only. The protocol decoder handles fragments,
-/// multiple frames and all non-HTTP message types.
+/// HTTP frames. Non-HTTP traffic stays with the original decoder.
 namespace buyer
 
 priv fn read_be(src: [u8], mut pos: u64, width: u64) -> u64 fails { UseJS } {
@@ -21,6 +20,45 @@ pub fn packet(src: [u8]) -> u64 {
     let id = read_be(src, mut pos, 4) ?? return 0
     let size = read_be(src, mut pos, 4) ?? return 0
     if size == src.len - pos { id + 1 } else { 0 }
+}
+
+// The pending prefix always belongs to the first frame. Reading through
+// both spans avoids joining them just to inspect a split nine-byte header.
+priv fn octet(prefix: [u8], chunk: [u8], i: u64) -> u64 {
+    (if i < prefix.len { prefix[i] } else { chunk[i - prefix.len] }).to_u64()
+}
+
+priv fn frame_word(prefix: [u8], chunk: [u8], i: u64) -> u32 {
+    ((octet(prefix, chunk, i) << 24) | (octet(prefix, chunk, i + 1) << 16) |
+        (octet(prefix, chunk, i + 2) << 8) | octet(prefix, chunk, i + 3)).to_u32()
+}
+
+// Return the number of descriptor words plus one. Count past the end of
+// scratch space to tell the caller how much storage a larger batch needs.
+// Include an incomplete final frame once its header has been validated.
+// Zero delegates the entire feed atomically, including any error/reset.
+@export("antseed_packets")
+pub fn packets(prefix: [u8], chunk: [u8], max: u32, mut fields: [u32]) -> u64 {
+    let total = prefix.len + chunk.len
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < total {
+        let tag = octet(prefix, chunk, at)
+        if tag < 32 || tag > 40 { return 0 }
+        if total - at < 9 { break }
+        let size = frame_word(prefix, chunk, at + 5)
+        if size > max { return 0 }
+        let end = at + 9 + size.to_u64()
+        if end <= prefix.len { return 0 }
+        if n + 2 <= fields.len {
+            fields[n] = frame_word(prefix, chunk, at + 1)
+            fields[n + 1] = size
+        }
+        n = n + 2
+        if end > total { break }
+        at = end
+    }
+    n + 1
 }
 
 priv fn wire_field(src: [u8], mut pos: u64) -> u64 fails { UseJS } {

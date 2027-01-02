@@ -242,12 +242,17 @@ function wire() {
   mux = replace(mux, 'decodeHttpResponse(frame.payload)', 'incomingResponse(frame.payload) ?? decodeHttpResponse(frame.payload)', 2);
   const framing = realpathSync(join(protocol, 'dist/framing.js'));
   const feed = 'feed(chunk) {';
-  const decoder = replace(read(framing), feed, `${feed}
+  let decoder = replace(read(framing), feed, `${feed}
+        if (this._http) return finishPacket(this, chunk);
         if (!this._buffer.length) {
             const packet = receivePacket(chunk, MAX_PAYLOAD_SIZE);
             if (packet) return packet;
-        }`);
-  writeFileSync(join(modules, 'blood-framing.js'), `import { receivePacket } from ${JSON.stringify(bridge)};\n${decoder}`);
+        }
+        const batch = receivePackets(this, chunk, MAX_PAYLOAD_SIZE);
+        if (batch) return batch;`);
+  decoder = replace(decoder, 'reset() {', 'reset() { this._http = undefined;');
+  decoder = replace(decoder, 'return this._buffer.length;', 'return this._http ? 9 + this._http.used : this._buffer.length;');
+  writeFileSync(join(modules, 'blood-framing.js'), `import { receivePacket, receivePackets, finishPacket } from ${JSON.stringify(bridge)};\n${decoder}`);
   const source = `import { httpFrame, incomingChunk, incomingResponse } from ${JSON.stringify(bridge)};
 import { MAX_PAYLOAD_SIZE } from '@antseed/protocol/messages';
 ${read(join(root, 'tools/buyer/mux.mjs'))}

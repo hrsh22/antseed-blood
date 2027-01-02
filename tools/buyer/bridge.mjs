@@ -274,6 +274,78 @@ export function receivePacket(src, max) {
   return [{ type: src[0], messageId, payload }];
 }
 
+// Keep incomplete headers in the protocol decoder's _buffer. Once Blood
+// validates all nine bytes, build the final payload in its own storage.
+// Grow only as bytes arrive, independent of an untrusted advertised size.
+function appendPayload(frame, chunk) {
+  const size = frame.used + chunk.length;
+  if (size > frame.payload.length) {
+    const next = new Uint8Array(Math.min(frame.size, Math.max(size, frame.payload.length * 2)));
+    next.set(frame.payload);
+    frame.payload = next;
+  }
+  frame.payload.set(chunk, frame.used);
+  frame.used = size;
+}
+
+export function finishPacket(decoder, chunk) {
+  const frame = decoder._http;
+  const remaining = frame.size - frame.used;
+  if (chunk.length < remaining) {
+    appendPayload(frame, chunk);
+    return [];
+  }
+  appendPayload(frame, chunk.length === remaining ? chunk : chunk.subarray(0, remaining));
+  decoder._http = undefined;
+  const message = { type: frame.type, messageId: frame.messageId, payload: frame.payload };
+  if (chunk.length === remaining) return [message];
+  const messages = decoder.feed(chunk.subarray(remaining));
+  messages.unshift(message);
+  return messages;
+}
+
+export function receivePackets(decoder, chunk, max) {
+  const prefix = decoder._buffer;
+  const spans = native.packets(prefix, chunk, max);
+  if (spans === null) return null;
+  if (spans === 0) {
+    if (chunk.length) {
+      const header = new Uint8Array(prefix.length + chunk.length);
+      header.set(prefix);
+      header.set(chunk, prefix.length);
+      decoder._buffer = header;
+    }
+    return [];
+  }
+  const messages = new Array(spans.length / 2);
+  let pos = -prefix.length;
+  for (let i = 0; i < spans.length; i += 2) {
+    const type = pos < 0 ? prefix[0] : chunk[pos];
+    const messageId = spans[i], size = spans[i + 1];
+    const start = pos + 9, end = start + size;
+    // A mixed batch may leave a partial HTTP payload in the stock decoder.
+    let payload;
+    if (start < 0) {
+      payload = new Uint8Array(Math.min(end, chunk.length) - start);
+      payload.set(prefix.subarray(9));
+      payload.set(chunk.subarray(0, end), -start);
+    } else {
+      payload = chunk.constructor === Uint8Array ? chunk.slice(start, end) : new Uint8Array(chunk.subarray(start, end));
+    }
+    if (end > chunk.length) {
+      decoder._http = { type, messageId, size, used: payload.length, payload };
+      messages.length--;
+      pos = chunk.length;
+      break;
+    }
+    messages[i / 2] = { type, messageId, payload };
+    pos = end;
+  }
+  if (pos < chunk.length) decoder._buffer = new Uint8Array(chunk.subarray(pos));
+  else if (prefix.length) decoder._buffer = new Uint8Array(0);
+  return messages;
+}
+
 // The mux exclusively owns this payload. Hand its body view to the
 // recipient without retaining unrelated packets or the socket's buffer.
 export function incomingChunk(src) {
