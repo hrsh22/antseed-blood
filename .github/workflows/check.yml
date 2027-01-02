@@ -105,7 +105,9 @@ jobs:
           BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Keep account traffic separate from native free-only traffic
-        run: BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 node --no-warnings tools/whole.mjs antseed-upstream
+        run: |
+          BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 node --no-warnings tools/whole.mjs antseed-upstream
+          BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Test against the official seller
         run: node tools/live.mjs antseed-upstream --slow

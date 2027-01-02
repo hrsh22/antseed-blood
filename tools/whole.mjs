@@ -30,6 +30,7 @@ const upstream = resolve(upstreamArg);
 const nativeBuyer = process.env.BLOOD_NATIVE_BUYER && resolve(process.env.BLOOD_NATIVE_BUYER);
 const discovery = process.env.BLOOD_DISCOVERY && resolve(process.env.BLOOD_DISCOVERY);
 const dual = process.env.BLOOD_ACCOUNT_BUYER === '1';
+const mixed = discovery && dual;
 if (dual && !nativeBuyer) throw Error('BLOOD_ACCOUNT_BUYER requires the native buyer');
 const freeRun = !dual && (!!nativeBuyer || process.env.FREE_BENCH === '1');
 const cli = process.env.BLOOD_BUYER_CLI ? resolve(process.env.BLOOD_BUYER_CLI) : join(upstream, 'apps/cli/dist/cli/index.js');
@@ -62,7 +63,7 @@ const node = [...sandbox, process.execPath];
 
 mkdirSync(join(root, 'seller'));
 const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream,
-  ...(discovery ? ['openai-chat-completions', '--zero-price'] : [])],
+  ...(discovery ? ['openai-chat-completions', '--zero-price'] : []), ...(mixed ? ['--mixed-prices'] : [])],
   { env: { PATH: process.env.PATH, HOME: join(root, 'seller') }, stdio: ['ignore', 'pipe', 'ignore', ...(discovery ? ['ipc'] : [])] });
 children.push(seller);
 const { address, dhtPort, peerId, model } = await new Promise((done, fail) => {
@@ -75,8 +76,9 @@ mkdirSync(join(plugins, 'node_modules/@antseed'), { recursive: true });
 symlinkSync(join(upstream, 'plugins/router-local'), join(plugins, 'node_modules/@antseed/router-local'));
 writeFileSync(join(plugins, 'package.json'), '{"private":true,"dependencies":{"@antseed/router-local":"*"}}');
 const config = join(home, 'config.json');
+const services = [model, ...(mixed ? ['echo-priced'] : [])].map(model => ({ model, protocol: 'openai-chat-completions' }));
 writeFileSync(config, JSON.stringify({
-  ...(nativeBuyer && { buyer: { nativeSellers: [{ address: discovery ? 'discover' : address, peerId, services: [{ model, protocol: 'openai-chat-completions' }] }] } }),
+  ...(nativeBuyer && { buyer: { nativeSellers: [{ address: discovery ? 'discover' : address, peerId, services }] } }),
   network: { noOfficialBootstrap: true, bootstrapNodes: [`127.0.0.1:${dhtPort}`], bindHost: '127.0.0.1', natTraversal: false, allowPrivateIPs: true, dhtPort: 0, signalingPort: 0 },
   payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } },
 }));
@@ -205,6 +207,27 @@ if (zero) {
     const resp = await fetch('http://127.0.0.1:' + buyer + '/_antseed/status', { headers: { 'x-antseed-gateway-auth': secret } });
     const metrics = await resp.json();
     check('only the zero-spend chat reached Blood', metrics.completed === 1, metrics);
+    if (mixed) {
+      // Both ids are configured on the same authenticated peer. Only the SDK's
+      // signed service prices distinguish the free and priced models.
+      const priced = { ...chat('metered'), model: 'echo-priced' };
+      const { HttpMetadataResolver } = await import(pathToFileURL(join(upstream, 'packages/node/dist/discovery/index.js')).href);
+      const resolver = new HttpMetadataResolver({ allowPrivateAddresses: true });
+      const offer = await resolver.resolve({ host: '127.0.0.1', port: Number(address.split(':')[1]) });
+      const advertised = offer?.providers.find(p => p.services.includes(priced.model));
+      const rates = advertised?.servicePricing?.[priced.model];
+      check('same peer advertises free defaults and a specific nonzero price',
+        offer?.peerId === peerId && advertised?.defaultPricing.inputUsdPerMillion === 0 &&
+        rates?.inputUsdPerMillion === 1 && rates.outputUsdPerMillion === 2, rates);
+      const paid = await ask({ key: capped, body: priced });
+      check('account buyer serves the model advertised at a nonzero rate',
+        paid.status === 200 && JSON.parse(paid.answer).model === priced.model, paid);
+      const refused = await ask({ key: zero, body: priced });
+      check('zero-spend key cannot list or request the priced model',
+        !JSON.parse(visible.answer).data.some(m => m.id === priced.model) && refused.status === 404 && refused.answer.includes('model_not_found'), refused);
+      const current = await fetch('http://127.0.0.1:' + buyer + '/_antseed/status', { headers: { 'x-antseed-gateway-auth': secret } });
+      check('neither priced request reached the free seller connection', (await current.json()).completed === metrics.completed);
+    }
     const missing = await ask({ key: zero, body: { ...chat('never retry on the account buyer'), model: 'not-in-catalog' } });
     check('an absent free model fails on the native route', missing.status === 404 && missing.answer.includes('model_not_found'), missing);
   }

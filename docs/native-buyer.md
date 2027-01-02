@@ -39,7 +39,11 @@ BLOOD_NATIVE_BUYER=build/antseed BLOOD_ACCOUNT_BUYER=1 \
 ```
 
 The test stops the two buyers independently. A free-only request must fail while Blood is
-unavailable, even if the account buyer can serve the same model. No test authorizes a payment.
+unavailable, even if the account buyer can serve the same model. After building the discovery
+helper below, add `BLOOD_DISCOVERY=build/resolve-peers.mjs` to the same command to test
+a seller advertising both a free and a priced service. Only the account route can reach the
+priced service. The seller uses a fake model and collects no money. These tests cover routing
+and payment refusal, without authorizing a payment or exercising live settlement.
 
 ## Configure a seller
 

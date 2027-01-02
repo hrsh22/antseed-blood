@@ -26,6 +26,8 @@ const { AntseedNode, toPeerId } = await load('packages/node/dist/index.js');
 const { DHTNode } = await load('packages/node/dist/discovery/index.js');
 
 const MODEL = 'echo-1';
+const priced = process.argv.includes('--mixed-prices');
+const rates = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
 const chat = 'openai-chat-completions';
 const protocol = process.argv[3] ?? chat;
 const adapter = protocol === chat ? null : await load('apps/cli/dist/proxy/service-api-adapter.js');
@@ -37,10 +39,10 @@ const encode = (text) => new TextEncoder().encode(text);
 let releaseStream;
 const provider = {
   name: 'openai',
-  services: [MODEL, ...Object.keys(media)],
-  serviceApiProtocols: { [MODEL]: [protocol], ...media },
-  pricing: { defaults: process.argv.includes('--zero-price') ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } :
-    { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  services: [MODEL, ...Object.keys(media), ...(priced ? ['echo-priced'] : [])],
+  serviceApiProtocols: { [MODEL]: [protocol], ...media, ...(priced && { 'echo-priced': [protocol] }) },
+  pricing: { defaults: process.argv.includes('--zero-price') ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : rates,
+    ...(priced && { services: { 'echo-priced': rates } }) },
   maxConcurrency: 50,
   getCapacity: () => ({ current: 0, max: 50 }),
   reply(req) {
@@ -49,7 +51,7 @@ const provider = {
     const said = body.messages.at(-1).content;
     // A long question is answered with its size, so an upload test can check every byte arrived.
     const pause = Number(/^wait (\d+)$/.exec(said)?.[1] ?? 0) * 1000;
-    return { pause, stream: body.stream === true, words: said.length > 1000 ? [`${said.length} characters`] : `You said: ${said}`.split(/(?<= )/) };
+    return { pause, model: body.model ?? MODEL, stream: body.stream === true, words: said.length > 1000 ? [`${said.length} characters`] : `You said: ${said}`.split(/(?<= )/) };
   },
   async handleRequest(req) {
     if (mediaRequest(req)) {
@@ -62,7 +64,7 @@ const provider = {
       return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': audio ? 'audio/wav' : 'application/octet-stream' },
         body: audio ? Uint8Array.from([0, 128, 240, 255, 13, 10]) : req.body };
     }
-    const { words, stream } = this.reply(req);
+    const { words, stream, model } = this.reply(req);
     if (words.join('') === 'You said: [rate limited]') {
       return { requestId: req.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '37' },
         body: encode(JSON.stringify({ error: { type: 'rate_limit_error', message: 'slow down' } })) };
@@ -71,7 +73,7 @@ const provider = {
       return { requestId: req.requestId, statusCode: 402, headers: {}, body: encode('untrusted invoice') };
     }
     const answer = {
-      id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: MODEL,
+      id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model,
       choices: [{ index: 0, message: { role: 'assistant', content: words.join('') }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length },
     };
@@ -81,7 +83,7 @@ const provider = {
   },
   async handleRequestStream(req, callbacks) {
     if (mediaRequest(req)) return this.handleRequest(req);
-    const { pause, stream, words } = this.reply(req);
+    const { pause, stream, words, model } = this.reply(req);
     if (!stream) return this.handleRequest(req);
     const headers = { 'content-type': 'text/event-stream' };
     // The provider marks a streamed answer, as the official ones do. Without it a buyer stops at the start.
@@ -95,7 +97,7 @@ const provider = {
       await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       return result;
     }
-    const base = { id: 'chatcmpl-echo', object: 'chat.completion.chunk', created: 1, model: MODEL };
+    const base = { id: 'chatcmpl-echo', object: 'chat.completion.chunk', created: 1, model };
     const lines = [
       ...words.map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
       { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },
