@@ -1,0 +1,166 @@
+/// Match the pinned Antseed adapter's explicit reasoning preference.
+/// Only synthetic history tags are issued. Never relay provider signatures,
+/// redacted blocks, opaque Responses state or encrypted chat deltas.
+namespace antseed.proxy
+
+struct Reasoning {
+    enabled: bool = false,
+    model: str = "",
+    encrypted: bool = false,
+    held: str = "",
+    block: Option<u64> = .None,
+    new_block: bool = false,
+    open: bool = false,
+    item_id: str = "",
+    value: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn Adapter.signature(a: Adapter) -> str {
+    std.json.encode("antseed.reasoning.v1:${a.thought.model}#${a.reply.id}")
+}
+
+fn Adapter.thought_item(a: Adapter, empty: bool) -> str {
+    let id = std.json.encode("rs_${a.reply.id}_0")
+    let model = std.json.encode("antseed.reasoning.v1:${a.thought.model}")
+    let content = if empty { "[]" } else {
+        let text = std.json.encode(a.thought.value.to_str() ?? "")
+        "[{\"type\":\"reasoning_text\",\"text\":${text}}]"
+    }
+    "{\"type\":\"reasoning\",\"id\":${id},\"summary\":[],\"content\":${content},\"encrypted_content\":${model}}"
+}
+
+priv fn Adapter.reason_event(mut a: Adapter, mut out: std.bytes.Bytes, kind: str, fields: str) {
+    let seq = a.reply.sequence
+    a.reply.sequence = seq + 1
+    wire_event(mut out, kind, "\"sequence_number\":${seq},\"output_index\":0,${fields}")
+}
+
+priv fn Adapter.reason_part(mut a: Adapter, mut out: std.bytes.Bytes, kind: str, fields: str) {
+    a.reason_event(mut out, kind, "\"item_id\":${a.thought.item_id},\"content_index\":0,${fields}")
+}
+
+fn Adapter.think(mut a: Adapter, value: str, mut out: std.bytes.Bytes) -> bool {
+    if !a.thought.enabled || value.is_empty() || a.started || !a.tools.is_empty() || a.stopped { return true }
+    if !a.reply.preceding && std.text.trim(value).is_empty() { return true }
+    if a.reply.id.is_empty() { return false }
+    let target = a.reply.target
+    if !a.reply.preceding {
+        if a.stream {
+            let usage = a.usage(true)
+            let seq = a.reply.text_boundary(false, [], usage.view_of(), mut out)
+            a.reply.sequence = seq
+            if target == 1u32 {
+                wire_event(mut out, "content_block_start", "\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}")
+            } else if target == 2u32 {
+                a.thought.item_id = std.json.encode("rs_${a.reply.id}_0")
+                let item = a.thought_item(true)
+                a.reason_event(mut out, "response.output_item.added", "\"item\":${item}")
+                a.reason_part(mut out, "response.content_part.added", "\"part\":{\"type\":\"reasoning_text\",\"text\":\"\"}")
+            }
+        }
+        a.reply.preceding = true
+        a.thought.open = true
+    }
+    if a.thought.new_block {
+        a.thought.new_block = false
+        let fragment = "\n${value}"
+        a.reason_delta(std.bytes.of_str(fragment).view_of(), false, mut out)
+    } else {
+        a.reason_delta(std.bytes.of_str(value).view_of(), false, mut out)
+    }
+    true
+}
+
+@inline(always)
+priv fn Adapter.reason_delta(mut a: Adapter, fragment: [u8], quoted: bool, mut out: std.bytes.Bytes) {
+    let target = a.reply.target
+    // Chat and Messages streams do not repeat their reasoning at the end.
+    if !a.stream || target == 2u32 {
+        if quoted { a.thought.value.push_bytes(fragment[1..fragment.len-1]) }
+        else { a.thought.value.push_bytes(fragment) }
+    }
+    if !a.stream { return }
+    if target == 0u32 {
+        adapter.chat_prefix(mut out, std.bytes.of_str(a.reply.id).view_of(), std.bytes.of_str(a.reply.model).view_of(), a.reply.created)
+        out.push_str("\"reasoning_content\":")
+        std.json.push_str_bytes(mut out, fragment)
+        out.push_str("},\"finish_reason\":null}]}\n\n")
+    } else if target == 1u32 {
+        out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+        if quoted { out.push_bytes(fragment) } else { std.json.push_str_bytes(mut out, fragment) }
+        out.push_str("}}\n\n")
+    } else {
+        out.push_str("event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"sequence_number\":")
+        out.push_u64(a.reply.sequence)
+        a.reply.sequence = a.reply.sequence + 1
+        out.push_str(",\"output_index\":0,\"item_id\":")
+        out.push_str(a.thought.item_id)
+        out.push_str(",\"content_index\":0,\"delta\":")
+        if quoted { out.push_bytes(fragment) } else { std.json.push_str_bytes(mut out, fragment) }
+        out.push_str("}\n\n")
+    }
+}
+
+// The encryption marker may cross arbitrarily many chat chunks. Retain
+// exactly its undecided prefix and release the rest on the same event.
+fn Adapter.chat_thought(mut a: Adapter, obj: shared.json.Fields, raw: [u8], streaming: bool, mut out: std.bytes.Bytes) -> bool {
+    if !a.thought.enabled || a.thought.encrypted || a.started || !a.tools.is_empty() { return true }
+    if obj.get(raw, "reasoning_encrypted") is .Some(flag) && std.bytes.eq(flag, "true") {
+        a.thought.encrypted = true
+        a.thought.held = ""
+        return true
+    }
+    let primary = obj.get(raw, "reasoning_content") ?? raw[0..0]
+    let field = if primary.len > 2 && primary[0] == '"' { primary }
+        else { obj.get(raw, "reasoning") ?? return true }
+    if field.len <= 2 || field[0] != '"' { return true }
+    // SSE framing has validated UTF-8 and JSON. Borrow ordinary token
+    // bytes directly. Escapes and possible marker fragments need decoding.
+    if streaming && a.thought.open && a.thought.held.is_empty() && !a.stopped {
+        let src = field[1..field.len-1]
+        if std.bytes.find_byte2(src, 0, src.len, '\\', '_') == src.len {
+            a.reason_delta(field, true, mut out)
+            return true
+        }
+    }
+    let text = shared.json.text(field) ?? return false
+    if text.is_empty() { return true }
+    if !a.thought.held.is_empty() { text = "${a.thought.held}${text}"; a.thought.held = "" }
+    let marker = "__ENCRYPTED_REASONING__"
+    let at = text.find(marker) ?? text.len
+    if at < text.len {
+        a.thought.encrypted = true
+        return !streaming || at == 0 || a.think(text[0..at], mut out)
+    }
+    if streaming {
+        let i = if text.len >= marker.len { text.len - marker.len + 1 } else { 0u64 }
+        while i < text.len {
+            if text.byte(i) == '_' && marker.starts_with(text[i..text.len]) {
+                a.thought.held = text[i..text.len].clone()
+                return a.think(text[0..i], mut out)
+            }
+            i = i + 1
+        }
+    }
+    a.think(text, mut out)
+}
+
+fn Adapter.close_thought(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
+    if !a.thought.held.is_empty() {
+        let last = std.mem.replace(mut a.thought.held, "")
+        if !a.think(last, mut out) { return false }
+    }
+    if !a.thought.open { return true }
+    a.thought.open = false
+    if a.stream && a.reply.target == 1u32 {
+        wire_event(mut out, "content_block_delta", "\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":${a.signature()}}")
+        wire_event(mut out, "content_block_stop", "\"index\":0")
+    } else if a.stream && a.reply.target == 2u32 {
+        let text = std.json.encode(a.thought.value.to_str() ?? return false)
+        a.reason_part(mut out, "response.reasoning_text.done", "\"text\":${text}")
+        a.reason_part(mut out, "response.content_part.done", "\"part\":{\"type\":\"reasoning_text\",\"text\":${text}}")
+        let item = a.thought_item(false)
+        a.reason_event(mut out, "response.output_item.done", "\"item\":${item}")
+    }
+    true
+}

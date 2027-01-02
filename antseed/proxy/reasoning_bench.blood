@@ -1,0 +1,24 @@
+/// One reasoning token per delta, as emitted by Chat. Includes reading
+/// the field, checking for encryption, and writing the translated wire.
+namespace antseed.proxy
+
+priv fn tokens(mut b: std.perf.Bencher, target: u32) -> u64 {
+    let raw = std.bytes.of_str("{\"reasoning_content\":\"Next\"}")
+    let .Some(fields) = shared.json.fields(raw.view_of()) else { return 0 }
+    let written: u64 = 0
+    while b.step() {
+        let a = Adapter { source: 0u32, stream: true, thought: Reasoning { enabled: true, model: "m" } }
+        a.reply.target = target
+        a.identity("answer", "m")
+        let out = std.bytes.Bytes.new()
+        for _ in 0..256 {
+            if !a.chat_thought(fields, raw.view_of(), true, mut out) { return 0 }
+        }
+        if !a.close_thought(mut out) { return 0 }
+        written = written.wrapping_add(out.len())
+    }
+    written
+}
+
+pub fn bench_thinking(mut b: std.perf.Bencher) -> u64 { tokens(mut b, 1u32) }
+pub fn bench_reasoning(mut b: std.perf.Bencher) -> u64 { tokens(mut b, 2u32) }

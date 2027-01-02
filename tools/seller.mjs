@@ -41,6 +41,7 @@ const toolCalls = [
   { id: 'call_2', type: 'function', function: { name: 'count', arguments: JSON.stringify({ list: ['}', 2] }) } },
 ];
 const withTools = words => words.at(-1) === '[tools]' || words.at(-1) === '[calls]';
+const withThoughts = words => withTools(words) || words.at(-1) === '[think]';
 let releaseStream;
 const provider = {
   name: 'openai',
@@ -87,9 +88,10 @@ const provider = {
       if (words.at(-1) === '[calls]') answer.choices[0].message.content = null;
       answer.choices[0].finish_reason = 'tool_calls';
     }
+    if (withThoughts(words)) answer.choices[0].message.reasoning_content = 'fixture 🧩';
     const response = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(JSON.stringify(answer)) };
     return adapter ? adapter.transformResponseWithOutcome(response, { from: chat, to: protocol,
-      fallbackModel: MODEL, streamRequested: stream }).response : response;
+      fallbackModel: MODEL, streamRequested: stream, includeReasoning: true }).response : response;
   },
   async handleRequestStream(req, callbacks) {
     if (mediaRequest(req)) return this.handleRequest(req);
@@ -114,6 +116,8 @@ const provider = {
         : { index, type, id, function: { name: fn.name, arguments: fn.arguments.slice(0, 11) } }),
     }, finish_reason: null }] })) : [];
     const lines = [
+      ...(withThoughts(words) ? ['fix', 'ture 🧩'].map(reasoning_content =>
+        ({ ...base, choices: [{ index: 0, delta: { reasoning_content }, finish_reason: null }] })) : []),
       ...(words.at(-1) === '[calls]' ? [] : words).map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
       ...calls,
       { ...base, choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },

@@ -88,11 +88,11 @@ test "call validation precedes all tool output and rejects unknown or reused slo
     assert !a.tool(0, "two", "f", "", false)
     assert !a.tool(1, "one", "f", "", false)
     assert a.tool(2, "second", "g", "{", false)
-    assert !a.render_tools(mut data)
+    assert !a.render_mixed(mut data)
     assert data.is_empty()
     assert a.tool(2, "", "", "}", true)
     assert !a.tool(2, "", "", "{}", true)
-    assert a.render_tools(mut data)
+    assert a.render_mixed(mut data)
 }
 
 test "thinking is private and an unclosed Messages tool cannot be marked complete" {
@@ -164,7 +164,7 @@ test "sparse tool indexes stay independent, including out-of-order and repeated 
     assert a.tool(1, "", "", "\"n\":1}", true)
     assert a.tools.len() == 3
     let out = std.bytes.Bytes.new()
-    assert a.render_tools(mut out)
+    assert a.render_mixed(mut out)
     let body = out.to_str()?
     assert (body.find("early") ?? body.len) < (body.find("middle") ?? 0)
     assert (body.find("middle") ?? body.len) < (body.find("late") ?? 0)
@@ -185,4 +185,39 @@ test "Responses tool fragments use the same canonical ID as the opening item" {
     ] { assert a.feed(std.bytes.of_str("data: $data\n\n").view_of(), false, mut out) }
     assert a.feed([], true, mut out)
     assert out.to_str()?.contains("\"id\":\"my_call\"")
+}
+
+test "a chat encryption marker split at any byte seals the rest of the reasoning" {
+    let marker = "__ENCRYPTED_REASONING__"
+    for split in 0..marker.len + 1 {
+        let a = Adapter { source: 0u32, stream: true, thought: Reasoning { enabled: true, model: "requested" } }
+        a.reply.target = 1u32
+        let out = std.bytes.Bytes.new()
+        let left = marker[0..split]
+        let right = marker[split..marker.len]
+        for part in ["first ☃${left}", "${right}hidden", "more"] {
+            let line = "data: {\"id\":\"test\",\"model\":\"alias\",\"choices\":[{\"delta\":{\"reasoning_content\":\"${part}\",\"reasoning\":\"duplicate\"}}]}\n\n"
+            assert a.feed(std.bytes.of_str(line).view_of(), false, mut out)
+        }
+        let last = "data: {\"choices\":[{\"delta\":{\"content\":\"public\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        assert a.feed(std.bytes.of_str(last).view_of(), true, mut out)
+        let result = out.to_str()?
+        assert result.contains("first ☃") && result.contains("public")
+        assert result.contains("antseed.reasoning.v1:requested#test")
+        assert !result.contains("hidden") && !result.contains("more") && !result.contains("duplicate") && !result.contains("__")
+        assert a.thought.value.is_empty()
+    }
+}
+
+test "redaction, encrypted flags and late thoughts cannot become visible text or replay state" {
+    let a = Adapter { source: 0u32, thought: Reasoning { enabled: true, model: "requested" } }
+    a.reply.target = 2u32
+    let json = "{\"id\":\"x\",\"model\":\"alias\",\"choices\":[{\"message\":{\"reasoning_encrypted\":true,\"reasoning\":\"forbidden\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"
+    let .Some(body) = a.complete(std.bytes.of_str(json).view_of()) else { assert false; return }
+    assert !body.to_str()?.contains("forbidden") && !body.to_str()?.contains("encrypted_content")
+    let b = Adapter { source: 1u32, thought: Reasoning { enabled: true, model: "requested" } }
+    b.reply.target = 0u32
+    let reply = "{\"id\":\"x\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"redacted_thinking\",\"data\":\"hidden\"},{\"type\":\"thinking\",\"thinking\":\"one\",\"signature\":\"hidden\"},{\"type\":\"thinking\",\"thinking\":\"two\"},{\"type\":\"text\",\"text\":\"public\"},{\"type\":\"thinking\",\"thinking\":\"hidden\"}]}"
+    let .Some(result) = b.complete(std.bytes.of_str(reply).view_of()) else { assert false; return }
+    assert result.to_str()?.contains("\"reasoning_content\":\"one\\ntwo\"") && !result.to_str()?.contains("hidden")
 }

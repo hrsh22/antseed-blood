@@ -159,13 +159,16 @@ const { transformResponseWithOutcome } = await import(join(upstream, 'apps/cli/d
 const sellers = [peerId, messages.peerId, responses.peerId];
 for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols.entries()) {
   if (src === dst) continue;
-  for (const prompt of ['hello 🌏', '[tools]', '[calls]']) for (const stream of [false, true]) {
-    const tools = prompt.startsWith('[');
+  for (const [prompt, includeReasoning] of [['hello 🌏', false], ['[tools]', false], ['[calls]', false],
+    ['[think]', true], ['[tools]', true], ['[calls]', true]]) for (const stream of [false, true]) {
+    const tools = prompt === '[tools]' || prompt === '[calls]';
     const expected = prompt === '[calls]' ? '' : 'You said: ' + prompt;
     const body = dst === 2 ? { model, input: prompt, stream } : { ...chat(prompt, stream), max_tokens: 40 };
     body.temperature = 0.35;
     body.top_p = 0.9;
     body[dst === 1 ? 'stop_sequences' : 'stop'] = ['<end>'];
+    if (includeReasoning) Object.assign(body, [{ reasoning_effort: 'medium' }, { thinking: { type: 'enabled', budget_tokens: 12 } },
+      { include: ['reasoning.encrypted_content'] }][dst]);
     const response = await ask(body, { path: paths[dst], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
     assert.equal(response.status, 200, from + ' to ' + to + ': ' + response.text.slice(0, 200));
     assert.equal(response.headers['x-antseed-peer-id'], sellers[src]);
@@ -174,7 +177,7 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
       const source = await ask(src === 2 ? { model, input: prompt, stream } : chat(prompt, false),
         { path: paths[src], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
       const result = transformResponseWithOutcome({ requestId: 'fixture', statusCode: 200, headers: {},
-        body: Buffer.from(source.text) }, { from, to, fallbackModel: model });
+        body: Buffer.from(source.text) }, { from, to, fallbackModel: model, includeReasoning });
       const want = JSON.parse(Buffer.from(result.response.body));
       const got = JSON.parse(response.text);
       for (const key of ['created', 'created_at']) {
@@ -186,7 +189,17 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
       const events = response.text.split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
       const usage = dst === 0 ? events.at(-1).usage : dst === 1 ? events.find(e => e.type === 'message_delta').usage : events.at(-1).response.usage;
       assert.equal(usage.input_tokens ?? usage.prompt_tokens, 7);
-      assert.equal(usage.output_tokens ?? usage.completion_tokens, tools ? 3 : 4);
+      assert.equal(usage.output_tokens ?? usage.completion_tokens, prompt.startsWith('[') ? 3 : 4);
+      const thoughts = events.map(e => dst === 0 ? e.choices[0].delta.reasoning_content : dst === 1
+        ? e.delta?.thinking : e.type === 'response.reasoning_text.delta' ? e.delta : '').join('');
+      const visible = includeReasoning && src !== 2;
+      assert.equal(thoughts, visible ? 'fixture 🧩' : '');
+      if (!visible) assert.doesNotMatch(response.text, /fixture|antseed\.reasoning/);
+      if (dst === 1 && visible) {
+        const blocks = events.filter(e => e.type === 'content_block_start');
+        assert.deepEqual(blocks.map(e => e.index), blocks.map((_, i) => i));
+        assert.equal(events.find(e => e.delta?.signature).delta.signature, 'antseed.reasoning.v1:' + model + '#chatcmpl-echo');
+      }
       const delta = e => dst === 0 ? e.choices[0].delta.content : dst === 1 ? e.delta?.text : e.type === 'response.output_text.delta' ? e.delta : '';
       if (tools) {
         const args = events.flatMap(e => dst === 0 ? e.choices[0].delta.tool_calls?.map(c => c.function.arguments) ?? []
@@ -199,6 +212,9 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
       if (dst === 2) {
         assert.deepEqual(events.map(e => e.sequence_number), events.map((_, i) => i));
         assert.equal(events.at(-1).response.output_text, expected);
+        const output = events.at(-1).response.output;
+        assert.deepEqual(events.filter(e => e.type === 'response.output_item.added').map(e => e.output_index), output.map((_, i) => i));
+        if (visible) assert.equal(output[0].content[0].text, thoughts);
       }
     }
   }

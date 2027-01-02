@@ -124,14 +124,16 @@ priv fn Adapter.blocks(mut a: Adapter, raw: [u8], mut out: std.bytes.Bytes) -> b
             let input = f.get(src, "input") ?? return false
             if object(input) is .None { return false }
             if !a.tool(index, f.text(src, "id") ?? "", f.text(src, "name") ?? "", std.text.from_utf8_lossy(input), true) { return false }
+        } else if kind == "thinking" && a.source == 1u32 && a.thought.enabled {
+            a.thought.new_block = a.reply.preceding
+            if !a.think(f.text(src, "thinking") ?? "", mut out) { return false }
         } else if kind != "thinking" && kind != "redacted_thinking" && kind != "reasoning" { return false }
         index = index + 1
     }
     true
 }
 
-// Reasoning is opt-in in Antseed. Native cross-protocol requests currently
-// use its default, so private thoughts are never treated as answer text.
+// Never fold a separate reasoning field into the public text.
 fn Adapter.rich(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
     let fields = object(src) ?? return .None
     if !a.record(fields, src) || a.reply.id.is_empty() { return .None }
@@ -148,6 +150,7 @@ fn Adapter.rich(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
         let msg = f.get(choice, "message") ?? return .None
         let body = object(msg) ?? return .None
         if body.given(msg, "function_call") is .Some(_) { return .None }
+        if !a.chat_thought(body, msg, false, mut out) { return .None }
         for field in ["content", "refusal"] {
             if body.given(msg, field) is .Some(part) {
                 let value = shared.json.text(part) ?? return .None
@@ -168,7 +171,7 @@ fn Adapter.rich(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
     .Some(out)
 }
 
-priv fn wire_event(mut out: std.bytes.Bytes, kind: str, fields: str) {
+fn wire_event(mut out: std.bytes.Bytes, kind: str, fields: str) {
     out.push_str("event: ${kind}\ndata: {\"type\":\"${kind}\",${fields}}\n\n")
 }
 
@@ -182,7 +185,7 @@ priv fn emit_call(mut out: std.bytes.Bytes, at: u64, call: str, name: str, args:
     wire_event(mut out, "response.output_item.done", "\"sequence_number\":${seq+3},${index},\"item\":${complete}")
 }
 
-fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
+fn Adapter.render_mixed(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
     // Validate the entire group before exposing the first call.
     for t in a.tools {
         if a.source != 0u32 && !t.closed { return false }
@@ -201,15 +204,25 @@ fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
     let text = std.json.encode(a.text.to_str() ?? return false)
     let usage = std.text.from_utf8_lossy(a.usage(false).view_of())
     let items: Vec<str> = Vec.new()
+    let calls = !a.tools.is_empty()
+    let offset: u64 = if a.reply.preceding { 1 } else { 0 }
+    if a.reply.preceding {
+        if target == 2u32 { items.push(a.thought_item(false)) }
+        if target == 1u32 && !a.stream {
+            let thought = std.json.encode(a.thought.value.to_str() ?? return false)
+            items.push("{\"type\":\"thinking\",\"thinking\":${thought},\"signature\":${a.signature()}}")
+        }
+    }
     let seq: u64 = 0
     if a.stream {
-        seq = a.reply.before_tools(a.started, std.bytes.of_str(text).view_of(), a.usage(true).view_of(), mut out)
+        let start = a.usage(true)
+        seq = a.reply.text_boundary(a.started, std.bytes.of_str(text).view_of(), start.view_of(), mut out)
     }
     if a.started && target == 1u32 && !a.stream {
         items.push("{\"type\":\"text\",\"text\":${text}}")
     }
     if a.started && target == 2u32 {
-        let phase = if a.source == 0u32 { ",\"phase\":\"commentary\"" } else { "" }
+        let phase = if a.source == 0u32 && calls { ",\"phase\":\"commentary\"" } else { "" }
         let part = "{\"type\":\"output_text\",\"text\":${text},\"annotations\":[]}"
         items.push("{\"type\":\"message\",\"id\":${std.json.encode(a.reply.finish)},\"role\":\"assistant\",\"status\":\"completed\",\"content\":[${part}]${phase}}")
     }
@@ -220,7 +233,7 @@ fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
         let args = std.json.encode(raw)
         let call = std.json.encode(t.id)
         let name = std.json.encode(t.name)
-        let at = if a.started { i + 1 } else { i }
+        let at = offset + if a.started { i + 1 } else { i }
         if target == 0u32 {
             let key = if t.id.starts_with("fc_") { std.json.encode(t.id[3..t.id.len]) } else { call }
             let fields = "\"id\":${key},\"type\":\"function\",\"function\":{\"name\":${name},\"arguments\":${args}}"
@@ -246,12 +259,13 @@ fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
         }
     }
     if a.stream && target == 0u32 {
-        a.reply.finish = "tool_calls"
+        if calls { a.reply.finish = "tool_calls" }
         a.reply.end([], std.bytes.of_str(usage).view_of(), mut out)
         return true
     }
     if a.stream && target == 1u32 {
-        wire_event(mut out, "message_delta", "\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":${usage}")
+        let stop = if calls { "tool_use" } else { "end_turn" }
+        wire_event(mut out, "message_delta", "\"delta\":{\"stop_reason\":\"${stop}\",\"stop_sequence\":null},\"usage\":${usage}")
         out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         return true
     }
@@ -259,12 +273,19 @@ fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
     let head = "\"id\":${std.json.encode(a.reply.id)},\"model\":${std.json.encode(a.reply.model)},\"usage\":${usage}"
     if target == 0u32 {
         let content = if a.started { text } else { "null" }
-        let message = "{\"role\":\"assistant\",\"content\":${content},\"tool_calls\":[${list}]}"
-        out.push_str("{${head},\"object\":\"chat.completion\",\"created\":${created},\"choices\":[{\"index\":0,\"message\":${message},\"finish_reason\":\"tool_calls\"}]}")
+        let extra = if a.reply.preceding {
+            let thought = std.json.encode(a.thought.value.to_str() ?? return false)
+            ",\"reasoning_content\":${thought}"
+        } else { "" }
+        let tools = if calls { ",\"tool_calls\":[${list}]" } else { "" }
+        let stop = if calls { "tool_calls" } else { "stop" }
+        let message = "{\"role\":\"assistant\",\"content\":${content}${extra}${tools}}"
+        out.push_str("{${head},\"object\":\"chat.completion\",\"created\":${created},\"choices\":[{\"index\":0,\"message\":${message},\"finish_reason\":\"${stop}\"}]}")
     } else if target == 1u32 {
-        out.push_str("{${head},\"type\":\"message\",\"role\":\"assistant\",\"content\":[${list}],\"stop_reason\":\"tool_use\",\"stop_sequence\":null}")
+        let stop = if calls { "tool_use" } else { "end_turn" }
+        out.push_str("{${head},\"type\":\"message\",\"role\":\"assistant\",\"content\":[${list}],\"stop_reason\":\"${stop}\",\"stop_sequence\":null}")
     } else {
-        let turn = if a.source == 0u32 { ",\"end_turn\":false" } else { "" }
+        let turn = if a.source != 0u32 { "" } else if calls { ",\"end_turn\":false" } else { ",\"end_turn\":true" }
         let result = "{${head},\"object\":\"response\",\"created_at\":${created},\"status\":\"completed\",\"output\":[${list}],\"output_text\":${text}${turn}}"
         if a.stream { wire_event(mut out, "response.completed", "\"sequence_number\":${seq},\"response\":${result}") }
         else { out.push_str(result) }

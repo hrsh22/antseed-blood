@@ -155,9 +155,12 @@ above. It includes a signed withdrawal during a live stream and a later restorat
   All six directions accept text requests with temperature, top-p and stop sequences.
   They translate JSON and fragmented streams,
   including text followed by parallel function calls. Text streams immediately. The
-  buyer validates the full group of tool arguments before emitting any call. Private
-  thinking is omitted during translation. Use a matching protocol for provider-specific
-  blocks, reasoning signatures, or unsupported request types. Unsupported translations
+  buyer validates the full group of tool arguments before emitting any call.
+  Reasoning from Chat and Messages stays separate and requires the caller's
+  explicit opt-in. Encrypted chat fragments, redacted blocks, provider signatures
+  and opaque Responses state are omitted during translation. Converted reasoning
+  uses Antseed's model-specific history tags. Use a matching protocol for provider-specific
+  blocks, signed history, or unsupported request types. Unsupported translations
   fail or end an in-progress stream without a successful terminal event.
 - `openai-images` supports generations and multipart edits. `openai-audio-speech`
   supports binary speech responses. Use a matching protocol for these requests.
