@@ -82,6 +82,7 @@ const { GatewayStore } = await import(pathToFileURL(join(upstream, 'apps/cli/dis
 const store = new GatewayStore(data);
 const noCaps = { daily: null, weekly: null, monthly: null, total: null };
 const { secret: open, key: openKey } = store.createKey({ label: 'open', limits: noCaps, expiresAt: null });
+const zero = nativeBuyer && store.createKey({ label: 'free only', limits: { ...noCaps, daily: 0 }, expiresAt: null }).secret;
 const capped = store.createKey({ label: 'capped', limits: { ...noCaps, daily: 90_000_000 }, expiresAt: null }).secret;
 const { AuthDb } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/gateway/auth/db.js')).href);
 const auth = new AuthDb(store.database, Date.now);
@@ -188,6 +189,13 @@ if (freeRun) {
   }), repeated.find(r => r.status !== 200));
   if (process.env.EXPECT_KEY_READS === '1') check('key reads leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
   console.log(`     memory after key reads: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+}
+if (zero) {
+  const allowed = await ask({ key: zero, body: chat('free route') });
+  check('a zero-spend key uses the same socket as its free-only capability check',
+    allowed.status === 200 && allowed.answer.includes('You said: free route'), allowed);
+  const visible = await ask({ key: zero, method: 'GET', path: '/v1/models' });
+  check('a zero-spend key sees its free model', visible.status === 200 && JSON.parse(visible.answer).data.some(m => m.id === model), visible);
 }
 const lists = await Promise.all(Array.from({ length: 20 }, () => ask({ method: 'GET', path: '/v1/models' })));
 check('concurrent model lists from the buyer', lists.every(r => r.status === 200 && Array.isArray(JSON.parse(r.answer).data)), lists[0]);

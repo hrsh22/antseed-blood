@@ -206,7 +206,7 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
                         shared.http1.Error.HeadTooLarge => g.clients[i].error(431u16, "headers", "Request headers too large"),
                     }
                 }
-                if event.writable || g.clients[i].phase == .Flush { g.clients[i].flush(mut g.poll) }
+                if event.writable || g.clients[i].phase == .Flush || g.clients[i].phase == .Reuse { g.clients[i].flush(mut g.poll) }
                 continue
             }
             for slot in 0..g.peers.len_linear() {

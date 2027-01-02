@@ -4,7 +4,7 @@ namespace antseed.proxy
 const READ_SIZE: u64 = 65_536
 
 @derive(Copy, Eq)
-enum Phase { Head, Body, Ready, Queued, Uploading, Sent, Streaming, Flush, Gone }
+enum Phase { Head, Body, Ready, Queued, Uploading, Sent, Streaming, Reuse, Flush, Gone }
 
 linear struct Client {
     socket: shared.pipe.Pipe,
@@ -37,11 +37,17 @@ fn Client.close(move c: Client, mut poll: std.sys.Poller) needs { Os } {
 
 fn Client.answer(mut c: Client, status: u16, json: str) {
     shared.http1.put_status(mut c.socket.tx, status)
-    c.socket.tx.push_str("Content-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    // The gateway proves free-only capability on the exact connection
+    // that will carry inference. Reauthenticate the follow-up from scratch.
+    let reuse = status == 200u16 && c.path == "/_antseed/attributed-spend" && c.query == "?capabilitiesOnly=1" &&
+        shared.http1.value(c.headers, "connection") == "keep-alive"
+    c.socket.tx.push_str("Content-Type: application/json\r\nConnection: ")
+    c.socket.tx.push_str(if reuse { "keep-alive" } else { "close" })
+    c.socket.tx.push_str("\r\nContent-Length: ")
     c.socket.tx.push_u64(json.len)
     c.socket.tx.push_str("\r\n\r\n")
     c.socket.tx.push_str(json)
-    c.phase = .Flush
+    c.phase = if reuse { .Reuse } else { .Flush }
 }
 
 fn Client.error(mut c: Client, status: u16, code: str, message: str) {
@@ -114,7 +120,16 @@ fn Client.flush(mut c: Client, mut poll: std.sys.Poller) needs { Os } {
     if c.phase == .Gone { return }
     if !c.socket.tx.is_empty() && c.socket.flush() == .Failed { c.phase = .Gone; return }
     if c.phase == .Flush && c.socket.tx.is_empty() { c.phase = .Gone; return }
-    c.socket.watch(mut poll, c.phase != .Flush, !c.socket.tx.is_empty())
+    if c.phase == .Reuse && c.socket.tx.is_empty() {
+        c.headers.clear()
+        c.body.clear()
+        c.method = ""
+        c.path = ""
+        c.query = ""
+        c.sized = .None
+        c.phase = .Head
+    }
+    c.socket.watch(mut poll, c.phase != .Flush && c.phase != .Reuse, !c.socket.tx.is_empty())
     if c.socket.lost { c.phase = .Gone }
 }
 
