@@ -202,3 +202,16 @@ For a 100,000-byte body, the median of three runs was 6,463 cycles for direct fr
 17,231 for separate buffers and 6,411 for one plain copy. Direct framing took 1.466 µs,
 about 68 GB/s of payload on this in-memory benchmark. Socket, encryption and seller costs
 are separate.
+
+## Measuring parallel tool calls
+
+`blood --frozen bench --hw --samples 19 antseed/proxy/tool_bench.blood` times
+assembly after SSE parsing and before rendering. It opens the calls, appends
+32 interleaved fragments to each one, then closes each argument object.
+Dense indexes address the tool vector directly. Sparse indexes use a map so
+a single large wire index cannot force a large allocation.
+
+For 512 calls on an Apple M4, the previous linear scans used about 6.04 million
+cycles. The indexed version used about 170,000 cycles for consecutive indexes
+and 412,000 for sparse indexes. Those are about 10 and 24 cycles per fragment
+including open and close. They exclude transport, JSON parsing and rendering.

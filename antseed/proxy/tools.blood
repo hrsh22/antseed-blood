@@ -22,18 +22,36 @@ priv fn object(src: [u8]) -> Option<shared.json.Fields> {
     .Some(fields)
 }
 
+// Most sellers number calls densely from zero. Responses may also
+// number messages and reasoning, or emit sparse calls out of order.
+// Never size a vector from an untrusted index.
+@inline(always)
+fn Adapter.slot(a: Adapter, index: u64) -> Option<u64> {
+    if index < a.tools.len() && a.tools[index].index == index { return .Some(index) }
+    if a.slots.is_empty() { return .None }
+    .Some(a.slots.get(index) ?? return .None)
+}
+
+@inline(always)
 fn Adapter.tool(mut a: Adapter, index: u64, id: str, name: str, value: str, close: bool) -> bool {
     if a.stopped { return false }
-    for i in 0..a.tools.len() {
-        if a.tools[i].index != index { continue }
+    if a.slot(index) is .Some(i) {
         if a.tools[i].closed || (!id.is_empty() && a.tools[i].id != id) ||
             (!name.is_empty() && a.tools[i].name != name) { return false }
-        a.tools[i].args.push_str(value)
+        if value.len == 1 { a.tools[i].args.push_byte(value.byte(0)) }
+        else if !value.is_empty() { a.tools[i].args.push_str(value) }
         a.tools[i].closed = close
         return true
     }
     if id.is_empty() || name.is_empty() { return false }
-    for t in a.tools { if t.id == id { return false } }
+    // Comparing the first two IDs directly keeps the common case
+    // allocation-free. Only additional calls need a uniqueness index.
+    if !a.tools.is_empty() && a.tools[0].id == id { return false }
+    if a.tools.len() >= 2 {
+        if a.tools[1].id == id || a.ids.contains(id) { return false }
+        a.ids.insert(id.clone(), true)
+    }
+    if index != a.tools.len() { a.slots.insert(index, a.tools.len()) }
     let t = Tool { index, id: id.clone(), name: name.clone(), closed: close }
     t.args.push_str(value)
     a.tools.push(t)
@@ -62,14 +80,9 @@ fn Adapter.response_call(mut a: Adapter, index: u64, item: [u8], f: shared.json.
     let key = if id.starts_with("fc_") { id[3..id.len].clone() } else { id }
     let args = f.text(item, "arguments") ?? ""
     let name = f.text(item, "name") ?? return false
-    if done {
-        for i in 0..a.tools.len() {
-            if a.tools[i].index != index { continue }
-            if !a.tools[i].args.is_empty() && !args.is_empty() {
-                if (a.tools[i].args.to_str() ?? "") != args { return false }
-                return a.tool(index, key, name, "", true)
-            }
-        }
+    if done && a.slot(index) is .Some(i) && !a.tools[i].args.is_empty() && !args.is_empty() {
+        if !std.bytes.eq(a.tools[i].args.view_of(), args) { return false }
+        return a.tool(index, key, name, "", true)
     }
     a.tool(index, key, name, args, done)
 }
@@ -171,11 +184,15 @@ fn Adapter.render_tools(mut a: Adapter, mut out: std.bytes.Bytes) -> bool {
         if a.source != 0u32 && !t.closed { return false }
         if object(t.args.view_of()) is .None { return false }
     }
-    a.tools.sort_by(|x, y| {
-        if x.index < y.index { return .Less }
-        if x.index > y.index { return .Greater }
-        .Equal
-    })
+    // Rendering is terminal. Never accept another fragment after sorting.
+    a.stopped = true
+    if !a.slots.is_empty() {
+        a.tools.sort_by(|x, y| {
+            if x.index < y.index { return .Less }
+            if x.index > y.index { return .Greater }
+            .Equal
+        })
+    }
     let target = a.reply.target
     let text = std.json.encode(a.text.to_str() ?? return false)
     let usage = std.text.from_utf8_lossy(a.usage(false).view_of())

@@ -149,3 +149,24 @@ test "public discovery keeps pins authoritative and never repurposes an active s
     cfg.snapshot(pins, [a].to_vec(), 210, [false, false, false].to_vec())
     assert cfg.sellers.len() == 3 && cfg.sellers[2].peerId == one && cfg.sellers[1].services.is_empty()
 }
+
+test "sparse tool indexes stay independent, including out-of-order and repeated IDs" {
+    let a = Adapter { source: 0u32 }
+    a.reply.target = 1u32
+    a.identity("id", "model")
+    let last = 9_007_199_254_740_991u64
+    assert a.tool(last, "late", "large", "{", false)
+    assert a.tool(1, "middle", "inside", "{", false)
+    assert a.tool(0, "early", "zero", "{", false)
+    for id in ["late", "middle", "early"] { assert !a.tool(8, id, "other", "{}", false) }
+    assert a.tool(0, "", "", "\"n\":0}", true)
+    assert a.tool(last, "", "", "\"n\":2}", true)
+    assert a.tool(1, "", "", "\"n\":1}", true)
+    assert a.tools.len() == 3
+    let out = std.bytes.Bytes.new()
+    assert a.render_tools(mut out)
+    let body = out.to_str()?
+    assert (body.find("early") ?? body.len) < (body.find("middle") ?? 0)
+    assert (body.find("middle") ?? body.len) < (body.find("late") ?? 0)
+    assert !a.tool(last, "", "", " ", false)
+}

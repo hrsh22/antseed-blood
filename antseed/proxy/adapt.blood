@@ -23,6 +23,8 @@ struct Adapter {
     stopped: bool = false,
     done: bool = false,
     tools: Vec<Tool> = Vec.new(),
+    slots: Map<u64, u64> = Map.new(),
+    ids: Map<str, bool> = Map.new(),
 }
 
 fn Client.convert(mut c: Client) -> bool needs { std.sys.Clock } {
@@ -196,10 +198,7 @@ priv fn Adapter.event(mut a: Adapter, src: [u8], mut out: std.bytes.Bytes) -> bo
             "ping" => return true,
             "content_block_stop" => {
                 let index = index_of(obj, src, "index") ?? return false
-                for i in 0..a.tools.len() {
-                    if a.tools[i].index == index { return a.tool(index, "", "", "", true) }
-                }
-                return true
+                return a.slot(index) is .None || a.tool(index, "", "", "", true)
             }
             "content_block_start" => {
                 let block = obj.get(src, "content_block") ?? return false
@@ -274,16 +273,12 @@ priv fn Adapter.event(mut a: Adapter, src: [u8], mut out: std.bytes.Bytes) -> bo
                 return a.tool(index, id, "", obj.text(src, "delta") ?? return false, false)
             }
             let args = obj.text(src, "arguments") ?? return false
-            for i in 0..a.tools.len() {
-                if a.tools[i].index == index {
-                    if !a.tools[i].args.is_empty() {
-                        if (a.tools[i].args.to_str() ?? return false) != args { return false }
-                        return a.tool(index, id, "", "", false)
-                    }
-                    return a.tool(index, id, "", args, false)
-                }
+            let .Some(i) = a.slot(index) else { return false }
+            if !a.tools[i].args.is_empty() {
+                if !std.bytes.eq(a.tools[i].args.view_of(), args) { return false }
+                return a.tool(index, id, "", "", false)
             }
-            false
+            a.tool(index, id, "", args, false)
         }
         "response.content_part.added" | "response.content_part.done" => {
             let raw = obj.get(src, "part") ?? return false

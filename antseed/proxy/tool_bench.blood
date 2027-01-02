@@ -1,0 +1,29 @@
+/// Exercise the actual accumulator after SSE framing and before rendering.
+/// Responses indexes include non-tool items. Never allocate by wire index.
+namespace antseed.proxy
+
+priv fn fragments(mut b: std.perf.Bencher, count: u64, step: u64) -> u64 {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..count { ids.push("call-$i") }
+    let n: u64 = 0
+    while b.step() {
+        let a = Adapter {}
+        for i in 0..count {
+            if !a.tool(i * step, ids[i], "tool", "{", false) { return 0 }
+        }
+        for _ in 0..32 {
+            for i in 0..count {
+                if !a.tool(i * step, "", "", " ", false) { return 0 }
+            }
+        }
+        for i in 0..count {
+            if !a.tool(i * step, "", "", "}", true) { return 0 }
+            n = n.wrapping_add(a.tools[i].args.len())
+        }
+    }
+    n
+}
+
+pub fn bench_pair(mut b: std.perf.Bencher) -> u64 { fragments(mut b, 2, 1) }
+pub fn bench_sparse(mut b: std.perf.Bencher) -> u64 { fragments(mut b, 512, 3) }
+pub fn bench_dense(mut b: std.perf.Bencher) -> u64 { fragments(mut b, 512, 1) }
