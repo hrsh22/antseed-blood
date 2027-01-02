@@ -48,7 +48,9 @@ priv fn helper(text: [u8]) -> bool {
 }
 
 @export("antseed_turn")
-pub fn classify(text: [u8], instruction: bool) -> u32 {
+pub fn classify(text: [u8], instruction: bool) -> u32 { classify_text(text, instruction) }
+
+priv fn classify_text(text: [u8], instruction: bool) -> u32 {
     if !std.bytes.is_ascii(text) { return 0u32 }
     if instruction { return if helper(text) { 1u32 } else { 2u32 } }
     if std.bytes.find_byte(text, 0, text.len, '<') != text.len { return 0u32 }
@@ -61,4 +63,68 @@ pub fn classify(text: [u8], instruction: bool) -> u32 {
     while i < text.len && space(text[i]) { i = i + 1 }
     if doc(text, i, "agents.md") || doc(text, i, "claude.md") || doc(text, i, "gemini.md") { return 2u32 }
     1u32
+}
+
+// The route reader already certified the compact spelling of the whole
+// array. Read only through the first genuine message, in either key order.
+// Decode escapes only for classification. Hash the exact compact bytes.
+priv fn ordinary(mut p: std.json.Pull) -> bool fails { std.json.Bad, UseJS } {
+    let scratch = std.bytes.Bytes.new()
+    let text = p.read_str_bytes(mut scratch)?
+    let answer = classify_text(text, false)
+    if answer == 0u32 { fail UseJS {} }
+    answer == 1u32
+}
+
+priv fn genuine_content(mut p: std.json.Pull) -> bool fails { std.json.Bad, UseJS } {
+    if p.peek_kind()? is .Str { return ordinary(mut p)? }
+    p.enter_array()?
+    let found = false
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_object()?
+        let text = false
+        let accepted = true
+        while p.next_field_key()? is .Some(key) {
+            if std.bytes.eq(key, "type") {
+                let kind = p.read_str_raw()?
+                accepted = kind.len == 0 || std.bytes.eq(kind, "text") || std.bytes.eq(kind, "input_text")
+            } else if std.bytes.eq(key, "text") { text = ordinary(mut p)? }
+            else { p.skip_value()? }
+        }
+        if text && accepted { found = true }
+    }
+    found
+}
+
+priv fn first_turn_end(src: [u8]) -> u64 fails { std.json.Bad, UseJS } {
+    let p = std.json.Pull.with_surrogates(src, .Reject)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        p.enter_object()?
+        let role = false
+        let user = false
+        let genuine = false
+        let content = false
+        while p.next_field_key()? is .Some(key) {
+            if std.bytes.eq(key, "role") {
+                let value = p.read_str_raw()?
+                if std.bytes.find_byte(value, 0, value.len, '\\') != value.len { fail UseJS {} }
+                role = true
+                user = std.bytes.eq(value, "user")
+            } else if role && !user { p.skip_value()? }
+            else if std.bytes.eq(key, "content") || std.bytes.eq(key, "text") {
+                if content { fail UseJS {} }
+                content = true
+                genuine = genuine_content(mut p)?
+            } else { p.skip_value()? }
+        }
+        if user && genuine { return p.offset() }
+    }
+    fail UseJS {}
+}
+
+@export("antseed_first_turn")
+pub fn first_turn(src: [u8], mut out: [u8]) -> bool {
+    let end = first_turn_end(src) ?? return false
+    digest_prefix(src[0..end], mut out) == 32
 }

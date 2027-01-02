@@ -126,6 +126,35 @@ for (const content of ['  ', '### AGENTS.md instructions', 'claude.md2', '## Gem
     }
   }
 }
+for (const key of ['input', 'messages']) for (const firstText of ['Hello', 'hi\\nthere', 'a\nb', '🔍', '<user_query>hello</user_query>']) {
+  for (const routing of [undefined, { bias: 'model' }]) {
+    const obj = { routing, model: 'antseed', [key]: [
+      { role: 'system', content: 'rules' }, { role: 'user', content: '### AGENTS.md instructions' },
+      { content: [{ type: 'image_url', image_url: { url: 'https://example.invalid' } },
+        { text: firstText, type: 'input_text' }], role: 'user' },
+      { role: 'assistant', content: 'ok' }, { role: 'user', content: 'next' },
+    ] };
+    const plan = {};
+    const raw = json(obj);
+    const bytes = migrated.takeRoutingOptions(request(raw), plan).request?.body ?? raw;
+    if (firstText === 'Hello') assert.ok(native.firstTurn(plan, bytes));
+    for (const h of [headers, { ...headers, 'x-session-id': 'explicit' }]) {
+      const body = JSON.parse(new TextDecoder().decode(bytes));
+      assert.deepEqual(migrated.extractConversationIdentity(h, body, bytes, plan), original.extractConversationIdentity(h, body));
+    }
+    assert.equal(native.firstTurn(plan, raw.slice()), null);
+  }
+}
+for (const fields of [{}, { prompt_cache_key: '  thread ' }, { metadata: { user_id: '{"session_id":"inner"}' } },
+  { metadata: { user_id: 'account' }, prompt_cache_key: 'first' }]) {
+  const obj = { messages: [{ role: 'user', content: 'escaped\\path\nrequest' }], ...fields };
+  const raw = json({ routing: { enabled: true }, ...obj });
+  const plan = {};
+  const req = migrated.takeRoutingOptions(request(raw), plan).request;
+  const unused = () => assert.fail('materialized the prompt for a supported identity');
+  assert.deepEqual(migrated.extractConversationIdentity(headers, unused, req.body, plan), original.extractConversationIdentity(headers, obj));
+  assert.deepEqual(migrated.extractConversationIdentity(headers, () => obj, req.body.slice(), plan), original.extractConversationIdentity(headers, obj));
+}
 const title = { instructions: 'project context '.repeat(6000) + marker, messages: [first] };
 compare('history title', () => original.isTitleGenerationRequest(title), () => migrated.isTitleGenerationRequest(title));
 const history = { model: 'antseed', messages: Array.from({ length: 1000 }, (_, i) => ({
@@ -143,6 +172,10 @@ for (const n of [32, 100000, 1000000]) {
   compare('service ' + n, () => original.extractRequestedService(lookup), () => migrated.extractRequestedService(lookup), runs);
   compare('route stages ' + n, () => route(migrated, raw, null), () => route(migrated, raw), runs);
   compare('route ' + n, () => route(original, raw), () => route(migrated, raw), runs);
+  const plan = {};
+  migrated.takeRoutingOptions(request(raw), plan);
+  assert.ok(native.firstTurn(plan, raw));
+  compare('raw identity ' + n, () => migrated.extractConversationIdentity(headers, obj, raw), () => migrated.extractConversationIdentity(headers, obj, raw, plan), runs);
   compare('identify ' + n, () => original.extractConversationIdentity(headers, obj), () => migrated.extractConversationIdentity(headers, obj, raw), runs);
 }
 console.log('ok   request transformations and conversation identities');

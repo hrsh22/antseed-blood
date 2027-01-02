@@ -3,10 +3,10 @@
 /// Carry offsets across these stages only for the same owned request.
 namespace buyer
 
-// Three start/end pairs for model, service and routing. A missing value
+// Start/end pairs for model, service, routing, messages and input. A missing value
 // starts at zero. Reject spellings that would change in JSON.stringify.
 priv fn locate_route(src: [u8], mut spans: [u32]) fails { std.json.Bad, UseJS } {
-    if spans.len != 6 || src.len > 4_294_967_295 { fail UseJS {} }
+    if spans.len != 14 || src.len > 4_294_967_295 { fail UseJS {} }
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_object()?
     let keys: Map<str, bool> = Map.new()
@@ -15,14 +15,16 @@ priv fn locate_route(src: [u8], mut spans: [u32]) fails { std.json.Bad, UseJS } 
     while p.next_field_key()? is .Some(k) {
         let key = name_of(k)?
         if keys.contains(key) { fail UseJS {} }
-        let slot: u64 = if key == "model" { 0 } else if key == "service" { 2 } else if key == "routing" { 4 } else { 6 }
+        let slot: u64 = if key == "model" { 0 } else if key == "service" { 2 } else if key == "routing" { 4 }
+            else if key == "messages" { 6 } else if key == "input" { 8 }
+            else if key == "metadata" { 10 } else if key == "prompt_cache_key" { 12 } else { 14 }
         if compact > 2 { compact = compact + 1 }
         compact = compact + key.len + 3
         keys.insert(key, true)
         let start = p.offset()
         if slot < 4 && !(p.peek_kind()? is .Str) { fail UseJS {} }
         compact = compact + size(mut p, src)?
-        if slot < 6 {
+        if slot < spans.len {
             spans[slot] = start.to_u32()
             spans[slot+1] = p.offset().to_u32()
         }
@@ -46,7 +48,7 @@ priv fn strip_options(src: [u8], mut spans: [u32], mut dst: [u8]) -> u64 fails {
     let at: u64 = 0
     put(mut dst, mut at, src[0..start])?
     put(mut dst, mut at, src[end..src.len])?
-    for i in 0..4 {
+    for i in 0..spans.len {
         if spans[i].to_u64() >= end { spans[i] = (spans[i].to_u64() - (end - start)).to_u32() }
     }
     spans[4] = 0u32
@@ -78,9 +80,11 @@ priv fn change(mut dst: [u8], mut at: u64, src: [u8], mut pos: u64, mut spans: [
 
 @export("antseed_route_edit")
 pub fn route_edit(src: [u8], model: [u8], service: [u8], strip: bool, mut spans: [u32], mut dst: [u8]) -> u64 {
-    if spans.len != 6 || src.len < 2 || dst.len > 4_294_967_295 { return 0 }
+    if spans.len != 14 || src.len < 2 || dst.len > 4_294_967_295 { return 0 }
     if strip { return strip_options(src, mut spans, mut dst) ?? 0 }
     if spans[4] != 0u32 { return 0 }
+    // The identity belongs to the input, before alias or pin rewrites.
+    for i in 6..spans.len { spans[i] = 0u32 }
     let at: u64 = 0
     let pos: u64 = 0
     if spans[2] != 0u32 && (spans[0] == 0u32 || spans[2] < spans[0]) {

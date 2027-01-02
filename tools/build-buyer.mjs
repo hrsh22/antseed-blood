@@ -94,9 +94,13 @@ function quality(source) {
 }
 
 function identity(source) {
-  source = replace(source, 'syntheticSessionKeyFromBody(body)', 'syntheticSessionKeyFromBody(body, rawBody)');
-  source = replace(source, 'syntheticSessionKeyFromBody(parsedBody)', 'syntheticSessionKeyFromBody(parsedBody, rawBody)');
-  source = replace(source, 'extractConversationIdentity(headers, parsedBody)', 'extractConversationIdentity(headers, parsedBody, rawBody)');
+  source = replace(source, 'syntheticSessionKeyFromBody(body)', 'syntheticSessionKeyFromBody(body, rawBody, plan)');
+  source = replace(source, 'syntheticSessionKeyFromBody(parsedBody)', 'syntheticSessionKeyFromBody(parsedBody, rawBody, plan)');
+  source = replace(source, 'extractConversationIdentity(headers, parsedBody)', 'extractConversationIdentity(headers, parsedBody, rawBody, plan)');
+  source = replace(source, '|| sessionKeyFromBody(parsedBody)',
+    "|| sessionKeyFromBody(typeof parsedBody === 'function' ? identityFields(plan, rawBody, parsedBody) : parsedBody)");
+  const synthetic = 'function syntheticSessionKeyFromBody(body, rawBody, plan) {';
+  source = replace(source, synthetic, synthetic + "\n    const prefix = firstTurn(plan, rawBody);\n    if (prefix) return 'synthetic-' + prefix;\n    if (typeof body === 'function') body = body();");
   // Later turns can dwarf the selected prefix. Use Antseed's small parsed
   // slice there, avoiding a second walk through an unrelated history.
   const before = 'const stablePrefix = JSON.stringify(candidate.slice(0, index + 1));';
@@ -108,7 +112,7 @@ function identity(source) {
   source = replace(source, marker, `${marker}
     const match = classify(text, true);
     if (match !== null) return match;`);
-  return "import { classify, session } from './blood.mjs';\n" + replace(source, before, `if (rawBody && index + 1 === candidate.length) {
+  return "import { classify, firstTurn, identityFields, session } from './blood.mjs';\n" + replace(source, before, `if (rawBody && index + 1 === candidate.length) {
                 const digest = session(rawBody, candidate === body['input'], index);
                 if (digest) return 'synthetic-' + digest;
             }
@@ -317,8 +321,24 @@ function proxy(source) {
             const allowed = ranked.filter((candidate, i) => {
                 if (passes?.[9 + i * 10]) return true;
                 const facts = evidence ? evidence[i] : this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol });`);
-  return replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
-    'extractConversationIdentity(serializedReq.headers, conversationBody, serializedReq.body)');
+  // Delay the full tree until the first consumer that actually needs it.
+  // Keep the original request even if the dispatch later changes its model.
+  source = replace(source, `const conversationBody = isConversationRequest
+            ? parseRequestBodyObject(serializedReq.body, serializedReq.headers)
+            : null;`, `const inputRequest = serializedReq;
+        let parsedConversation;
+        const readConversation = () => {
+            if (parsedConversation === undefined) parsedConversation = isConversationRequest
+                ? parseRequestBodyObject(inputRequest.body, inputRequest.headers) : null;
+            return parsedConversation;
+        };`);
+  source = replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
+    'extractConversationIdentity(serializedReq.headers, readConversation, serializedReq.body, routePlan)');
+  source = replace(source, 'serializedReq.body, conversationBody,', 'serializedReq.body, readConversation(),');
+  source = replace(source, 'conversationIdentity, serializedReq.headers, conversationBody)', 'conversationIdentity, serializedReq.headers, readConversation())');
+  source = replace(source, 'earlierTurns: () => hasEarlierTurns(conversationBody)', 'earlierTurns: () => hasEarlierTurns(readConversation())');
+  return replace(source, 'systemRoutedModel, conversationIdentity, conversationBody, storedConversation,',
+    'systemRoutedModel, conversationIdentity, get conversationBody() { return readConversation(); }, storedConversation,');
 }
 
 const build = join(root, 'build');

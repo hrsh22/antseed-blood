@@ -159,9 +159,13 @@ priv fn prefix(src: [u8], input: bool, last: u64) -> (u64, u64) fails { std.json
 @export("antseed_session")
 pub fn session(src: [u8], input: bool, last: u64, mut out: [u8]) -> u64 {
     let (start, end) = prefix(src, input, last) ?? return 0
+    digest_prefix(src[start..end], mut out)
+}
+
+fn digest_prefix(bytes: [u8], mut out: [u8]) -> u64 {
     if out.len < 32 { return 0 }
     let h = std.crypto.Sha256.new()
-    h.update(src[start..end])
+    h.update(bytes)
     h.update([']'])
     let digest = h.finish()
     for i in 0..16 {

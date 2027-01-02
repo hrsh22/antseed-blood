@@ -17,7 +17,7 @@ const utf8 = new TextDecoder();
 export function openRoute(plan, body) {
   if (!plan) return null;
   plan.body = null;
-  const spans = new Uint32Array(6);
+  const spans = new Uint32Array(14);
   if (!native.route(body, spans)) return null;
   const fields = {};
   for (const [i, key] of ['model', 'service', 'routing'].entries()) {
@@ -38,6 +38,25 @@ export function editRoute(plan, obj, strip, headers, withContentLength, completi
   plan.fields = { ...obj };
   completionBodies?.set(body, {});
   return { body, headers: withContentLength(headers, body.length) };
+}
+
+// These two fields outrank synthetic IDs. Leave their interpretation to
+// sessionKeyFromBody, including Claude Code's nested user_id string.
+export function identityFields(plan, raw, read) {
+  if (!plan || plan.body !== raw) return read();
+  const s = plan.spans;
+  const fields = {};
+  if (s[10]) fields.metadata = JSON.parse(utf8.decode(raw.subarray(s[10], s[11])));
+  if (s[12]) fields.prompt_cache_key = JSON.parse(utf8.decode(raw.subarray(s[12], s[13])));
+  return fields;
+}
+
+export function firstTurn(plan, raw) {
+  if (!plan || !raw || plan.body !== raw) return null;
+  const s = plan.spans;
+  const slot = s[6] ? 6 : 8;
+  if (!s[slot]) return null;
+  return native.firstTurn(raw.subarray(s[slot], s[slot + 1]));
 }
 
 export function session(src, input, last) {
