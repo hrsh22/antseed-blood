@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 
-function cpu(pid) {
+export function cpu(pid) {
   const time = execFileSync('ps', ['-o', 'time=', '-p', String(pid)], { encoding: 'utf8' }).trim();
   return time.split(':').reduce((n, part) => 60 * n + Number(part), 0) * 1_000;
 }

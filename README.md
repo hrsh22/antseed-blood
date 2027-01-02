@@ -37,6 +37,41 @@ after two minutes and stayed down. Both local runs made 31 status reads, four br
 and two update reads. This counts resident memory for the two gateway processes only. The buyer
 and browser are separate, and any other work for the helper can keep it running.
 
+### Local migration measurements
+
+Blood gateway `323ef52` and `b6468a3` on Apple M4, macOS, Blood 0.0.30, Node 24.15.0 and
+Antseed 0.1.294. Both runs used the same Antseed checkout. These timings cover local work only.
+The browser used the installed Antseed UI. A free loopback seller answered the chat.
+
+| Work | Before | After |
+|---|---:|---:|
+| Key holder, first visible heading | 879 ms | 148 ms |
+| Member, first visible heading | 1,918 ms | 136 ms |
+| Owner, first visible heading | 1,140 ms | 106 ms |
+| Count 500 bytes of text | 0.587 ms | 0.289 ms |
+| Count 100 kB of text | 4.275 ms | 0.437 ms |
+| Count 1,000 messages | 1.247 ms | 0.477 ms |
+| Count and send a 100 kB chat | 15.663 ms | 9.996 ms |
+
+The first three rows show one fresh Chrome context per role. They stop at the heading, while
+additional reads can still be in flight. The helper launched on all three visits before and only
+on the owner's visit after. The last four rows are medians of 31 requests per case after five
+warmups, including the HTTP client.
+
+The stream fixture verifies that every client gets each event in order. The entries below are
+medians of three runs per binary, each with 100 measured rounds. Memory and CPU cover the gateway
+process alone. Round times include the local client, simulated buyer and the slowest connection.
+
+| Streams | RSS before → after (MiB) | CPU before → after (s) | Round p50 (ms) | Round p95 (ms) |
+|---:|---:|---:|---:|---:|
+| 64 | 8.1 → 6.0 | 0.03 → 0.02 | 0.69 → 0.59 | 1.34 → 0.96 |
+| 512 | 29.9 → 13.8 | 0.20 → 0.22 | 4.98 → 6.24 | 5.88 → 7.92 |
+| 1024 | 54.7 → 22.3 | 0.44 → 0.41 | 10.94 → 10.80 | 13.66 → 14.17 |
+| 2048 | 104.1 → 39.9 | 1.16 → 0.94 | 22.67 → 23.16 | 30.13 → 35.08 |
+
+The reduction in resident memory was consistent. Timing varied between runs. See [Tests](#tests)
+for the fixtures and their sample sizes.
+
 ## Try it
 
 You need Antseed 0.1.294 (`npm install -g @antseed/cli@0.1.294`) and a gateway key made with it. To build,
@@ -204,6 +239,7 @@ credentials.
 blood test                                                    # no network needed
 blood bench --hw gateway/relay_bench.blood                   # in-memory HTTP body forwarding
 node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway streams  # concurrent event delivery
+node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway prompts  # timed uploads with byte checks
 blood bench --hw gateway/scan_bench.blood                    # JSON, streams and estimates
 COUNT_BENCH=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # preflights and a full turn
 node --no-warnings tools/compare.mjs ../antseed-upstream      # both gateways side by side
@@ -220,6 +256,17 @@ buyer, the log and the recorded payments. The buyer is a fake one, so nothing is
 `~/.antseed` is never touched. The optional `uploads` check delays all replies and checks the bytes
 received by the buyer and the memory held by the gateway. The Node checks need Node 24, pnpm, and a
 built copy of Antseed next to this folder.
+
+The optional `streams` benchmark sends one uniquely numbered event per client and waits for every
+client before sending the next round. It verifies order and isolation across 64, 512, 1,024 and
+2,048 active streams where the process file limit permits. It reports 100 rounds after 10 warmups.
+Round times include both ends of the loopback connection. RSS and CPU time are for Blood alone.
+CPU time is sampled with `ps` and may be too coarse to resolve short runs on some systems.
+
+The optional `prompts` benchmark checks the SHA-256 of each body at the buyer. It measures 31
+requests after five warmups at each size, including client serialization to the wire, server work
+and verification at the buyer. `COUNT_BENCH=1` uses the real buyer with a local test seller to
+measure free prompt counts and a count followed by a chat, with the same sample counts.
 
 Run `node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway startup` for seven
 fresh gateway visits. It measures the first and second HTML fetch and counts helper launches.

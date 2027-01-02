@@ -4,6 +4,7 @@
 // is bought. Both run in a home of their own and never touch ~/.antseed.
 //
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
+//   Use "prompts" to time fully verified fixed-size uploads to the loopback buyer.
 //   Use "uploads" as the last argument to check memory with a slow buyer.
 //   Use "streams" to verify and time concurrent streaming clients on loopback.
 //   Use "reports" to measure console reads on a large, shared request log.
@@ -451,7 +452,7 @@ class Side {
 
   async start() {
     cpSync(this.group.startsWith('console') ? reportSeed : seed, this.dir, { recursive: true });
-    if (this.group === 'requests') {
+    if (this.group === 'requests' || this.group === 'counts') {
       const db = new DatabaseSync(join(this.dir, 'gateway', 'gateway.db'));
       db.prepare("INSERT INTO settings (key, value) VALUES ('observability', ?)").run(JSON.stringify({ logContent: true }));
       db.close();
@@ -524,6 +525,35 @@ const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
 const countPath = '/v1/messages/count_tokens';
 const count = (body, options = {}) => one({ key: keys.open.secret, path: countPath, ...chat(body), ...options });
+
+if (only === 'prompts') {
+  const { cpu } = await import('./stream-bench.mjs');
+  const side = new Side('blood', 'prompts');
+  await side.start();
+  ANSWERS.echoHash = (res, _, body) => json(res, 200, { hash: createHash('sha256').update(body).digest('hex') });
+  for (const bytes of [100_000, 1_048_576, 8_388_608]) {
+    const request = chat({ ...ask, system: 'test '.repeat(Math.floor(bytes / 5)) }, { 'x-test': 'echoHash' });
+    const hash = createHash('sha256').update(request.body).digest('hex');
+    const times = [];
+    let startCPU;
+    for (let i = 0; i < 36; i++) {
+      if (i === 5) startCPU = cpu(side.child.pid);
+      const start = performance.now();
+      const answer = await send(side.port, { ...request, key: keys.open.secret });
+      if (i >= 5) times.push(performance.now() - start);
+      assert.equal(answer.status, 200);
+      assert.equal(JSON.parse(answer.body).hash, hash);
+    }
+    const used = cpu(side.child.pid) - startCPU;
+    times.sort((a, b) => a - b);
+    console.log(request.body.length + ' bytes, 31 samples, p50 ' + times[15].toFixed(3) +
+      ' ms, p95 ' + times[29].toFixed(3) + ' ms, gateway CPU ' + used.toFixed(0) + ' ms');
+  }
+  side.child.kill('SIGTERM');
+  await until(() => side.exited !== undefined, 40_000, 'prompt gateway to stop');
+  await side.buyer.stop();
+  process.exit(0);
+}
 
 if (only === 'streams') {
   const { measureStreams } = await import('./stream-bench.mjs');
