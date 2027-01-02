@@ -284,7 +284,7 @@ class Buyer {
 
 // --- the client ---
 
-function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, pause = false, chunked = false, hashOver = 20_000 }) {
+function send(port, { method = 'POST', path = '/v1/chat/completions', key, headers = {}, body, leaveAfter, leaveOnData = false, pause = false, chunked = false, hashOver = 20_000 }) {
   return new Promise((done) => {
     const req = http.request({
       host: '127.0.0.1', port, path, method, agent: false,
@@ -300,7 +300,13 @@ function send(port, { method = 'POST', path = '/v1/chat/completions', key, heade
         const data = Buffer.concat(chunks);
         done({ status: res.statusCode, headers: res.headers, whole, body: data.length > hashOver ? `${data.length} bytes, ${createHash('sha256').update(data).digest('hex')}` : data.toString('utf8') });
       };
-      res.on('data', (chunk) => chunks.push(chunk));
+      // A retryable drop is defined by a stream already reaching the
+      // client. Elapsed time from connect cannot establish that on a busy host.
+      if (leaveOnData) res.once('data', () => {
+        done({ left: true });
+        req.destroy();
+      });
+      else res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => finish(true));
       res.on('error', () => finish(false));
     });
@@ -1199,23 +1205,23 @@ const groups = { consoleFiles: {
   'console without a session': async (side) => strip(await send(side.port, { method: 'GET', path: '/console/api/me' })),
   'unknown video job': one({ key: keys.open.secret, path: '/fal/v1/video/retrieve', ...chat({ model: 'clip-1', request_id: 'nope' }) }),
 }, drops: {
-  'retry after a drop': async (side) => [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, numbered)],
+  'retry after a drop': async (side) => [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, numbered)],
   'retry after the answer ended': async (side) => {
-    const first = await send(side.port, { ...numbered, leaveAfter: 200 });
+    const first = await send(side.port, { ...numbered, leaveOnData: true });
     await sleep(1_200);
     return [first, await send(side.port, numbered), await send(side.port, numbered)];
   },
-  'two drops': async (side) => [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, numbered)],
-  'another request after a drop': async (side) => [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, { ...numbered, ...chat({ ...ask, n: 3 }, { 'x-test': 'numbered' }) })],
+  'two drops': async (side) => [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, numbered)],
+  'another request after a drop': async (side) => [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, { ...numbered, ...chat({ ...ask, n: 3 }, { 'x-test': 'numbered' }) })],
   'retry with other demands': async (side) => {
     const other = { ...numbered, headers: { ...numbered.headers, 'anthropic-beta': 'x' } };
-    return [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, other)];
+    return [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, other)];
   },
   'retry with another id': async (side) => {
     const again = { ...numbered, headers: { ...numbered.headers, 'x-stainless-retry-count': '1' } };
-    return [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, again)];
+    return [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, again)];
   },
-  'retry with another key': async (side) => [await send(side.port, { ...numbered, leaveAfter: 200 }), await send(side.port, { ...numbered, key: keys.team.secret })],
+  'retry with another key': async (side) => [await send(side.port, { ...numbered, leaveOnData: true }), await send(side.port, { ...numbered, key: keys.team.secret })],
   'the same twice at once': async (side) => {
     const both = await Promise.all([send(side.port, numbered), send(side.port, numbered)]);
     return both.map((r) => r.body).sort();
@@ -1226,12 +1232,12 @@ const groups = { consoleFiles: {
   },
   'retry of a large answer': async (side) => {
     const large = { key: keys.open.secret, ...chat({ ...ask, stream: true }, { 'x-test': 'numberedbig' }) };
-    return [await send(side.port, { ...large, leaveAfter: 60 }), await send(side.port, large)];
+    return [await send(side.port, { ...large, leaveOnData: true }), await send(side.port, large)];
   },
   'nothing was cancelled': async (side) => side.buyer.cancelled,
 }, patience: {
   'drop without a retry': async (side) => {
-    const r = await send(side.port, { key: keys.open.secret, leaveAfter: 200, ...chat({ ...ask, stream: true }, { 'x-test': 'endless' }) });
+    const r = await send(side.port, { key: keys.open.secret, leaveOnData: true, ...chat({ ...ask, stream: true }, { 'x-test': 'endless' }) });
     await sleep(28_000);
     const early = side.buyer.cancelled;
     await sleep(4_000);
@@ -1303,6 +1309,9 @@ async function runGroup(group, cases, names, ports) {
     await sleep(30);
     await Promise.all(sides.map((side) => until(() => side.rows('SELECT COUNT(*) AS n FROM gateway_requests WHERE finished_at IS NULL')[0].n === 0, 3_000, 'the log').catch(() => {})));
     const calls = sides.map((side, i) => tidy(side.buyer.requests.slice(seen[i]).filter((r) => !r.url.startsWith('/_antseed/')), side));
+    if (group === 'patience') {
+      for (const answer of answers) assert.deepEqual(answer, { r: { left: true }, early: 0, late: 1 });
+    }
     if (group === 'counts') {
       assert.equal(answers[0].status, 200, name);
       const paths = calls.map(list => list.map(r => r.method + ' ' + r.url.split('?')[0]));
