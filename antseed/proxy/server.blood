@@ -52,7 +52,7 @@ priv fn Loop.reply(mut g: Loop, slot: u64, peer: str, response: antseed.httpmsg.
         g.release(i)
         return
     }
-    if g.clients[i].phase != .Sent { return }
+    if g.clients[i].phase != .Sent && g.clients[i].phase != .Uploading { return }
     let elapsed = (std.sys.Clock.now() - g.clients[i].since) / 1_000_000
     g.clients[i].begin(response, streaming, peer, elapsed)
     g.peers[slot].first_ms = elapsed
@@ -127,7 +127,7 @@ priv fn Loop.on_peer(mut g: Loop, slot: u64, event: std.sys.PollEvent, id: antse
 
 priv fn Loop.pump(mut g: Loop, i: u64, cfg: Config, id: antseed.eth.Identity)
     needs { Os, crypto.Crypto, secp.Native } {
-    while g.clients[i].phase == .Ready || g.clients[i].phase == .Queued {
+    while g.clients[i].phase == .Ready || g.clients[i].phase == .Queued || g.clients[i].phase == .Uploading {
         if g.clients[i].phase == .Ready {
             g.clients[i].route(cfg, g.peers, g.start, g.boot)
             if g.clients[i].phase != .Queued { g.clients[i].flush(mut g.poll); return }
@@ -142,7 +142,13 @@ priv fn Loop.pump(mut g: Loop, i: u64, cfg: Config, id: antseed.eth.Identity)
             }
         }
         let .Some(link) = move g.peers[slot].take() else { return }
+        if !link.out.is_empty() {
+            g.peers[slot].pending = true
+            g.peers[slot].restore(move link)
+            return
+        }
         let sent = try g.clients[i].dispatch(mut link)
+        if g.clients[i].phase == .Uploading { g.peers[slot].pending = true }
         g.peers[slot].restore(move link)
         if sent is .Err(e) { g.drop_peer(slot, e) }
         return
@@ -157,7 +163,7 @@ priv fn Loop.sweep(mut g: Loop) needs { Os, crypto.Crypto } {
         let slot = g.clients[i].slot
         if slot < g.peers.len_linear() {
             g.release(i)
-            if g.clients[i].phase != .Queued { g.peers[slot].cancel(token) catch { e => g.drop_peer(slot, e) } }
+            if g.clients[i].since != 0 { g.peers[slot].cancel(token) catch { e => g.drop_peer(slot, e) } }
         }
         let _ = g.positions.remove(token)
         let gone = g.clients.swap_remove(i) ?? return
@@ -172,6 +178,7 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
     let second: u64 = 1_000_000_000
     let tick = g.start + second
     let stopping = false
+    let first: u64 = 0
     while true {
         let now = std.sys.Clock.now()
         let delay = if tick > now { tick - now } else { 0 }
@@ -212,7 +219,25 @@ priv fn Loop.run(mut g: Loop, cfg: Config, id: antseed.eth.Identity, listener: s
             }
             tick = after + second
         }
-        for i in 0..g.clients.len_linear() { g.pump(i, cfg, id) }
+        for slot in 0..g.peers.len_linear() {
+            g.peers[slot].pending = false
+            g.peers[slot].paused = false
+        }
+        // Rotate the first slot each round so a busy uploader cannot
+        // monopolize a socket shared with short requests.
+        let count = g.clients.len_linear()
+        if first >= count { first = 0 }
+        for pos in 0..count {
+            let i = (pos + first) % count
+            let slot = g.clients[i].slot
+            if slot < g.peers.len_linear() && g.clients[i].phase == .Streaming && !g.clients[i].socket.tx.is_empty() {
+                // Stop reading from this TCP connection until the downstream
+                // socket drains. Other peers continue through the same loop.
+                g.peers[slot].paused = true
+            }
+            g.pump(i, cfg, id)
+        }
+        first = first + 1
         g.sweep()
         if stopping && g.clients.len_linear() == 0 { return }
         for slot in 0..g.peers.len_linear() {

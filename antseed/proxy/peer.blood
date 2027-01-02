@@ -9,6 +9,9 @@ linear struct Peer {
     link: Option<antseed.link.Link>,
     started: u64 = 0,
     active: u64 = 0,
+    pending: bool = false,
+    paused: bool = false,
+    sent: u64 = 0,
     connections: u64 = 0,
     cancelled: u64 = 0,
     completed: u64 = 0,
@@ -25,6 +28,9 @@ fn Peer.reset(mut p: Peer, mut poll: std.sys.Poller) needs { Os } {
     if move std.mem.replace(mut p.link, .None) is .Some(l) { l.close() }
     p.wire.drop(mut poll)
     p.active = 0
+    p.pending = false
+    p.paused = false
+    p.sent = 0
 }
 
 fn Peer.close(move p: Peer, mut poll: std.sys.Poller) needs { Os } {
@@ -62,18 +68,18 @@ fn Peer.flush(mut p: Peer, mut poll: std.sys.Poller) needs { Os } fails { Proble
     let writes = !p.wire.tx.is_empty()
     if !writes && move p.take() is .Some(l) {
         defer p.restore(move l)
-        let (step, n) = p.wire.send(l.out, 0)
+        let (step, n) = p.wire.send(l.out, p.sent)
         if step == .Failed { fail Problem.Offline }
-        l.out.consume(n)
-        writes = !l.out.is_empty()
+        writes = n < l.out.len()
+        if writes { p.sent = n } else { l.out.clear(); p.sent = 0 }
     }
-    p.wire.watch(mut poll, true, writes)
+    p.wire.watch(mut poll, !p.paused, writes || p.pending)
     if p.wire.lost { fail Problem.Offline }
 }
 
 fn Peer.read(mut p: Peer, id: antseed.eth.Identity, seller: Seller)
     needs { Os, secp.Native } fails { Problem } {
-    match p.wire.read(65_536) {
+    match p.wire.read(READ_SIZE) {
         .Blocked => return,
         .Moved => (),
         _ => fail Problem.Offline,
@@ -99,6 +105,7 @@ fn Peer.read(mut p: Peer, id: antseed.eth.Identity, seller: Seller)
 }
 
 fn Peer.tick(mut p: Peer, now: u64) needs { crypto.Crypto } fails { Problem } {
+    if p.paused { return }
     if move p.take() is .Some(l) { defer p.restore(move l); l.tick(now / 1_000_000) ?? fail Problem.Offline }
     // Match the transport handshake deadline in antseed.dial.
     else if p.wire.is_open() && now - p.started >= 10_000_000_000 { fail Problem.Offline }

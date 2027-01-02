@@ -62,11 +62,11 @@ pub fn Link.close(move l: Link) {
 /// Queues one message.
 pub fn Link.send(mut l: Link, kind: u8, payload: [u8]) needs { crypto.Crypto } fails { Error } {
     l.last_id = if l.last_id == std.u32.MAX { 1u32 } else { l.last_id + 1u32 }
-    let frame = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.with_capacity(antseed.frame.HEADER_LEN + payload.len)
     antseed.frame.encode_into(mut frame, kind, l.last_id, payload) catch { e => fail Error.Broken { why: "$e" } }
-    let sealed: Vec<u8> = Vec.new()
+    let sealed = std.mem.replace(mut l.out, std.bytes.Bytes.new()).into_vec()
     l.sealer.seal_into(frame.view_of(), mut sealed) catch { _ => fail Error.Broken { why: "could not encrypt" } }
-    l.out.push_bytes(sealed.view_of())
+    l.out = std.bytes.Bytes.from_vec(sealed)
 }
 
 /// Queues a request. A large body is split into chunks, as sellers expect.
@@ -76,18 +76,27 @@ pub fn Link.request(mut l: Link, r: antseed.httpmsg.Request) needs { crypto.Cryp
         l.send(antseed.frame.HTTP_REQUEST, whole.view_of())?
         return
     }
-    let headers = r.headers.clone()
-    headers.push(antseed.httpmsg.Header { name: antseed.httpmsg.UPLOAD_HEADER, value: "chunked" })
-    let head = antseed.httpmsg.Request { id: r.id.clone(), method: r.method.clone(), path: r.path.clone(), headers, body: Vec.new() }.encode()?
-    l.send(antseed.frame.HTTP_REQUEST, head.view_of())?
+    l.start_upload(r.id, r.method, r.path, r.headers)?
     let at: u64 = 0
-    while at < r.body.len() {
-        let end = std.num.min(at + antseed.httpmsg.UPLOAD_CHUNK, r.body.len())
-        let last = end == r.body.len()
-        let piece = antseed.httpmsg.encode_chunk(r.id, last, r.body.view_of()[at..end])?
-        l.send(if last { antseed.frame.HTTP_REQUEST_END } else { antseed.frame.HTTP_REQUEST_CHUNK }, piece.view_of())?
-        at = end
-    }
+    while at < r.body.len() { at = l.upload(r.id, r.body.view_of(), at)? }
+}
+
+/// The asynchronous buyer waits for writable readiness between pieces.
+pub fn Link.start_upload(mut l: Link, id: str, method: str, path: str, fields: Vec<antseed.httpmsg.Header>)
+    needs { crypto.Crypto } fails { Error, antseed.httpmsg.Error } {
+    let headers = fields.clone()
+    headers.push(antseed.httpmsg.Header { name: antseed.httpmsg.UPLOAD_HEADER, value: "chunked" })
+    let head = antseed.httpmsg.Request { id: id.clone(), method: method.clone(), path: path.clone(), headers, body: Vec.new() }.encode()?
+    l.send(antseed.frame.HTTP_REQUEST, head.view_of())?
+}
+
+pub fn Link.upload(mut l: Link, id: str, body: [u8], at: u64) -> u64 needs { crypto.Crypto } fails { Error, antseed.httpmsg.Error } {
+    if at >= body.len { return body.len }
+    let end = at + std.num.min(antseed.httpmsg.UPLOAD_CHUNK, body.len - at)
+    let last = end == body.len
+    let piece = antseed.httpmsg.encode_chunk(id, last, body[at..end])?
+    l.send(if last { antseed.frame.HTTP_REQUEST_END } else { antseed.frame.HTTP_REQUEST_CHUNK }, piece.view_of())?
+    end
 }
 
 /// Adds bytes read from the connection.

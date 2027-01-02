@@ -1,8 +1,10 @@
 /// The loopback interface consumed by apps/cli/src/gateway.
 namespace antseed.proxy
 
+const READ_SIZE: u64 = 65_536
+
 @derive(Copy, Eq)
-enum Phase { Head, Body, Ready, Queued, Sent, Streaming, Flush, Gone }
+enum Phase { Head, Body, Ready, Queued, Uploading, Sent, Streaming, Flush, Gone }
 
 linear struct Client {
     socket: shared.pipe.Pipe,
@@ -13,6 +15,8 @@ linear struct Client {
     query: str = "",
     headers: Vec<shared.http1.Header> = Vec.new(),
     body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sized: Option<u64> = .None,
+    offset: u64 = 0,
     slot: u64 = std.u64.MAX,
     model: str = "",
     pin: str = "",
@@ -54,7 +58,7 @@ fn Client.error(mut c: Client, status: u16, code: str, message: str) {
 }
 
 fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Error } {
-    match c.socket.read(65_536) {
+    match c.socket.read(READ_SIZE) {
         .Blocked => return,
         .Moved => (),
         _ => { c.phase = .Gone; return }
@@ -77,6 +81,7 @@ fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Err
             c.error(413u16, "body_too_large", "Request exceeds the gateway body size")
             return
         }
+        if req.framing is .Sized { len } { c.sized = .Some(len) }
         let end = req.target.find("?") ?? req.target.len
         c.path = req.target[0..end].clone()
         c.query = req.target[end..req.target.len].clone()
@@ -86,6 +91,13 @@ fn Client.read(mut c: Client, secret: str) needs { Os } fails { shared.http1.Err
         c.phase = .Body
     }
     if c.phase == .Body {
+        if c.sized is .Some(len) {
+            if c.socket.rx.len() < len { return }
+            if c.socket.rx.len() > len { fail shared.http1.Error.Bad }
+            c.body = std.mem.replace(mut c.socket.rx, std.bytes.Bytes.new())
+            c.phase = .Ready
+            return
+        }
         c.intake.take(mut c.socket.rx, mut c.body)?
         if c.body.len() > antseed.frame.MAX_PAYLOAD {
             c.error(413u16, "body_too_large", "Request exceeds the gateway body size")
@@ -105,6 +117,17 @@ fn Client.flush(mut c: Client, mut poll: std.sys.Poller) needs { Os } {
 }
 
 fn Client.dispatch(mut c: Client, mut link: antseed.link.Link) needs { crypto.Crypto, std.sys.Clock } fails { Problem } {
+    let token = c.socket.token
+    if c.phase == .Uploading {
+        // Coalesce protocol frames into one socket read's worth of data.
+        // Return to the poller before advancing this upload further.
+        let end = std.num.min(c.offset + READ_SIZE, c.body.len())
+        while c.offset < end {
+            c.offset = link.upload("$token", c.body.view_of(), c.offset) ?? fail Problem.Offline
+        }
+        if c.offset == c.body.len() { c.body = std.bytes.Bytes.new(); c.phase = .Sent }
+        return
+    }
     let headers: Vec<antseed.httpmsg.Header> = Vec.new()
     for h in c.headers {
         // Never send a gateway credential, cookie, account or policy to a peer.
@@ -114,13 +137,17 @@ fn Client.dispatch(mut c: Client, mut link: antseed.link.Link) needs { crypto.Cr
             _ => (),
         }
     }
+    c.since = std.sys.Clock.now()
+    if c.body.len() > antseed.httpmsg.UPLOAD_THRESHOLD {
+        c.phase = .Uploading
+        link.start_upload("$token", c.method, c.path, headers) ?? fail Problem.Offline
+        return
+    }
     let payload = std.mem.replace(mut c.body, std.bytes.Bytes.new())
-    let token = c.socket.token
     let request = antseed.httpmsg.Request {
         id: "$token", method: c.method.clone(), path: c.path.clone(), headers, body: payload.into_vec(),
     }
     c.phase = .Sent
-    c.since = std.sys.Clock.now()
     link.request(request) ?? fail Problem.Offline
 }
 

@@ -46,7 +46,7 @@ const settings = { buyer: { nativeSellers: [
   { address: second.address, peerId: second.peerId, services },
 ] } };
 writeFileSync(config, JSON.stringify(settings));
-const program = resolve('build/antseed');
+const program = resolve(process.env.BLOOD_NATIVE_BUYER || 'build/antseed');
 const child = start(program, ['buyer', 'start', '--data-dir', home, '--config', config, '--port', String(port)],
   { ...env, ANTSEED_GATEWAY_CONTROL_SECRET: secret });
 
@@ -131,8 +131,29 @@ const many = await Promise.all(Array.from({ length: 60 }, (_, i) => ask(chat('pa
 for (const [i, reply] of many.entries()) assert.equal(eventText(reply), 'You said: parallel ' + i);
 assert.equal((await metrics()).connectionsOpened, connected.connectionsOpened);
 console.log('ok   60 simultaneous streams reuse the same link');
-const large = await ask(chat('a'.repeat(800000)), { chunked: true });
+if (process.env.UPLOAD_BENCH === '1') {
+  for (const bytes of [100000, 4000000]) {
+    const body = chat('a'.repeat(bytes));
+    const times = [];
+    for (let i = 0; i < 17; i++) {
+      const start = performance.now();
+      const reply = await ask(body, { headers: simultaneous });
+      times.push(performance.now() - start);
+      assert.equal(JSON.parse(reply.text).choices[0].message.content, bytes + ' characters');
+    }
+    times.sort((a, b) => a - b);
+    const rss = Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8' }));
+    console.log('upload', bytes, 'median ms', times[8].toFixed(3), 'resident KiB', rss);
+  }
+}
+const [large, short, other] = await Promise.all([
+  ask(chat('a'.repeat(800000)), { headers: simultaneous, chunked: true }),
+  ask(chat('alongside'), { headers: simultaneous }),
+  ask(chat('b'.repeat(975123)), { headers: simultaneous }),
+]);
 assert.equal(JSON.parse(large.text).choices[0].message.content, '800000 characters');
+assert.equal(JSON.parse(short.text).choices[0].message.content, 'You said: alongside');
+assert.equal(JSON.parse(other.text).choices[0].message.content, '975123 characters');
 assert.equal((await ask(chat('wait 2', true), { cancel: true })).status, 200);
 assert.equal((await ask(chat('still running'))).status, 200);
 const after = await metrics();
