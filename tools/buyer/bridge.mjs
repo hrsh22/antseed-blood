@@ -121,6 +121,33 @@ export function wholeArguments(text) {
   try { JSON.parse(text); return true; } catch { return false; }
 }
 
+// FrameDecoder promises an independent payload. Keep that ownership
+// boundary even for Buffer input, whose slice method would alias the source.
+export function receivePacket(src, max) {
+  if (src.length < 9 || src.length - 9 > max || src[0] < 33 || src[0] > 36) return null;
+  const messageId = native.packet(src);
+  if (messageId === null) return null;
+  const payload = src.constructor === Uint8Array ? src.slice(9) : new Uint8Array(src.subarray(9));
+  return [{ type: src[0], messageId, payload }];
+}
+
+// The mux exclusively owns this payload. Hand its body view to the
+// recipient without retaining unrelated packets or the socket's buffer.
+export function incomingChunk(src) {
+  const requestId = native.incoming(src, true);
+  if (requestId === null) return null;
+  const i = 2 + (src[0] << 8) + src[1];
+  return { requestId, data: src.subarray(i + 5), done: src[i] === 1 };
+}
+
+export function incomingResponse(src) {
+  const fields = native.incoming(src, false);
+  if (!fields) return null;
+  const headers = {};
+  for (let i = 3; i < fields.length; i += 2) headers[fields[i]] = fields[i + 1];
+  return { requestId: fields[0], statusCode: fields[1], headers, body: src.subarray(fields[2]) };
+}
+
 // ProxyMux passes its body by reference until the frame is written.
 // Fields containing NUL cannot use the packed label representation.
 // Blood checks the exact field count and asks for the original codec.

@@ -1,0 +1,60 @@
+/// packages/protocol/src/framing.ts and request-codec.ts. Fast path for
+/// complete HTTP replies only. The protocol decoder handles fragments,
+/// multiple frames and all non-HTTP message types.
+namespace buyer
+
+priv fn read_be(src: [u8], mut pos: u64, width: u64) -> u64 fails { UseJS } {
+    if pos > src.len || width > src.len - pos { fail UseJS {} }
+    let n: u64 = 0
+    for _ in 0..width {
+        n = (n << 8) | src[pos].to_u64()
+        pos = pos + 1
+    }
+    n
+}
+
+// Zero denotes a miss. Offset by one to preserve the whole u32 id range.
+@export("antseed_packet")
+pub fn packet(src: [u8]) -> u64 {
+    if src.len < 9 || src[0] < 33 || src[0] > 36 { return 0 }
+    let pos: u64 = 1
+    let id = read_be(src, mut pos, 4) ?? return 0
+    let size = read_be(src, mut pos, 4) ?? return 0
+    if size == src.len - pos { id + 1 } else { 0 }
+}
+
+priv fn wire_field(src: [u8], mut pos: u64) -> u64 fails { UseJS } {
+    let n = read_be(src, mut pos, 2)?
+    if n > src.len - pos { fail UseJS {} }
+    let s = src[pos..pos + n]
+    // TextDecoder strips a leading BOM separately from every label.
+    if std.bytes.starts_with(s, "\u{FEFF}") || !std.bytes.is_valid_utf8(s) { fail UseJS {} }
+    pos = pos + n
+    n
+}
+
+// Return the request id size, status or done flag, and offset of the body.
+priv fn decode(src: [u8], chunk: bool, mut meta: [u64], dest: u64) needs { Events } fails { UseJS } {
+    let pos: u64 = 0
+    meta[0] = wire_field(src, mut pos)?
+    meta[1] = read_be(src, mut pos, if chunk { 1 } else { 2 })?
+    if !chunk {
+        let count = read_be(src, mut pos, 2)?
+        for _ in 0..count {
+            let size = wire_field(src, mut pos)?
+            let boundary = pos
+            let n = wire_field(src, mut pos)?
+            if size == 0 || !Events.push(dest, src[boundary-size..boundary], src[pos-n..pos], false) { fail UseJS {} }
+        }
+    }
+    let size = read_be(src, mut pos, 4)?
+    if size != src.len - pos { fail UseJS {} }
+    meta[2] = pos
+}
+
+@export("antseed_incoming")
+pub fn incoming(src: [u8], chunk: bool, mut meta: [u64], dest: u64) -> bool needs { Events } {
+    if meta.len != 3 { return false }
+    decode(src, chunk, mut meta, dest) catch { UseJS => return false }
+    true
+}

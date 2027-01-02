@@ -280,6 +280,41 @@ bool antseed_push_event(uint64_t address, const uint8_t *name, size_t name_len,
         napi_set_element(env, list->result, list->index++, value) == napi_ok;
 }
 
+static napi_value packet(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg, id;
+    bytes src;
+    CHECK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    if (!argc || !read_bytes(env, arg, &src)) return miss(env);
+    uint64_t n = antseed_packet(src.data, src.len);
+    if (!n) return miss(env);
+    CHECK(napi_create_uint32(env, (uint32_t)(n - 1), &id));
+    return id;
+}
+
+static napi_value incoming(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2], id, value;
+    uint64_t meta[3];
+    bool chunk;
+    bytes src;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2 || !read_bytes(env, args[0], &src)) return miss(env);
+    CHECK(napi_get_value_bool(env, args[1], &chunk));
+    frame_list list = { env, NULL, NULL, 3, 1 };
+    if (!antseed_incoming(src.data, src.len, chunk, meta, 3, (uintptr_t)&list)) return miss(env);
+    if (src.len < 2 || meta[0] > src.len - 2 || meta[2] > src.len) return invalid(env);
+    CHECK(napi_create_string_utf8(env, (const char *)src.data + 2, meta[0], &id));
+    if (chunk) return id;
+    if (!list.result) CHECK(napi_create_array_with_length(env, 3, &list.result));
+    CHECK(napi_set_element(env, list.result, 0, id));
+    for (uint32_t i = 1; i <= 2; i++) {
+        CHECK(napi_create_double(env, (double)meta[i], &value));
+        CHECK(napi_set_element(env, list.result, i, value));
+    }
+    return list.result;
+}
+
 static napi_value frames(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2];
@@ -392,7 +427,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(packet), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

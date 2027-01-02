@@ -153,8 +153,8 @@ function streams() {
 }
 
 // The CLI uses the workspace's shared dependency graph. Interpose only
-// the resolved ProxyMux URL, only in this process, and remove the hook
-// once Node has loaded that module. No package on disk is patched.
+// exact installed module URLs and remove the hook once loaded. No
+// package on disk is patched.
 function wire() {
   const core = join(upstream, 'packages/buyer-core');
   const protocol = join(upstream, 'packages/protocol');
@@ -169,7 +169,17 @@ function wire() {
   mux = replace(mux, 'encodeFrame(', 'wireFrame(', 9);
   mux = replace(mux, 'data: body.slice(offset, end)', 'data: body.subarray(offset, end)');
   const bridge = pathToFileURL(join(target, 'dist/proxy/blood.mjs')).href;
-  const source = `import { httpFrame } from ${JSON.stringify(bridge)};
+  mux = replace(mux, 'decodeHttpResponseChunk(frame.payload)', 'incomingChunk(frame.payload) ?? decodeHttpResponseChunk(frame.payload)', 4);
+  mux = replace(mux, 'decodeHttpResponse(frame.payload)', 'incomingResponse(frame.payload) ?? decodeHttpResponse(frame.payload)', 2);
+  const framing = realpathSync(join(protocol, 'dist/framing.js'));
+  const feed = 'feed(chunk) {';
+  const decoder = replace(read(framing), feed, `${feed}
+        if (!this._buffer.length) {
+            const packet = receivePacket(chunk, MAX_PAYLOAD_SIZE);
+            if (packet) return packet;
+        }`);
+  writeFileSync(join(modules, 'blood-framing.js'), `import { receivePacket } from ${JSON.stringify(bridge)};\n${decoder}`);
+  const source = `import { httpFrame, incomingChunk, incomingResponse } from ${JSON.stringify(bridge)};
 import { MAX_PAYLOAD_SIZE } from '@antseed/protocol/messages';
 ${read(join(root, 'tools/buyer/mux.mjs'))}
 ${mux}`;
@@ -178,10 +188,16 @@ ${mux}`;
   run(process.execPath, ['--check', patched]);
   writeFileSync(join(modules, 'blood-loader.mjs'), `import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
+const modules = new Map([
+  [${JSON.stringify(pathToFileURL(original).href)}, './blood-mux.js'],
+  [${JSON.stringify(pathToFileURL(framing).href)}, './blood-framing.js'],
+]);
 const hook = registerHooks({ load(url, context, next) {
-  if (url !== ${JSON.stringify(pathToFileURL(original).href)}) return next(url, context);
-  hook.deregister();
-  return { format: 'module', shortCircuit: true, source: readFileSync(new URL('./blood-mux.js', import.meta.url), 'utf8') };
+  const file = modules.get(url);
+  if (!file) return next(url, context);
+  modules.delete(url);
+  if (!modules.size) hook.deregister();
+  return { format: 'module', shortCircuit: true, source: readFileSync(new URL(file, import.meta.url), 'utf8') };
 } });
 `);
   const entry = join(dist, 'cli/index.js');
