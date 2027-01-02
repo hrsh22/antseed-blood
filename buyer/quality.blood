@@ -15,23 +15,7 @@ priv const STOP: u32 = 128u32
 priv const LENGTH: u32 = 256u32
 priv const TOOL: u32 = 512u32
 
-fn visible(raw: [u8]) -> bool fails { UseJS } {
-    // Match String.trim. A Unicode escape can hide whitespace.
-    let pos: u64 = 0
-    while pos < raw.len {
-        let c = raw[pos]
-        if c == '\\' { fail UseJS {} }
-        if c >= 128 {
-            let d = std.bytes.decode_utf8_at(raw, pos) ?? fail UseJS {}
-            if d.c == 0x85u32 || (d.c != 0xFEFFu32 && !std.text.is_whitespace(d.c)) { return true }
-            pos = pos + d.len
-        } else {
-            if c > 32 { return true }
-            pos = pos + 1
-        }
-    }
-    false
-}
+fn visible(raw: [u8]) -> bool fails { UseJS } { adapter.visible(raw) ?? fail UseJS {} }
 
 priv fn choice(mut p: std.json.Pull) -> u32 fails { std.json.Bad, UseJS } {
     p.enter_array()?

@@ -288,7 +288,7 @@ fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: shared.htt
     if status >= 400u16 { s.first_most = std.num.max(s.first_most, MAX_PROBLEM) }
     else if s.model is .Some(_) && !kind.starts_with("video/") && !kind.starts_with("audio/") {
         s.counts = true
-        s.usage = gateway.usage.Reader.new(kind)
+        s.usage = shared.usage.Reader.new(kind)
     }
     if status == 200u16 && s.route.prefix == gateway.shape.MODELS && (s.policy.models is .Some(_) || s.zero_cap) { s.rewrite = .Models }
     else if status == 402u16 && kind.starts_with("application/json") { s.rewrite = .Credits }
@@ -405,7 +405,7 @@ fn Gateway.broken(mut g: Gateway, mut s: Session, why: str) needs { gateway.Os, 
 fn Gateway.end(mut g: Gateway, mut s: Session, status: u16, problem: Option<gateway.shape.Problem>) needs { gateway.Os, sqlite.Native } {
     if s.tag.is_empty() || s.ended { return }
     s.ended = true
-    let tokens = if s.counts { s.usage.finish() } else { Option<gateway.usage.Tokens>.None }
+    let tokens = if s.counts { s.usage.finish() } else { Option<shared.usage.Tokens>.None }
     let outcome = std.mem.replace(mut s.outcome, gateway.store.Outcome {})
     if outcome.latency_ms is .None { outcome.latency_ms = .Some(if g.wall > s.started { g.wall - s.started } else { 0 }) }
     if outcome.first_token_ms is .Some(_) && tokens is .Some(t) && t.output >= 20 && g.wall > s.responded {

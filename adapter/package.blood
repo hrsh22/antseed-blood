@@ -1,0 +1,5 @@
+/// Pure protocol conversion shared by the native buyer and Node-API.
+Package {
+    name: "adapter"
+    version: "0.1.0"
+}

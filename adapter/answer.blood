@@ -1,0 +1,282 @@
+/// packages/api-adapter/src/{response-transform,canonical}.ts. The official
+/// adapter owns failure classification, finish reasons and reported usage.
+/// Render a complete single-text answer in the destination wire format.
+namespace adapter
+
+// Keep the generated framing separate from the borrowed answer. Each
+// recorded position inserts that span into the final owned ArrayBuffer.
+pub struct ReplyWriter { pub data: std.bytes.Bytes, pub offsets: Vec<u64> }
+
+priv fn writer(capacity: u64) -> ReplyWriter {
+    ReplyWriter { data: std.bytes.Bytes.with_capacity(capacity), offsets: Vec.new() }
+}
+
+priv fn answer_text(mut out: ReplyWriter, text: [u8], encoded: bool) {
+    if encoded { out.offsets.push(out.data.len()) }
+    else { std.json.push_str_bytes(mut out.data, text) }
+}
+
+pub fn answer(tag: u32, id: [u8], model: [u8], text: [u8], finish: [u8], usage: [u8], created: u64, end_turn: u32) -> Option<ReplyWriter> {
+    let target = tag & 3u32
+    let encoded = (tag & 4u32) != 0u32
+    if (tag & 8u32) != 0u32 {
+        if !encoded { return .None }
+        return stream_answer(target, id, model, text, finish, usage, created, end_turn)
+    }
+    if target > 2u32 { return .None }
+    let out = json_answer(target, id, model, text, finish, usage, created, end_turn, encoded)
+    .Some(out)
+}
+
+priv fn json_answer(target: u32, id: [u8], model: [u8], text: [u8], finish: [u8], usage: [u8], created: u64, end_turn: u32, encoded: bool) -> ReplyWriter {
+    let strings = if encoded { 0u64 } else if target == 2u32 { 2 * text.len } else { text.len }
+    let out = writer(380 + id.len + model.len + strings + finish.len + usage.len)
+    out.data.push_str("{\"id\":")
+    std.json.push_str_bytes(mut out.data, id)
+    if target == 0u32 {
+        out.data.push_str(",\"object\":\"chat.completion\",\"model\":")
+        std.json.push_str_bytes(mut out.data, model)
+        out.data.push_str(",\"created\":")
+        out.data.push_u64(created)
+        out.data.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+        answer_text(mut out, text, encoded)
+        out.data.push_str("},\"finish_reason\":")
+        std.json.push_str_bytes(mut out.data, finish)
+        out.data.push_str("}]")
+    } else if target == 1u32 {
+        out.data.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+        std.json.push_str_bytes(mut out.data, model)
+        out.data.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
+        answer_text(mut out, text, encoded)
+        out.data.push_str("}],\"stop_reason\":")
+        std.json.push_str_bytes(mut out.data, finish)
+        out.data.push_str(",\"stop_sequence\":null")
+    } else if target == 2u32 {
+        response_fields(mut out, model, text, finish, created, end_turn, encoded)
+    }
+    out.data.push_str(",\"usage\":")
+    out.data.push_bytes(usage)
+    out.data.push_byte('}')
+    out
+}
+
+priv fn content_part(mut out: ReplyWriter, text: [u8], encoded: bool) {
+    out.data.push_str("{\"type\":\"output_text\",\"text\":")
+    answer_text(mut out, text, encoded)
+    out.data.push_str(",\"annotations\":[]}")
+}
+
+priv fn message_item(mut out: ReplyWriter, item: [u8], text: [u8], encoded: bool) {
+    out.data.push_str("{\"type\":\"message\",\"id\":")
+    std.json.push_str_bytes(mut out.data, item)
+    out.data.push_str(",\"role\":\"assistant\",\"status\":")
+    if text.len == 0 { out.data.push_str("\"in_progress\",\"content\":[]}") }
+    else {
+        out.data.push_str("\"completed\",\"content\":[")
+        content_part(mut out, text, encoded)
+        out.data.push_str("]}")
+    }
+}
+
+// A zero-length span is the initial event. Even a quoted empty string
+// would have two bytes. Reuse the JSON renderer for the closing event.
+priv fn response_fields(mut out: ReplyWriter, model: [u8], text: [u8], item: [u8], created: u64, end_turn: u32, encoded: bool) {
+    out.data.push_str(",\"object\":\"response\",\"model\":")
+    std.json.push_str_bytes(mut out.data, model)
+    out.data.push_str(if text.len == 0 { ",\"status\":\"in_progress\"" } else { ",\"status\":\"completed\"" })
+    out.data.push_str(",\"created_at\":")
+    out.data.push_u64(created)
+    out.data.push_str(",\"output\":[")
+    if text.len != 0 { message_item(mut out, item, text, encoded) }
+    out.data.push_str("],\"output_text\":")
+    if text.len == 0 { out.data.push_str("\"\"") } else { answer_text(mut out, text, encoded) }
+    if end_turn == 1u32 { out.data.push_str(",\"end_turn\":false") }
+    if end_turn == 2u32 { out.data.push_str(",\"end_turn\":true") }
+}
+
+priv fn event_open(mut out: ReplyWriter, kind: str) {
+    out.data.push_str("event: ")
+    out.data.push_str(kind)
+    out.data.push_str("\ndata: {\"type\":\"")
+    out.data.push_str(kind)
+    out.data.push_byte('"')
+}
+
+priv fn response_events(mut out: ReplyWriter, id: [u8], model: [u8], text: [u8], item: [u8], usage: [u8], created: u64, end_turn: u32, first: u64, stop: u64, sequence: u64) {
+    let types = ["response.created", "response.output_item.added", "response.content_part.added",
+        "response.output_text.delta", "response.output_text.done", "response.content_part.done",
+        "response.output_item.done", "response.completed"]
+    for i in first..stop {
+        event_open(mut out, types[i])
+        out.data.push_str(",\"sequence_number\":")
+        out.data.push_u64(sequence + i - first)
+        if i == 0 || i == 7 {
+            out.data.push_str(",\"response\":{\"id\":")
+            std.json.push_str_bytes(mut out.data, id)
+            response_fields(mut out, model, if i == 0 { text[0..0] } else { text }, item, created, end_turn, true)
+            out.data.push_str(",\"usage\":")
+            out.data.push_bytes(usage)
+            out.data.push_byte('}')
+        } else if i == 1 || i == 6 {
+            out.data.push_str(",\"output_index\":0,\"item\":")
+            message_item(mut out, item, if i == 1 { text[0..0] } else { text }, true)
+        } else {
+            out.data.push_str(",\"output_index\":0,\"item_id\":")
+            std.json.push_str_bytes(mut out.data, item)
+            out.data.push_str(",\"content_index\":0")
+            if i == 2 || i == 5 {
+                out.data.push_str(",\"part\":")
+                content_part(mut out, if i == 2 { text[0..0] } else { text }, i != 2)
+            } else {
+                out.data.push_str(if i == 3 { ",\"delta\":" } else { ",\"text\":" })
+                out.offsets.push(out.data.len())
+                out.data.push_str(",\"logprobs\":[]")
+            }
+        }
+        out.data.push_str("}\n\n")
+    }
+    if stop == types.len { out.data.push_str("data: [DONE]\n\n") }
+}
+
+priv fn message_events(mut out: ReplyWriter, id: [u8], model: [u8], text: [u8], finish: [u8], usage: [u8]) fails { std.json.Bad, Unsupported } {
+    let counts = rich_fields(usage, ["start", "end"])?
+    message_start(mut out, id, model, counts.get(usage, "start"))
+    event_open(mut out, "content_block_delta")
+    out.data.push_str(",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":")
+    out.offsets.push(out.data.len())
+    out.data.push_str("}}\n\n")
+    message_end(mut out, finish, counts.get(usage, "end"))
+}
+
+priv fn message_start(mut out: ReplyWriter, id: [u8], model: [u8], counts: [u8]) {
+    event_open(mut out, "message_start")
+    out.data.push_str(",\"message\":{\"id\":")
+    std.json.push_str_bytes(mut out.data, id)
+    out.data.push_str(",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    std.json.push_str_bytes(mut out.data, model)
+    out.data.push_str(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":")
+    out.data.push_bytes(counts)
+    out.data.push_str("}}\n\n")
+    event_open(mut out, "content_block_start")
+    out.data.push_str(",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+}
+
+priv fn message_end(mut out: ReplyWriter, finish: [u8], counts: [u8]) {
+    event_open(mut out, "content_block_stop")
+    out.data.push_str(",\"index\":0}\n\n")
+    event_open(mut out, "message_delta")
+    out.data.push_str(",\"delta\":{\"stop_reason\":")
+    std.json.push_str_bytes(mut out.data, finish)
+    out.data.push_str(",\"stop_sequence\":null},\"usage\":")
+    out.data.push_bytes(counts)
+    out.data.push_str("}\n\n")
+    event_open(mut out, "message_stop")
+    out.data.push_str("}\n\n")
+}
+
+// A streamed Responses answer includes the text six times. Reserve once
+// and reuse the quoted span in each event without decoding its contents.
+priv fn stream_answer(target: u32, id: [u8], model: [u8], text: [u8], finish: [u8], usage: [u8], created: u64, end_turn: u32) -> Option<ReplyWriter> {
+    let capacity = if target == 2u32 { 2400 + 7 * finish.len + 2 * (id.len + model.len + usage.len) }
+        else { 940 + 3 * (id.len + model.len) + usage.len }
+    let out = writer(capacity)
+    if target == 0u32 {
+        chat_prefix(mut out.data, id, model, created)
+        out.data.push_str("\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n")
+        chat_prefix(mut out.data, id, model, created)
+        out.data.push_str("\"content\":")
+        out.offsets.push(out.data.len())
+        out.data.push_str("},\"finish_reason\":null}]}\n\n")
+        chat_prefix(mut out.data, id, model, created)
+        out.data.push_str("},\"finish_reason\":")
+        std.json.push_str_bytes(mut out.data, finish)
+        out.data.push_str("}],\"usage\":")
+        out.data.push_bytes(usage)
+        out.data.push_str("}\n\ndata: [DONE]\n\n")
+    } else if target == 1u32 { message_events(mut out, id, model, text, finish, usage) ?? return .None }
+    else if target == 2u32 { response_events(mut out, id, model, text, finish, usage, created, end_turn, 0, 8, 0) }
+    else { return .None }
+    .Some(out)
+}
+
+/// A sink for the standalone buyer. Node's ArrayBuffer has a shorter
+/// lifetime than an asynchronous socket write, so keep only owned bytes.
+pub struct TextReply {
+    pub target: u32,
+    pub id: str,
+    pub model: str,
+    pub created: u64,
+    pub end_turn: u32,
+    pub finish: str,
+    priv sequence: u64 = 3,
+}
+
+pub fn TextReply.new() -> TextReply {
+    TextReply { id: "", model: "", target: 3u32, created: 0, end_turn: 0u32, finish: "" }
+}
+
+priv fn ReplyWriter.write(move out: ReplyWriter, text: [u8], mut dst: std.bytes.Bytes) {
+    let from: u64 = 0
+    for at in out.offsets {
+        dst.push_bytes(out.data.view_range(from, at))
+        dst.push_bytes(text)
+        from = at
+    }
+    dst.push_bytes(out.data.view_range(from, out.data.len()))
+}
+
+pub fn TextReply.json(r: TextReply, quoted: [u8], usage: [u8]) -> std.bytes.Bytes {
+    let out = json_answer(r.target, std.bytes.of_str(r.id).view_of(), std.bytes.of_str(r.model).view_of(),
+        quoted, std.bytes.of_str(r.finish).view_of(), usage, r.created, r.end_turn, true)
+    let dst = std.bytes.Bytes.with_capacity(out.data.len() + out.offsets.len() * quoted.len)
+    out.write(quoted, mut dst)
+    dst
+}
+
+pub fn TextReply.start(r: TextReply, usage: [u8], mut dst: std.bytes.Bytes) {
+    let id = std.bytes.of_str(r.id)
+    let model = std.bytes.of_str(r.model)
+    if r.target == 0u32 {
+        chat_prefix(mut dst, id.view_of(), model.view_of(), r.created)
+        dst.push_str("\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n")
+    } else {
+        let out = writer(1024)
+        if r.target == 1u32 { message_start(mut out, id.view_of(), model.view_of(), usage) }
+        else {
+            response_events(mut out, id.view_of(), model.view_of(), [], std.bytes.of_str(r.finish).view_of(),
+                usage, r.created, r.end_turn, 0, 3, 0)
+        }
+        dst.push_bytes(out.data.view_of())
+    }
+}
+
+pub fn TextReply.push(mut r: TextReply, text: [u8], mut dst: std.bytes.Bytes) {
+    if r.target == 0u32 {
+        chat(mut dst, 0u32, std.bytes.of_str(r.id).view_of(), std.bytes.of_str(r.model).view_of(), r.created, 0, text)
+    } else if r.target == 1u32 { messages(mut dst, 3u32, 0, text) }
+    else {
+        responses(mut dst, std.bytes.of_str(r.finish).view_of(), r.sequence, 0, text)
+        r.sequence = r.sequence + 1
+    }
+}
+
+pub fn TextReply.end(r: TextReply, quoted: [u8], usage: [u8], mut dst: std.bytes.Bytes) {
+    let id = std.bytes.of_str(r.id)
+    let model = std.bytes.of_str(r.model)
+    if r.target == 0u32 {
+        chat_prefix(mut dst, id.view_of(), model.view_of(), r.created)
+        dst.push_str("},\"finish_reason\":")
+        std.json.push_str(mut dst, r.finish)
+        dst.push_str("}],\"usage\":")
+        dst.push_bytes(usage)
+        dst.push_str("}\n\ndata: [DONE]\n\n")
+    } else {
+        let out = writer(1560)
+        if r.target == 1u32 { message_end(mut out, std.bytes.of_str(r.finish).view_of(), usage) }
+        else {
+            response_events(mut out, id.view_of(), model.view_of(), quoted, std.bytes.of_str(r.finish).view_of(),
+                usage, r.created, r.end_turn, 4, 8, r.sequence)
+        }
+        out.write(quoted, mut dst)
+    }
+}

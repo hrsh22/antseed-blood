@@ -148,7 +148,7 @@ test "answers report the same token counts however they arrive" {
         let start = whole.len()
         whole.resize(start + gateway.testkit.num(row, "fill"), 'x')
         whole.push_str(gateway.testkit.text(row, "after"))
-        let reader = gateway.usage.Reader.new(gateway.testkit.text(row, "type"))
+        let reader = shared.usage.Reader.new(gateway.testkit.text(row, "type"))
         let splits = gateway.testkit.node(row, "splits")
         let from: u64 = 0
         for k in 0..splits.len() {

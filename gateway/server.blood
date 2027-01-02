@@ -153,7 +153,7 @@ linear struct Session {
     buyer_request: Option<str>,
     responded: u64,
     counts: bool,
-    usage: gateway.usage.Reader,
+    usage: shared.usage.Reader,
     /// The start of the answer, for the log.
     first: std.bytes.Bytes,
     first_most: u64,
@@ -187,7 +187,7 @@ fn Session.new(move client: shared.pipe.Pipe, peer: str, due: u64) -> Session {
         chosen_free: false, zero_cap: false, needs_free: false, bound: false, handed: false, orders: Vec.new(), round: 0, since: 0,
         head: std.bytes.Bytes.new(), sent: 0, tag: "", started: 0, ended: false, request_text: .None,
         res: shared.http1.Response { status: 0u16, headers: Vec.new(), framing: .Empty }, head_sent: false, chunked: false, rewrite: .No, kept: std.bytes.Bytes.new(), ending: "",
-        outcome: gateway.store.Outcome {}, buyer_request: .None, responded: 0, counts: false, usage: gateway.usage.Reader.new(""), first: std.bytes.Bytes.new(), first_most: 0,
+        outcome: gateway.store.Outcome {}, buyer_request: .None, responded: 0, counts: false, usage: shared.usage.Reader.new(""), first: std.bytes.Bytes.new(), first_most: 0,
         print: "", copy: gateway.keep.Copy.none(), away: false, replaying: false, over: false, unheard: false,
     }
 }

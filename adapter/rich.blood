@@ -1,23 +1,23 @@
 /// packages/api-adapter/src/{canonical,request-transform}.ts.
 /// Copy the encoded strings, tool arguments
 /// and schemas verbatim only after checking their JSON.stringify spelling.
-namespace buyer
+namespace adapter
 
 @derive(Copy)
 struct Field { key: u64, start: u64, end: u64 }
 struct ObjectFields { keys: Vec<Field> }
 
-fn rich_fields(src: [u8], allowed: [str]) -> ObjectFields fails { std.json.Bad, UseJS } {
+fn rich_fields(src: [u8], allowed: [str]) -> ObjectFields fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     let obj = ObjectFields { keys: Vec.with_capacity(allowed.len) }
     obj.read(mut p, src, allowed)?
-    if !p.at_end() { fail UseJS {} }
+    if !p.at_end() { fail Unsupported {} }
     obj
 }
 
 // Read each element directly on the enclosing array's cursor. Reuse the
 // field slots from the previous turn even across large histories.
-fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8], allowed: [str]) fails { std.json.Bad, UseJS } {
+fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8], allowed: [str]) fails { std.json.Bad, Unsupported } {
     obj.keys.clear()
     p.enter_object()?
     let seen: u64 = 0
@@ -25,17 +25,17 @@ fn ObjectFields.read(mut obj: ObjectFields, mut p: std.json.Pull, src: [u8], all
         let found = for i in 0..allowed.len {
             if std.bytes.eq(k, allowed[i]) {
                 let bit = 1u64 << i
-                if (seen & bit) != 0 { fail UseJS {} }
+                if (seen & bit) != 0 { fail Unsupported {} }
                 seen = seen | bit
                 let start = p.offset()
-                if start < k.len + 2 || src[start - 1] != ':' || src[start - 2] != '"' { fail UseJS {} }
+                if start < k.len + 2 || src[start - 1] != ':' || src[start - 2] != '"' { fail Unsupported {} }
                 let key = start - 2 - k.len
                 p.skip_value()?
                 obj.keys.push(Field { key, start, end: p.offset() })
                 break true
             }
         } else { false }
-        if !found { fail UseJS {} }
+        if !found { fail Unsupported {} }
     }
 }
 
@@ -47,27 +47,27 @@ fn ObjectFields.get(obj: ObjectFields, src: [u8], name: str) -> [u8] from { src 
 fn string_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '"' }
 fn object_value(s: [u8]) -> bool { s.len >= 2 && s[0] == '{' }
 
-fn call_id(mut b: std.bytes.Bytes, id: [u8]) fails { UseJS } {
-    if !string_value(id) || id.len == 2 { fail UseJS {} }
+fn call_id(mut b: std.bytes.Bytes, id: [u8]) fails { Unsupported } {
+    if !string_value(id) || id.len == 2 { fail Unsupported {} }
     if std.bytes.starts_with(id, "\"fc_") { b.push_bytes(id); return }
     b.push_str("\"fc_")
     b.push_bytes(id[1..id.len])
 }
 
-priv fn calls(mut b: std.bytes.Bytes, src: [u8], mut count: u64) fails { std.json.Bad, UseJS } {
+priv fn calls(mut b: std.bytes.Bytes, src: [u8], mut count: u64) fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_array()?
     let before = count
     let call = ObjectFields { keys: Vec.new() }
     while p.next_elem_kind()? is .Some(_) {
         call.read(mut p, src, ["type", "id", "function"])?
-        if !std.bytes.eq(call.get(src, "type"), "\"function\"") { fail UseJS {} }
+        if !std.bytes.eq(call.get(src, "type"), "\"function\"") { fail Unsupported {} }
         let id = call.get(src, "id")
         let spec = call.get(src, "function")
         let function = rich_fields(spec, ["name", "arguments"])?
         let name = function.get(spec, "name")
         let args = function.get(spec, "arguments")
-        if !string_value(name) || !string_value(args) { fail UseJS {} }
+        if !string_value(name) || !string_value(args) { fail Unsupported {} }
         if count > 0 { b.push_byte(',') }
         count = count + 1
         b.push_str("{\"type\":\"function_call\",\"id\":")
@@ -80,13 +80,13 @@ priv fn calls(mut b: std.bytes.Bytes, src: [u8], mut count: u64) fails { std.jso
         b.push_bytes(args)
         b.push_byte('}')
     }
-    if count == before { fail UseJS {} }
+    if count == before { fail Unsupported {} }
 }
 
-priv fn image_part(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJS } {
+priv fn image_part(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, Unsupported } {
     let obj = rich_fields(src, ["url", "detail"])?
     let url = obj.get(src, "url")
-    if !string_value(url) || url.len <= 2 || std.bytes.ends_with(url, ",\"") { fail UseJS {} }
+    if !string_value(url) || url.len <= 2 || std.bytes.ends_with(url, ",\"") { fail Unsupported {} }
     let detail = obj.get(src, "detail")
     b.push_str("{\"type\":\"input_image\",\"image_url\":")
     b.push_bytes(url)
@@ -98,7 +98,7 @@ priv fn image_part(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJ
     b.push_byte('}')
 }
 
-priv fn content_parts(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJS } {
+priv fn content_parts(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_array()?
     let first = true
@@ -108,7 +108,7 @@ priv fn content_parts(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, U
         let kind = block.get(src, "type")
         if !first { b.push_byte(',') }
         first = false
-        if block.keys.len() != 2 { fail UseJS {} }
+        if block.keys.len() != 2 { fail Unsupported {} }
         if std.bytes.eq(kind, "\"text\"") {
             let text = block.get(src, "text")
             let check = std.json.Pull.with_surrogates(text, .Reject)
@@ -117,12 +117,12 @@ priv fn content_parts(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, U
             b.push_bytes(text)
             b.push_byte('}')
         } else if std.bytes.eq(kind, "\"image_url\"") { image_part(mut b, block.get(src, "image_url"))? }
-        else { fail UseJS {} }
+        else { fail Unsupported {} }
     }
-    if first { fail UseJS {} }
+    if first { fail Unsupported {} }
 }
 
-priv fn rich_messages(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJS } {
+priv fn rich_messages(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_array()?
     let count: u64 = 0
@@ -134,7 +134,7 @@ priv fn rich_messages(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, U
         let content = msg.get(src, "content")
         let invocations = msg.get(src, "tool_calls")
         if std.bytes.eq(role, "\"tool\"") {
-            if !string_value(content) || invocations.len != 0 { fail UseJS {} }
+            if !string_value(content) || invocations.len != 0 { fail Unsupported {} }
             if count != 0 { b.push_byte(',') }
             count = count + 1
             b.push_str("{\"type\":\"function_call_output\",\"call_id\":")
@@ -146,10 +146,10 @@ priv fn rich_messages(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, U
         }
         let assistant = std.bytes.eq(role, "\"assistant\"")
         let instructions = std.bytes.eq(role, "\"system\"") || std.bytes.eq(role, "\"developer\"")
-        if !assistant && !instructions && !std.bytes.eq(role, "\"user\"") { fail UseJS {} }
-        if msg.get(src, "tool_call_id").len != 0 || (!assistant && invocations.len != 0) { fail UseJS {} }
+        if !assistant && !instructions && !std.bytes.eq(role, "\"user\"") { fail Unsupported {} }
+        if msg.get(src, "tool_call_id").len != 0 || (!assistant && invocations.len != 0) { fail Unsupported {} }
         if instructions {
-            if count != 0 { fail UseJS {} }
+            if count != 0 { fail Unsupported {} }
             let check = std.json.Pull.with_surrogates(content, .Reject)
             let _ = quoted(mut check)?
             system = true
@@ -171,30 +171,30 @@ priv fn rich_messages(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, U
                 b.push_bytes(content)
                 b.push_byte('}')
             } else if !assistant && !instructions { content_parts(mut b, content)? }
-            else { fail UseJS {} }
+            else { fail Unsupported {} }
             b.push_str("]}")
         }
         if invocations.len != 0 { calls(mut b, invocations, mut count)? }
     }
-    if count == 0 || (system && count == 1) { fail UseJS {} }
+    if count == 0 || (system && count == 1) { fail Unsupported {} }
 }
 
-priv fn tool_list(mut b: std.bytes.Bytes, src: [u8], structured: bool) fails { std.json.Bad, UseJS } {
+priv fn tool_list(mut b: std.bytes.Bytes, src: [u8], structured: bool) fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_array()?
     let first = true
     let tool = ObjectFields { keys: Vec.new() }
     while p.next_elem_kind()? is .Some(_) {
         tool.read(mut p, src, ["type", "function"])?
-        if !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail UseJS {} }
+        if !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail Unsupported {} }
         let spec = tool.get(src, "function")
         let f = rich_fields(spec, ["name", "description", "parameters", "strict"])?
         let name = f.get(spec, "name")
         let desc = f.get(spec, "description")
         let params = f.get(spec, "parameters")
-        if !string_value(name) || name.len == 2 || !object_value(params) { fail UseJS {} }
+        if !string_value(name) || name.len == 2 || !object_value(params) { fail Unsupported {} }
         let check = std.json.Pull.with_surrogates(params, .Reject)
-        if size(mut check, params)? != params.len { fail UseJS {} }
+        if size(mut check, params)? != params.len { fail Unsupported {} }
         if !first { b.push_byte(',') }
         first = false
         b.push_str("{\"type\":\"function\",\"name\":")
@@ -209,23 +209,23 @@ priv fn tool_list(mut b: std.bytes.Bytes, src: [u8], structured: bool) fails { s
             ",\"strict\":true}"
         } else { ",\"strict\":false}" })
     }
-    if first { fail UseJS {} }
+    if first { fail Unsupported {} }
 }
 
-priv fn response_format(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, UseJS } {
+priv fn response_format(mut b: std.bytes.Bytes, src: [u8]) fails { std.json.Bad, Unsupported } {
     let format = rich_fields(src, ["type", "json_schema"])?
-    if !std.bytes.eq(format.get(src, "type"), "\"json_schema\"") { fail UseJS {} }
+    if !std.bytes.eq(format.get(src, "type"), "\"json_schema\"") { fail Unsupported {} }
     let named = format.get(src, "json_schema")
     let check = std.json.Pull.with_surrogates(named, .Reject)
-    if size(mut check, named)? != named.len { fail UseJS {} }
+    if size(mut check, named)? != named.len { fail Unsupported {} }
     let fields = rich_fields(named, ["name", "description", "schema", "strict"])?
-    if !object_value(fields.get(named, "schema")) { fail UseJS {} }
+    if !object_value(fields.get(named, "schema")) { fail Unsupported {} }
     b.push_str(",\"text\":{\"format\":{\"type\":\"json_schema\",")
     b.push_bytes(named[1..named.len])
     b.push_byte('}')
 }
 
-priv fn render_tools(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, structured: bool) fails { std.json.Bad, UseJS } {
+priv fn render_tools(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, structured: bool) fails { std.json.Bad, Unsupported } {
     let tools = root.get(src, "tools")
     if tools.len > 0 {
         b.push_str(",\"tools\":[")
@@ -233,7 +233,7 @@ priv fn render_tools(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, stru
         b.push_byte(']')
         let choice = root.get(src, "tool_choice")
         if choice.len > 0 {
-            if !std.bytes.eq(choice, "\"none\"") && !std.bytes.eq(choice, "\"required\"") && !std.bytes.eq(choice, "\"auto\"") { fail UseJS {} }
+            if !std.bytes.eq(choice, "\"none\"") && !std.bytes.eq(choice, "\"required\"") && !std.bytes.eq(choice, "\"auto\"") { fail Unsupported {} }
             b.push_str(",\"tool_choice\":")
             b.push_bytes(choice)
         }
@@ -241,12 +241,12 @@ priv fn render_tools(mut b: std.bytes.Bytes, src: [u8], root: ObjectFields, stru
     }
 }
 
-fn rich_request(src: [u8], source: u32, target: u32, stream: u32, structured: bool, mut info: [u64]) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
+fn rich_request(src: [u8], source: u32, target: u32, stream: u32, structured: bool, mut info: [u64]) -> std.bytes.Bytes fails { std.json.Bad, Unsupported } {
     // Only opaque subtrees need recursive compact-size checks. All other
     // objects are read field by field and only their strings are spliced.
     let i = std.bytes.find_byte(src, 0, src.len, '\\')
     while i < src.len {
-        if i + 1 >= src.len || src[i + 1] == 'u' || src[i + 1] == '/' { fail UseJS {} }
+        if i + 1 >= src.len || src[i + 1] == 'u' || src[i + 1] == '/' { fail Unsupported {} }
         i = std.bytes.find_byte(src, i + 2, src.len, '\\')
     }
     let root = if source == 0u32 && target == 2u32 {
@@ -261,8 +261,8 @@ fn rich_request(src: [u8], source: u32, target: u32, stream: u32, structured: bo
     }
     let format = root.get(src, "response_format")
     let model = root.get(src, "model")
-    if !string_value(model) || model.len == 2 { fail UseJS {} }
-    for c in model { if c < 33 || c > 126 || c == '\\' { fail UseJS {} } }
+    if !string_value(model) || model.len == 2 { fail Unsupported {} }
+    for c in model { if c < 33 || c > 126 || c == '\\' { fail Unsupported {} } }
     for j in 0..root.keys.len() {
         let item = root.keys[j]
         if std.bytes.eq(src[item.key..item.start - 2], "model") { info[0] = item.start + 1 }
@@ -284,7 +284,7 @@ fn rich_request(src: [u8], source: u32, target: u32, stream: u32, structured: bo
     let tokens = if newer.len > 0 { newer } else { older }
     if tokens.len > 0 {
         let number = std.json.Pull.with_surrogates(tokens, .Reject)
-        if number.read_u64()? > 9_007_199_254_740_991 || !number.at_end() { fail UseJS {} }
+        if number.read_u64()? > 9_007_199_254_740_991 || !number.at_end() { fail Unsupported {} }
         b.push_str(",\"max_output_tokens\":")
         b.push_bytes(tokens)
     }

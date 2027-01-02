@@ -26,29 +26,35 @@ const { AntseedNode, toPeerId } = await load('packages/node/dist/index.js');
 const { DHTNode } = await load('packages/node/dist/discovery/index.js');
 
 const MODEL = 'echo-1';
+const chat = 'openai-chat-completions';
+const protocol = process.argv[3] ?? chat;
+const adapter = protocol === chat ? null : await load('apps/cli/dist/proxy/service-api-adapter.js');
 const encode = (text) => new TextEncoder().encode(text);
 const provider = {
   name: 'openai',
   services: [MODEL],
-  serviceApiProtocols: { [MODEL]: ['openai-chat-completions'] },
+  serviceApiProtocols: { [MODEL]: [protocol] },
   pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   maxConcurrency: 50,
   getCapacity: () => ({ current: 0, max: 50 }),
   reply(req) {
-    const body = JSON.parse(new TextDecoder().decode(req.body));
+    const input = adapter ? adapter.transformRequest(req, { from: protocol, to: chat }).request : req;
+    const body = JSON.parse(new TextDecoder().decode(input.body));
     const said = body.messages.at(-1).content;
     // A long question is answered with its size, so an upload test can check every byte arrived.
     const pause = Number(/^wait (\d+)$/.exec(said)?.[1] ?? 0) * 1000;
     return { pause, stream: body.stream === true, words: said.length > 1000 ? [`${said.length} characters`] : `You said: ${said}`.split(/(?<= )/) };
   },
   async handleRequest(req) {
-    const { words } = this.reply(req);
+    const { words, stream } = this.reply(req);
     const answer = {
       id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: MODEL,
       choices: [{ index: 0, message: { role: 'assistant', content: words.join('') }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length },
     };
-    return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(JSON.stringify(answer)) };
+    const response = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encode(JSON.stringify(answer)) };
+    return adapter ? adapter.transformResponseWithOutcome(response, { from: chat, to: protocol,
+      fallbackModel: MODEL, streamRequested: stream }).response : response;
   },
   async handleRequestStream(req, callbacks) {
     const { pause, stream, words } = this.reply(req);
@@ -56,6 +62,15 @@ const provider = {
     const headers = { 'content-type': 'text/event-stream' };
     // The provider marks a streamed answer, as the official ones do. Without it a buyer stops at the start.
     callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { ...headers, 'x-antseed-streaming': '1' }, body: new Uint8Array(0) });
+    if (adapter) {
+      const result = await this.handleRequest(req);
+      // Send the official adapter's bytes across arbitrary boundaries, including inside UTF-8.
+      for (let at = 0; at < result.body.length; at += 43) {
+        await callbacks.onResponseChunk({ requestId: req.requestId, data: result.body.subarray(at, at + 43), done: false });
+      }
+      await callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+      return result;
+    }
     const base = { id: 'chatcmpl-echo', object: 'chat.completion.chunk', created: 1, model: MODEL };
     const lines = [
       ...words.map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),

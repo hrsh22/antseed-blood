@@ -2,7 +2,7 @@
 ///
 /// Matches Antseed's `apps/cli/src/gateway/response-usage.ts` and `extractUsage` in
 /// `packages/api-adapter/src/utils.ts`. Memory stays bounded however long the answer is.
-namespace gateway.usage
+namespace shared.usage
 
 @derive(Copy, Eq, Show)
 pub struct Tokens {
@@ -183,7 +183,7 @@ priv fn details(f: shared.json.Fields, src: [u8], name: str) -> (bool, Option<u6
     (true, if shared.json.is_null(value) { .None } else { .Some(count(.Some(value))) })
 }
 
-priv fn read(src: [u8]) -> Tokens {
+pub fn read(src: [u8]) -> Tokens {
     let .Some(f) = shared.json.fields(src) else { return Tokens {} }
     let base = count(first(f, src, ["prompt_tokens", "input_tokens"]))
     let output = count(first(f, src, ["completion_tokens", "output_tokens"]))

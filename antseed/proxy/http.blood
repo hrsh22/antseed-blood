@@ -11,6 +11,8 @@ linear struct Client {
     phase: Phase = .Head,
     intake: shared.pipe.Body,
     path: str = "",
+    destination: str = "",
+    adapter: Adapter = Adapter {},
     method: str = "",
     query: str = "",
     headers: Vec<shared.http1.Header> = Vec.new(),
@@ -130,6 +132,7 @@ fn Client.dispatch(mut c: Client, mut link: antseed.link.Link) needs { crypto.Cr
     }
     let headers: Vec<antseed.httpmsg.Header> = Vec.new()
     for h in c.headers {
+        if c.adapter.source < 3u32 && h.name != "content-type" { continue }
         // Never send a gateway credential, cookie, account or policy to a peer.
         match h.name {
             "content-type" | "accept" | "anthropic-version" | "anthropic-beta" | "openai-beta" =>
@@ -137,15 +140,16 @@ fn Client.dispatch(mut c: Client, mut link: antseed.link.Link) needs { crypto.Cr
             _ => (),
         }
     }
+    if c.adapter.source == 1u32 { headers.push(antseed.httpmsg.Header { name: "anthropic-version", value: "2023-06-01" }) }
     c.since = std.sys.Clock.now()
     if c.body.len() > antseed.httpmsg.UPLOAD_THRESHOLD {
         c.phase = .Uploading
-        link.start_upload("$token", c.method, c.path, headers) ?? fail Problem.Offline
+        link.start_upload("$token", c.method, c.destination, headers) ?? fail Problem.Offline
         return
     }
     let payload = std.mem.replace(mut c.body, std.bytes.Bytes.new())
     let request = antseed.httpmsg.Request {
-        id: "$token", method: c.method.clone(), path: c.path.clone(), headers, body: payload.into_vec(),
+        id: "$token", method: c.method.clone(), path: c.destination.clone(), headers, body: payload.into_vec(),
     }
     c.phase = .Sent
     link.request(request) ?? fail Problem.Offline
@@ -161,9 +165,23 @@ fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bo
         c.error(402u16, "payment_required", "This buyer cannot authorize payment")
         return
     }
+    if status >= 400u16 { c.adapter.source = 3u32 }
+    let adapt = c.adapter.source < 3u32
+    let converted = std.bytes.Bytes.new()
+    if adapt && !streaming {
+        let .Some(body) = c.adapter.complete(response.body.view_of()) else {
+            c.error(502u16, "unsupported_response", "Cannot translate this seller reply without losing data")
+            return
+        }
+        converted = body
+    }
     shared.http1.put_status(mut c.socket.tx, status)
     c.socket.tx.push_str("Connection: close\r\n")
+    if adapt {
+        shared.http1.put_header(mut c.socket.tx, "content-type", if c.adapter.stream { "text/event-stream" } else { "application/json" })
+    }
     for h in response.headers {
+        if adapt { continue }
         let name = std.text.ascii_lower_str(h.name)
         if name == "content-type" || name == "retry-after" || name == "content-encoding" {
             shared.http1.put_header(mut c.socket.tx, name, h.value)
@@ -177,13 +195,22 @@ fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bo
     c.socket.tx.push_str("x-antseed-input-usd-per-million: 0\r\nx-antseed-output-usd-per-million: 0\r\n")
     if streaming {
         c.socket.tx.push_str("Transfer-Encoding: chunked\r\n\r\n")
-        shared.http1.put_chunk(mut c.socket.tx, response.body.view_of())
         c.phase = .Streaming
+        if !c.piece(response.body.view_of(), false) { c.phase = .Gone }
     } else {
+        let body = if adapt { converted.view_of() } else { response.body.view_of() }
         c.socket.tx.push_str("Content-Length: ")
-        c.socket.tx.push_u64(response.body.len())
+        c.socket.tx.push_u64(body.len)
         c.socket.tx.push_str("\r\n\r\n")
-        c.socket.tx.push_bytes(response.body.view_of())
+        c.socket.tx.push_bytes(body)
         c.phase = .Flush
     }
+}
+
+fn Client.piece(mut c: Client, data: [u8], last: bool) -> bool {
+    if c.adapter.source == 3u32 { shared.http1.put_chunk(mut c.socket.tx, data); return true }
+    let bytes = std.bytes.Bytes.new()
+    if !c.adapter.feed(data, last, mut bytes) { return false }
+    shared.http1.put_chunk(mut c.socket.tx, bytes.view_of())
+    true
 }

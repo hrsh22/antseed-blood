@@ -1,0 +1,248 @@
+/// The seller's wire protocol can differ from the caller's. Keep the
+/// original body through connection selection. Convert once at dispatch.
+namespace antseed.proxy
+
+fn protocol(path: str) -> u32 {
+    match path {
+        "/v1/chat/completions" => 0u32,
+        "/v1/messages" => 1u32,
+        "/v1/responses" => 2u32,
+        _ => 3u32,
+    }
+}
+
+struct Adapter {
+    source: u32 = 3u32,
+    stream: bool = false,
+    reply: adapter.TextReply = adapter.TextReply.new(),
+    counts: shared.usage.Tokens = shared.usage.Tokens {},
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    started: bool = false,
+    stopped: bool = false,
+    done: bool = false,
+}
+
+fn Client.convert(mut c: Client) -> bool needs { std.sys.Clock } {
+    if c.path == c.destination { return true }
+    let target = protocol(c.path)
+    let source = protocol(c.destination)
+    let info: [u64; 3] = [0, 0, 0]
+    let .Some(body) = adapter.transcode(c.body.view_of(), target, source, 2u32, mut info[0..3]) else { return false }
+    c.body = body
+    c.adapter.source = source
+    c.adapter.stream = info[2] == 1
+    c.adapter.reply.target = target
+    c.adapter.reply.created = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    c.adapter.reply.end_turn = if source == 0u32 { 2u32 } else { 0u32 }
+    c.adapter.reply.model = c.model.clone()
+    true
+}
+
+priv fn Adapter.identity(mut a: Adapter, id: str, model: str) {
+    a.reply.id = id.clone()
+    a.reply.model = model.clone()
+    a.reply.finish = if a.reply.target == 0u32 { "stop" } else if a.reply.target == 1u32 { "end_turn" } else { "msg_${id}_1" }
+}
+
+priv fn Adapter.usage(a: Adapter, start: bool) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let n = a.counts
+    let target = a.reply.target
+    if target == 1u32 {
+        if !a.stream || start {
+            w.field_u64("input_tokens", if a.stream { n.input } else { n.input - n.cached })
+            if !a.stream && n.cached > 0 { w.field_u64("cache_read_input_tokens", n.cached) }
+        }
+        w.field_u64("output_tokens", if start { 0 } else { n.output })
+    } else {
+        w.field_u64(if target == 0u32 { "prompt_tokens" } else { "input_tokens" }, n.input)
+        w.field_u64(if target == 0u32 { "completion_tokens" } else { "output_tokens" }, n.output)
+        w.field_u64("total_tokens", n.input + n.output)
+        if n.cached > 0 && !(target == 0u32 && a.stream) {
+            w.key(if target == 0u32 { "prompt_tokens_details" } else { "input_tokens_details" })
+            w.begin_object()
+            w.field_u64("cached_tokens", n.cached)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    std.bytes.of_str(w.finish())
+}
+
+fn Adapter.complete(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
+    let spans: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    if !adapter.reply_spans(src, a.source, mut spans[0..8]) { return .None }
+    let id = shared.json.text(src[spans[0].to_u64()..spans[1].to_u64()]) ?? return .None
+    let model = shared.json.text(src[spans[2].to_u64()..spans[3].to_u64()]) ?? return .None
+    let text = src[spans[4].to_u64()..spans[5].to_u64()]
+    a.identity(id, model)
+    if spans[6] > 0u32 { a.counts = shared.usage.read(src[spans[6].to_u64()..spans[7].to_u64()]) }
+    if !a.stream { return .Some(a.reply.json(text, a.usage(false).view_of())) }
+    let out = std.bytes.Bytes.new()
+    let value = shared.json.text(text) ?? return .None
+    a.reply.start(a.usage(true).view_of(), mut out)
+    a.reply.push(std.bytes.of_str(value).view_of(), mut out)
+    a.reply.end(text, a.usage(false).view_of(), mut out)
+    .Some(out)
+}
+
+priv fn Adapter.record(mut a: Adapter, obj: shared.json.Fields, src: [u8]) -> bool {
+    if obj.duplicate || obj.given(src, "error") is .Some(_) { return false }
+    if obj.text(src, "id") is .Some(id) {
+        if !a.reply.id.is_empty() && id != a.reply.id { return false }
+        if a.reply.id.is_empty() { a.identity(id, obj.text(src, "model") ?? a.reply.model.clone()) }
+    }
+    if obj.given(src, "usage") is .Some(usage) {
+        let counts = shared.usage.read(usage)
+        if a.source == 1u32 && counts.input == 0 {
+            a.counts.output = counts.output
+        } else { a.counts = counts }
+    }
+    true
+}
+
+priv fn Adapter.delta(mut a: Adapter, value: str, mut out: std.bytes.Bytes) -> bool {
+    if a.stopped || a.reply.id.is_empty() { return false }
+    if a.stream {
+        if !a.started { a.reply.start(a.usage(true).view_of(), mut out) }
+        a.reply.push(std.bytes.of_str(value).view_of(), mut out)
+    }
+    // Only Responses needs the entire text again in its completion events.
+    if !a.stream || a.reply.target == 2u32 { a.text.push_str(value) }
+    a.started = true
+    true
+}
+
+priv fn Adapter.chat_event(mut a: Adapter, obj: shared.json.Fields, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    if !a.record(obj, src) { return false }
+    let arr = obj.get(src, "choices") ?? return false
+    let spans = shared.json.items(arr) ?? return false
+    if spans.is_empty() { return obj.given(src, "usage") is .Some(_) }
+    if spans.len() != 1 { return false }
+    let (from, to) = spans[0]
+    let choice = arr[from..to]
+    let fields = shared.json.fields(choice) ?? return false
+    if fields.duplicate || (fields.number(choice, "index") ?? 0.0) != 0.0 { return false }
+    let raw = fields.get(choice, "delta") ?? return false
+    let delta = shared.json.fields(raw) ?? return false
+    if delta.duplicate { return false }
+    for i in 0..delta.names.len() {
+        let name = delta.names[i]
+        if name != "role" && name != "content" && !shared.json.is_null(delta.at(raw, i)) { return false }
+    }
+    if delta.given(raw, "content") is .Some(content) {
+        let value = shared.json.text(content) ?? return false
+        if !value.is_empty() && !a.delta(value, mut out) { return false }
+    }
+    if fields.given(choice, "finish_reason") is .Some(reason) {
+        if a.stopped || shared.json.text(reason) != .Some("stop") { return false }
+        a.stopped = true
+    }
+    true
+}
+
+priv fn Adapter.event(mut a: Adapter, src: [u8], mut out: std.bytes.Bytes) -> bool {
+    if std.bytes.eq(src, "[DONE]") {
+        if !a.stopped || a.source == 1u32 { return false }
+        a.done = true
+        return true
+    }
+    if a.done { return false }
+    let obj = shared.json.fields(src) ?? return false
+    if obj.duplicate || obj.given(src, "error") is .Some(_) { return false }
+    if a.source == 0u32 { return a.chat_event(obj, src, mut out) }
+    let kind = obj.text(src, "type") ?? return false
+    if a.source == 1u32 {
+        match kind {
+            "message_start" => {
+                let msg = obj.get(src, "message") ?? return false
+                return a.record(shared.json.fields(msg) ?? return false, msg)
+            }
+            "ping" | "content_block_stop" => return true,
+            "content_block_start" => {
+                let block = obj.get(src, "content_block") ?? return false
+                let fields = shared.json.fields(block) ?? return false
+                if fields.text(block, "type") != .Some("text") { return false }
+                let initial = fields.text(block, "text") ?? return false
+                return initial.is_empty() || a.delta(initial, mut out)
+            }
+            "content_block_delta" => {
+                let raw = obj.get(src, "delta") ?? return false
+                let fields = shared.json.fields(raw) ?? return false
+                if fields.text(raw, "type") != .Some("text_delta") { return false }
+                return a.delta(fields.text(raw, "text") ?? return false, mut out)
+            }
+            "message_delta" => {
+                let raw = obj.get(src, "delta") ?? return false
+                let fields = shared.json.fields(raw) ?? return false
+                if fields.text(raw, "stop_reason") != .Some("end_turn") { return false }
+                a.stopped = true
+                return a.record(obj, src)
+            }
+            "message_stop" => { a.done = true; return a.stopped }
+            _ => return false,
+        }
+    }
+    match kind {
+        "response.created" | "response.in_progress" | "response.completed" => {
+            let raw = obj.get(src, "response") ?? return false
+            let fields = shared.json.fields(raw) ?? return false
+            if kind == "response.completed" {
+                if fields.text(raw, "status") != .Some("completed") { return false }
+                a.stopped = true
+                a.done = true
+            }
+            a.record(fields, raw)
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            let raw = obj.get(src, "item") ?? return false
+            let fields = shared.json.fields(raw) ?? return false
+            fields.text(raw, "type") == .Some("message")
+        }
+        "response.content_part.added" | "response.content_part.done" => {
+            let raw = obj.get(src, "part") ?? return false
+            let fields = shared.json.fields(raw) ?? return false
+            fields.text(raw, "type") == .Some("output_text")
+        }
+        "response.output_text.delta" => a.delta(obj.text(src, "delta") ?? return false, mut out),
+        "response.output_text.done" => true,
+        _ => false,
+    }
+}
+
+fn Adapter.feed(mut a: Adapter, chunk: [u8], final: bool, mut out: std.bytes.Bytes) -> bool {
+    let old = a.pending.len()
+    a.pending.push_bytes(chunk)
+    let until = adapter.last_boundary(a.pending.view_of(), old)
+    if until != 0 {
+        let pending = std.mem.replace(mut a.pending, std.bytes.Bytes.new())
+        let src = pending.view_range(0, until)
+        if !std.bytes.is_valid_utf8(src) { return false }
+        let at: u64 = 0
+        let start: u64 = 0
+        while at < until {
+            let lf = std.bytes.find_byte(src, at, until, '\n')
+            if lf == until { return false }
+            if at == lf || (at + 1 == lf && src[at] == '\r') {
+                let joined = std.bytes.Bytes.new()
+                let .Some(block) = adapter.event_fields(src[start..at], mut joined) else { return false }
+                if block.count == 1 && !a.event(src[start + block.first..start + block.last], mut out) { return false }
+                if block.count > 1 && !a.event(joined.view_of(), mut out) { return false }
+                start = lf + 1
+            }
+            at = lf + 1
+        }
+        pending.consume(until)
+        a.pending = pending
+    }
+    if !final { return true }
+    if !a.pending.is_empty() || !a.started || !a.stopped || !a.done { return false }
+    let text = std.bytes.Bytes.new()
+    if !a.stream || a.reply.target == 2u32 { std.json.push_str_bytes(mut text, a.text.view_of()) }
+    let usage = a.usage(false)
+    if a.stream { a.reply.end(text.view_of(), usage.view_of(), mut out) }
+    else { out = a.reply.json(text.view_of(), usage.view_of()) }
+    true
+}

@@ -1,0 +1,60 @@
+/// packages/api-adapter/src/stream-transform.ts, utils.ts: encode one
+/// normalized delta, after the official adapter has advanced its state.
+namespace adapter
+
+pub fn chat_prefix(mut b: std.bytes.Bytes, id: [u8], model: [u8], created: u64) {
+    b.push_str("data: {\"id\":")
+    std.json.push_str_bytes(mut b, id)
+    b.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    std.json.push_str_bytes(mut b, model)
+    b.push_str(",\"created\":")
+    b.push_u64(created)
+    b.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+}
+
+fn chat(mut b: std.bytes.Bytes, kind: u32, id: [u8], model: [u8], created: u64, index: u64, delta: [u8]) {
+    chat_prefix(mut b, id, model, created)
+    if kind == 0u32 { b.push_str("\"content\":") }
+    else if kind == 1u32 { b.push_str("\"reasoning_content\":") }
+    else {
+        b.push_str("\"tool_calls\":[{\"index\":")
+        b.push_u64(index)
+        b.push_str(",\"function\":{\"arguments\":")
+    }
+    std.json.push_str_bytes(mut b, delta)
+    if kind == 2u32 { b.push_str("}}]") }
+    b.push_str("},\"finish_reason\":null}]}\n\n")
+}
+
+fn messages(mut b: std.bytes.Bytes, kind: u32, index: u64, delta: [u8]) {
+    b.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    b.push_u64(index)
+    b.push_str(",\"delta\":{\"type\":")
+    if kind == 3u32 { b.push_str("\"text_delta\",\"text\":") }
+    else if kind == 4u32 { b.push_str("\"thinking_delta\",\"thinking\":") }
+    else { b.push_str("\"input_json_delta\",\"partial_json\":") }
+    std.json.push_str_bytes(mut b, delta)
+    b.push_str("}}\n\n")
+}
+
+fn responses(mut b: std.bytes.Bytes, id: [u8], seq: u64, index: u64, delta: [u8]) {
+    b.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":")
+    b.push_u64(seq)
+    b.push_str(",\"output_index\":")
+    b.push_u64(index)
+    b.push_str(",\"item_id\":")
+    std.json.push_str_bytes(mut b, id)
+    b.push_str(",\"content_index\":0,\"delta\":")
+    std.json.push_str_bytes(mut b, delta)
+    b.push_str(",\"logprobs\":[]}\n\n")
+}
+
+pub fn delta(kind: u32, id: [u8], model: [u8], number: u64, index: u64, text: [u8], mut out: [u8]) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(240 + id.len + model.len + text.len)
+    if kind < 3u32 { chat(mut b, kind, id, model, number, index, text) }
+    else if kind < 6u32 { messages(mut b, kind, index, text) }
+    else if kind == 6u32 { responses(mut b, id, number, index, text) }
+    else { return 0 }
+    if b.len() <= out.len { return std.slice.copy_from(mut out, b.view_of()) }
+    b.len()
+}

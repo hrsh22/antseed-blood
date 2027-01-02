@@ -91,17 +91,25 @@ fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: 
     }
     let best: u64 = std.u64.MAX
     let rank: u64 = std.u64.MAX
+    let direct = false
     for i in 0..cfg.sellers.len() {
         let seller = cfg.sellers[i]
         if c.attempts.contains(i) || (!c.pin.is_empty() && c.pin != seller.peerId) { continue }
         let .Some(order) = priority(rule, seller.peerId, c.model) else { continue }
-        let matches = for offer in seller.services {
-            if offer.model == c.model && path_for(offer.protocol) == c.path { break true }
-        } else { false }
-        if !matches { continue }
-        if order < rank || (order == rank && peers[i].preferred(peers[best])) {
+        let path = ""
+        for offer in seller.services {
+            if offer.model != c.model { continue }
+            let candidate = path_for(offer.protocol)
+            if candidate == c.path { path = candidate; break }
+            if path.is_empty() && protocol(candidate) < 3u32 && protocol(c.path) < 3u32 { path = candidate }
+        }
+        if path.is_empty() { continue }
+        let exact = path == c.path
+        if order < rank || (order == rank && ((exact && !direct) || (exact == direct && peers[i].preferred(peers[best])))) {
             best = i
             rank = order
+            direct = exact
+            c.destination = path
         }
     }
     if best == std.u64.MAX {

@@ -2,5 +2,6 @@
 Package {
     name: "buyer"
     version: "0.1.0"
+    deps: [Dep { name: "adapter", caps: [] }]
     ffi: Ffi { symbols: ["antseed_*"] }
 }

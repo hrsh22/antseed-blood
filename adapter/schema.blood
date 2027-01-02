@@ -1,17 +1,17 @@
 /// packages/api-adapter/src/canonical.ts. Prove strictness for closed
 /// object schemas with scalar leaves. Leave unions, optional properties,
 /// enums and other dialects to the adapter's full strictSchemaUnions.
-namespace buyer
+namespace adapter
 
-priv fn strict_object(schema: [u8]) fails { std.json.Bad, UseJS } {
+priv fn strict_object(schema: [u8]) fails { std.json.Bad, Unsupported } {
     // Antseed counts UTF-16 units. The wire length is an upper bound.
-    if schema.len > 15_000 { fail UseJS {} }
+    if schema.len > 15_000 { fail Unsupported {} }
     let segments: u64 = 1
     for c in schema { if c == ',' { segments = segments + 1 } }
-    if segments > 1_000 { fail UseJS {} }
+    if segments > 1_000 { fail Unsupported {} }
     let obj = rich_fields(schema, ["type", "properties", "required", "additionalProperties", "title", "description"])?
     if !std.bytes.eq(obj.get(schema, "type"), "\"object\"") ||
-        !std.bytes.eq(obj.get(schema, "additionalProperties"), "false") { fail UseJS {} }
+        !std.bytes.eq(obj.get(schema, "additionalProperties"), "false") { fail Unsupported {} }
     let props = obj.get(schema, "properties")
     let p = std.json.Pull.with_surrogates(props, .Reject)
     let names = std.json.Pull.with_surrogates(obj.get(schema, "required"), .Reject)
@@ -19,24 +19,24 @@ priv fn strict_object(schema: [u8]) fails { std.json.Bad, UseJS } {
     names.enter_array()?
     let leaf = ObjectFields { keys: Vec.new() }
     while p.next_field_key()? is .Some(key) {
-        if names.next_elem_kind()? is .None || !std.bytes.eq(key, names.read_str_raw()?) { fail UseJS {} }
+        if names.next_elem_kind()? is .None || !std.bytes.eq(key, names.read_str_raw()?) { fail Unsupported {} }
         leaf.read(mut p, props, ["type", "title", "description"])?
         let t = leaf.get(props, "type")
         if !std.bytes.eq(t, "\"string\"") && !std.bytes.eq(t, "\"number\"") && !std.bytes.eq(t, "\"integer\"") &&
-            !std.bytes.eq(t, "\"boolean\"") && !std.bytes.eq(t, "\"null\"") { fail UseJS {} }
+            !std.bytes.eq(t, "\"boolean\"") && !std.bytes.eq(t, "\"null\"") { fail Unsupported {} }
     }
-    if names.next_elem_kind()? is .Some(_) { fail UseJS {} }
+    if names.next_elem_kind()? is .Some(_) { fail Unsupported {} }
 }
 
-fn output_format(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32) fails { std.json.Bad, UseJS } {
+fn output_format(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32) fails { std.json.Bad, Unsupported } {
     compact_object(src)?
     let obj = rich_fields(src, ["type", "json_schema", "format"])?
-    if source == 0u32 && !std.bytes.eq(obj.get(src, "type"), "\"json_schema\"") { fail UseJS {} }
+    if source == 0u32 && !std.bytes.eq(obj.get(src, "type"), "\"json_schema\"") { fail Unsupported {} }
     let spec = obj.get(src, if source == 0u32 { "json_schema" } else { "format" })
     let fields = rich_fields(spec, ["type", "schema", "name", "strict", "description"])?
-    if source != 0u32 && !std.bytes.eq(fields.get(spec, "type"), "\"json_schema\"") { fail UseJS {} }
+    if source != 0u32 && !std.bytes.eq(fields.get(spec, "type"), "\"json_schema\"") { fail Unsupported {} }
     let schema = fields.get(spec, "schema")
-    if !object_value(schema) { fail UseJS {} }
+    if !object_value(schema) { fail Unsupported {} }
     if target == 1u32 {
         if std.bytes.eq(fields.get(spec, "strict"), "false") { return }
         strict_object(schema)?
@@ -65,11 +65,11 @@ fn output_format(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32) fa
     b.push_str("}}")
 }
 
-priv fn render_function(mut b: std.bytes.Bytes, spec: [u8], f: ObjectFields, source: u32, target: u32, structured: bool) -> bool fails { std.json.Bad, UseJS } {
+priv fn render_function(mut b: std.bytes.Bytes, spec: [u8], f: ObjectFields, source: u32, target: u32, structured: bool) -> bool fails { std.json.Bad, Unsupported } {
     let name = f.get(spec, "name")
     let desc = f.get(spec, "description")
     let params = f.get(spec, if source == 1u32 { "input_schema" } else { "parameters" })
-    if !string_value(name) || name.len == 2 { fail UseJS {} }
+    if !string_value(name) || name.len == 2 { fail Unsupported {} }
     compact_object(params)?
     let flag = f.get(spec, "strict")
     let strict = structured && (std.bytes.eq(flag, "true") || (source == 2u32 && (flag.len == 0 || std.bytes.eq(flag, "null"))))
@@ -87,7 +87,7 @@ priv fn render_function(mut b: std.bytes.Bytes, spec: [u8], f: ObjectFields, sou
     strict
 }
 
-fn functions(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32, structured: bool) fails { std.json.Bad, UseJS } {
+fn functions(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32, structured: bool) fails { std.json.Bad, Unsupported } {
     let p = std.json.Pull.with_surrogates(src, .Reject)
     p.enter_array()?
     let first = true
@@ -97,17 +97,17 @@ fn functions(mut b: std.bytes.Bytes, src: [u8], source: u32, target: u32, struct
         if first { b.push_str(",\"tools\":["); first = false } else { b.push_byte(',') }
         let strict = if source == 0u32 {
             tool.read(mut p, src, ["type", "function"])?
-            if !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail UseJS {} }
+            if !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail Unsupported {} }
             let spec = tool.get(src, "function")
             let f = rich_fields(spec, ["name", "description", "parameters", "strict"])?
             render_function(mut b, spec, f, source, target, structured)?
         } else {
             tool.read(mut p, src, ["type", "name", "description", "input_schema", "parameters", "strict"])?
-            if source == 2u32 && !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail UseJS {} }
+            if source == 2u32 && !std.bytes.eq(tool.get(src, "type"), "\"function\"") { fail Unsupported {} }
             render_function(mut b, src, tool, source, target, structured)?
         }
         if strict { count = count + 1 }
     }
-    if target == 1u32 && count > 20 { fail UseJS {} }
+    if target == 1u32 && count > 20 { fail Unsupported {} }
     if !first { b.push_byte(']') }
 }

@@ -29,7 +29,7 @@ pub fn advance(state: u32, flags: u32, reason: [u8]) -> u32 {
 pub fn chat_run(src: [u8], anthropic: bool, id: [u8], model: [u8], created: u64, dest: u64) -> bool needs { Output } {
     if src.len == 0 || !std.bytes.ends_with(src, "\n\n") { return false }
     let head = std.bytes.Bytes.with_capacity(id.len + model.len + 160)
-    chat_prefix(mut head, id, model, created)
+    adapter.chat_prefix(mut head, id, model, created)
     head.push_str("\"content\":\"")
     let b = std.bytes.Bytes.with_capacity(src.len + head.len() + 64)
     let pos: u64 = 0

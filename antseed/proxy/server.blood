@@ -67,7 +67,11 @@ priv fn Loop.reply(mut g: Loop, slot: u64, peer: str, response: antseed.httpmsg.
 priv fn Loop.chunk(mut g: Loop, slot: u64, chunk: antseed.httpmsg.Chunk) needs { Os } {
     let .Some(i) = g.find(slot, chunk.id) else { return }
     if g.clients[i].phase != .Streaming { return }
-    shared.http1.put_chunk(mut g.clients[i].socket.tx, chunk.data.view_of())
+    if !g.clients[i].piece(chunk.data.view_of(), chunk.done) {
+        g.clients[i].phase = .Gone
+        g.peers[slot].failures = g.peers[slot].failures + 1
+        return
+    }
     if chunk.done {
         shared.http1.put_last_chunk(mut g.clients[i].socket.tx)
         g.clients[i].phase = .Flush
@@ -145,6 +149,13 @@ priv fn Loop.pump(mut g: Loop, i: u64, cfg: Config, id: antseed.eth.Identity)
         if !link.out.is_empty() {
             g.peers[slot].pending = true
             g.peers[slot].restore(move link)
+            return
+        }
+        if g.clients[i].phase == .Queued && !g.clients[i].convert() {
+            g.peers[slot].restore(move link)
+            g.release(i)
+            g.clients[i].error(400u16, "unsupported_conversion", "This request requires a matching seller protocol")
+            g.clients[i].flush(mut g.poll)
             return
         }
         let sent = try g.clients[i].dispatch(mut link)

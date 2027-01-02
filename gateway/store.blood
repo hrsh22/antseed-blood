@@ -322,7 +322,7 @@ pub struct Ended {
     pub at: u64,
     pub problem: Option<gateway.shape.Problem> = Option.None,
     pub outcome: Option<Outcome> = Option.None,
-    pub tokens: Option<gateway.usage.Tokens> = Option.None,
+    pub tokens: Option<shared.usage.Tokens> = Option.None,
     /// Only while the operator has turned on keeping what was said.
     pub request_text: Option<str> = Option.None,
     pub answer_text: Option<str> = Option.None,

@@ -50,7 +50,7 @@ pub fn bench_read_events(mut b: std.perf.Bencher) -> u64 {
     let body = std.bytes.of_str(s)
     let sum: u64 = 0
     while b.step() {
-        let reader = gateway.usage.Reader.new("text/event-stream")
+        let reader = shared.usage.Reader.new("text/event-stream")
         reader.push(body.view_of())
         let .Some(tokens) = reader.finish() else { return 0 }
         sum = sum.wrapping_add(tokens.output)

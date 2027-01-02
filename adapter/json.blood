@@ -1,0 +1,94 @@
+/// Test for spans that survive JSON serialization unchanged.
+namespace adapter
+
+pub struct Unsupported {}
+
+pub fn name_of(raw: [u8]) -> str fails { std.json.Bad, Unsupported } {
+    // JS enumerates integer property names before other properties.
+    if raw.len > 0 && std.text.is_ascii_digit(raw[0]) { fail Unsupported {} }
+    if std.bytes.find_byte(raw, 0, raw.len, '\\') != raw.len { fail Unsupported {} }
+    std.json.key_str(raw)?
+}
+
+// Most message objects have only these fields. Mark them directly to
+// avoid allocating and hashing two keys per turn of a long conversation.
+priv fn message_field(raw: [u8]) -> u64 {
+    if std.bytes.eq(raw, "role") { return 1 }
+    if std.bytes.eq(raw, "content") { return 2 }
+    if std.bytes.eq(raw, "type") { return 4 }
+    if std.bytes.eq(raw, "text") { return 8 }
+    0
+}
+
+/// Size in compact JSON, counting structural punctuation but no whitespace.
+/// A size equal to the source span means this subtree can be copied verbatim.
+pub fn size(mut p: std.json.Pull, src: [u8]) -> u64 fails { std.json.Bad, Unsupported } {
+    let start = std.json.skip_ws(src, p.offset())
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let keys: Map<str, bool> = Map.new()
+            let n: u64 = 2
+            let seen: u64 = 0
+            while p.next_field_key()? is .Some(raw) {
+                let flag = message_field(raw)
+                if flag != 0 {
+                    if (seen & flag) != 0 { fail Unsupported {} }
+                    seen = seen | flag
+                } else {
+                    let key = name_of(raw)?
+                    if keys.contains(key) { fail Unsupported {} }
+                    keys.insert(key, true)
+                }
+                if n > 2 { n = n + 1 }
+                n = n + raw.len + 3
+                n = n + size(mut p, src)?
+            }
+            n
+        }
+        .Array => {
+            p.enter_array()?
+            let n: u64 = 2
+            while p.next_elem_kind()? is .Some(_) {
+                if n > 2 { n = n + 1 }
+                n = n + size(mut p, src)?
+            }
+            n
+        }
+        .Number => {
+            let v = p.read_i64()?
+            if v < -9_007_199_254_740_991i64 || v > 9_007_199_254_740_991i64 || (v == 0i64 && src[start] == '-') { fail Unsupported {} }
+            p.offset() - start
+        }
+        .Str => {
+            p.skip_value()?
+            let end = p.offset()
+            let i = std.bytes.find_byte(src, start, end, '\\')
+            while i < end {
+                if i + 1 >= end || src[i + 1] == 'u' || src[i + 1] == '/' { fail Unsupported {} }
+                i = std.bytes.find_byte(src, i + 2, end, '\\')
+            }
+            end - start
+        }
+        .Bool => if p.read_bool()? { 4 } else { 5 },
+        .Null => { p.read_null()?; 4 }
+    }
+}
+
+pub fn visible(raw: [u8]) -> bool fails { Unsupported } {
+    // Match String.trim. A Unicode escape can hide whitespace.
+    let pos: u64 = 0
+    while pos < raw.len {
+        let c = raw[pos]
+        if c == '\\' { fail Unsupported {} }
+        if c >= 128 {
+            let d = std.bytes.decode_utf8_at(raw, pos) ?? fail Unsupported {}
+            if d.c == 0x85u32 || (d.c != 0xFEFFu32 && !std.text.is_whitespace(d.c)) { return true }
+            pos = pos + d.len
+        } else {
+            if c > 32 { return true }
+            pos = pos + 1
+        }
+    }
+    false
+}

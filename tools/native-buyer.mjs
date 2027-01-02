@@ -29,14 +29,16 @@ process.on('exit', () => {
   rmSync(home, { recursive: true, force: true });
 });
 for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => process.exit(1));
-function fixture() {
-  const seller = start(process.execPath, ['tools/seller.mjs', upstream]);
+const protocols = ['openai-chat-completions', 'anthropic-messages', 'openai-responses'];
+const paths = ['/v1/chat/completions', '/v1/messages', '/v1/responses'];
+function fixture(protocol = protocols[0]) {
+  const seller = start(process.execPath, ['tools/seller.mjs', upstream, protocol]);
   return new Promise((done, fail) => {
     createInterface({ input: seller.stdout }).once('line', line => done({ ...JSON.parse(line), seller }));
     seller.once('exit', () => fail(new Error('seller failed to start')));
   });
 }
-const [{ address, peerId, model, seller }, second] = await Promise.all([fixture(), fixture()]);
+const [{ address, peerId, model, seller }, second, messages, responses] = await Promise.all([fixture(), fixture(), fixture(protocols[1]), fixture(protocols[2])]);
 const [{ buyer: port }] = await portPairs(1);
 const services = [{ model, protocol: 'openai-chat-completions' }];
 // A mismatched first peer must fail authentication before dispatch.
@@ -44,6 +46,7 @@ const wrong = randomBytes(20).toString('hex');
 const settings = { buyer: { nativeSellers: [
   { address, peerId: wrong, services }, { address, peerId, services },
   { address: second.address, peerId: second.peerId, services },
+  ...[messages, responses].map(({ address, peerId }, i) => ({ address, peerId, services: [{ model, protocol: protocols[i + 1] }] })),
 ] } };
 writeFileSync(config, JSON.stringify(settings));
 const program = resolve(process.env.BLOOD_NATIVE_BUYER || 'build/antseed');
@@ -89,8 +92,8 @@ const catalog = await ask(undefined, { path: '/v1/models' });
 const list = JSON.parse(catalog.text).data;
 assert.equal(list.length, 1);
 assert.equal(list[0].id, model);
-assert.deepEqual(list[0].supported_protocols, [services[0].protocol]);
-assert.equal(list[0].peers.length, 3);
+assert.deepEqual(list[0].supported_protocols, protocols);
+assert.equal(list[0].peers.length, 5);
 assert.deepEqual(JSON.parse((await ask(undefined, { path: '/v1/models/' + encodeURIComponent(model) })).text), list[0]);
 assert.equal((await ask(undefined, { path: '/v1/models/unknown' })).status, 404);
 const metrics = async () => JSON.parse((await ask(undefined, { path: '/_antseed/status' })).text);
@@ -131,6 +134,44 @@ const many = await Promise.all(Array.from({ length: 60 }, (_, i) => ask(chat('pa
 for (const [i, reply] of many.entries()) assert.equal(eventText(reply), 'You said: parallel ' + i);
 assert.equal((await metrics()).connectionsOpened, connected.connectionsOpened);
 console.log('ok   60 simultaneous streams reuse the same link');
+const { transformResponseWithOutcome } = await import(join(upstream, 'apps/cli/dist/proxy/service-api-adapter.js'));
+const sellers = [peerId, messages.peerId, responses.peerId];
+for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols.entries()) {
+  if (src === dst) continue;
+  for (const stream of [false, true]) {
+    const prompt = 'hello 🌏';
+    const expected = 'You said: ' + prompt;
+    const body = dst === 2 ? { model, input: prompt, stream } : { ...chat(prompt, stream), max_tokens: 40 };
+    const response = await ask(body, { path: paths[dst], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
+    assert.equal(response.status, 200, from + ' to ' + to + ': ' + response.text.slice(0, 200));
+    assert.equal(response.headers['x-antseed-peer-id'], sellers[src]);
+    if (!stream) {
+      // Project the original seller reply through the pinned Antseed adapter.
+      const source = await ask(src === 2 ? { model, input: prompt, stream } : chat(prompt, false),
+        { path: paths[src], headers: { ...auth, 'x-antseed-pin-peer': sellers[src] } });
+      const result = transformResponseWithOutcome({ requestId: 'fixture', statusCode: 200, headers: {},
+        body: Buffer.from(source.text) }, { from, to, fallbackModel: model });
+      const want = JSON.parse(Buffer.from(result.response.body));
+      const got = JSON.parse(response.text);
+      for (const key of ['created', 'created_at']) {
+        if (key in want) { assert.ok(Math.abs(got[key] - want[key]) <= 5); delete got[key]; delete want[key]; }
+      }
+      assert.deepEqual(got, want);
+    } else {
+      assert.match(response.headers['content-type'], /text\/event-stream/);
+      const events = response.text.split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
+      const delta = e => dst === 0 ? e.choices[0].delta.content : dst === 1 ? e.delta?.text : e.delta;
+      assert.equal(events.map(delta).join(''), expected, from + ' to ' + to);
+      if (dst === 0) assert.equal(events.at(-1).choices[0].finish_reason, 'stop');
+      if (dst === 1) assert.equal(events.at(-1).type, 'message_stop');
+      if (dst === 2) {
+        assert.deepEqual(events.map(e => e.sequence_number), events.map((_, i) => i));
+        assert.equal(events.at(-1).response.output_text, expected);
+      }
+    }
+  }
+  console.log('ok   JSON and fragmented stream', from, 'to', to);
+}
 if (process.env.UPLOAD_BENCH === '1') {
   for (const bytes of [100000, 4000000]) {
     const body = chat('a'.repeat(bytes));
@@ -172,3 +213,5 @@ assert.deepEqual(await exited, [0, null]);
 console.log('ok   clean shutdown');
 seller.kill();
 second.seller.kill();
+messages.seller.kill();
+responses.seller.kill();
