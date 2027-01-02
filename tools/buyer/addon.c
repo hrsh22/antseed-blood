@@ -167,7 +167,7 @@ static napi_value delta(napi_env env, napi_callback_info info) {
     return result;
 }
 
-static napi_value score(napi_env env, napi_callback_info info) {
+static napi_value matrix(napi_env env, napi_callback_info info, bool (*apply)(double *, size_t)) {
     size_t argc = 1, len;
     napi_value arg, buffer, result;
     napi_typedarray_type type;
@@ -178,11 +178,14 @@ static napi_value score(napi_env env, napi_callback_info info) {
     CHECK(napi_get_typedarray_info(env, arg, &type, &len, &data, &buffer, NULL));
     CHECK(napi_is_arraybuffer(env, buffer, &ordinary));
     if (type != napi_float64_array || !ordinary || !data) return invalid(env);
-    bool ok = antseed_score(data, len);
+    bool ok = apply(data, len);
     if (!ok && blood_last_trap_code()) return miss(env);
     CHECK(napi_get_boolean(env, ok, &result));
     return result;
 }
+
+static napi_value score(napi_env env, napi_callback_info info) { return matrix(env, info, antseed_score); }
+static napi_value policy(napi_env env, napi_callback_info info) { return matrix(env, info, antseed_policy); }
 
 typedef struct { napi_env env; napi_value value; } destination;
 
@@ -359,7 +362,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

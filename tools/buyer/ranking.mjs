@@ -1,7 +1,7 @@
 // Installed alongside blood.mjs. Keep the shared @antseed/node rotation
 // counter and the buyer's independent policy and eligibility checks.
 import { modelRouteReputationScore, rankModelRoutes } from '@antseed/node';
-import { score } from './blood.mjs';
+import { score, policy } from './blood.mjs';
 
 const number = x => typeof x === 'number' ? x : NaN;
 const normalize = id => id.trim().toLowerCase().replace(/^0x/, '');
@@ -58,4 +58,52 @@ export function rankBuyerRoutes(routes, prefs, now = Date.now(), options) {
     start = end;
   }
   return ranked;
+}
+
+// Like policyAllowsPeer, an explicitly empty allow list admits nobody.
+// Every peer group is mandatory, including unresolved groups.
+function restrictions(a, b) {
+  const allow = [];
+  const block = new Set();
+  for (const p of [a, b]) {
+    for (const id of p.blockedPeerIds ?? []) block.add(normalize(id));
+    if (p.allowedPeerIds) allow.push(new Set(p.allowedPeerIds.map(normalize)));
+    for (const group of p.allowedPeerGroups ?? []) allow.push(new Set((group.peerIds ?? []).map(normalize)));
+  }
+  if (!block.size && !allow.length) return null;
+  return peer => {
+    const id = normalize(peer);
+    return !block.has(id) && allow.every(set => set.has(id));
+  };
+}
+
+// Only used for the automatic candidate list. Free-only billing decisions,
+// pinned routes, attestation and all final checks remain in the CLI.
+export function policyPasses(routes, facts, request, buyer, freeOnly) {
+  if (freeOnly || !routes.length) return null;
+  const a = new Float64Array(9 + 10 * routes.length);
+  const allowed = restrictions(request, buyer);
+  a[0] = request.minTrustScore ?? 0;
+  a[1] = buyer.minTrustScore ?? 0;
+  a[2] = request.minReputation ?? 0;
+  a[3] = +!!request.requireVerified;
+  a[4] = +!!request.requireTee;
+  a[5] = request.maxInputUsdPerMillion;
+  a[6] = request.maxOutputUsdPerMillion;
+  a[7] = request.maxCachedInputUsdPerMillion ?? a[5];
+  a[8] = request.maxImageUsdPerImage;
+  for (let i = 0, at = 9; i < routes.length; i++, at += 10) {
+    const f = facts[i];
+    a[at] = !allowed || allowed(f.peerId) ? 1 : 0;
+    a[at + 1] = f.trustScore ?? NaN;
+    a[at + 2] = modelRouteReputationScore(routes[i]) ?? NaN;
+    a[at + 3] = f.reputation ?? NaN;
+    a[at + 4] = f.unverifiedReason ? 0 : 1;
+    a[at + 5] = f.teeCapable ? 1 : 0;
+    a[at + 6] = f.inputUsdPerMillion ?? NaN;
+    a[at + 7] = f.outputUsdPerMillion ?? NaN;
+    a[at + 8] = f.cachedInputUsdPerMillion ?? NaN;
+    a[at + 9] = f.imageUsdPerImage ?? NaN;
+  }
+  return policy(a) ? a : null;
 }

@@ -73,3 +73,51 @@ export function ranking(api, blood, compare) {
   }
   console.log('ok   scores, eligibility, ordering and shared seller rotation');
 }
+
+export function policies({ policyExclusionReasons }, { policyPasses }, compare) {
+  const seller = i => ({
+    peerId: '0x' + i.toString(16).padStart(40, '0'), trustScore: 80, reputation: 74,
+    unverifiedReason: null, teeCapable: true, inputUsdPerMillion: 2, outputUsdPerMillion: 6,
+    cachedInputUsdPerMillion: null, imageUsdPerImage: null,
+  });
+  const baseline = { minTrustScore: 65, minReputation: 74, requireVerified: true, requireTee: true,
+    maxInputUsdPerMillion: 2, maxOutputUsdPerMillion: 6, maxImageUsdPerImage: 0.5 };
+  const candidates = [seller(1)];
+  for (const field of ['trustScore', 'reputation', 'inputUsdPerMillion', 'outputUsdPerMillion', 'cachedInputUsdPerMillion', 'imageUsdPerImage']) {
+    for (const value of [null, 0, 0.25, 2, 4, 6, 99]) candidates.push({ ...seller(candidates.length + 1), [field]: value });
+  }
+  candidates.push({ ...seller(1), teeCapable: false }, { ...seller(2), unverifiedReason: 'not verified' });
+  const known = [seller(1).peerId, seller(3).peerId.slice(2), seller(10).peerId.toUpperCase()];
+  const variants = [{}, { allowedPeerIds: [] }, { allowedPeerIds: known }, { blockedPeerIds: known },
+    { allowedPeerGroups: [{ peerIds: known }, { peerIds: [known[0]] }] }, { allowedPeerGroups: [{}] }];
+  for (const restrictions of variants) for (const buyer of [{}, { minTrustScore: 60, blockedPeerIds: [known[2]] }]) {
+    const request = { ...baseline, ...restrictions };
+    const routes = candidates.map((_, i) => ({ effectiveReputationScore: i % 3 ? 51 : 61 }));
+    const passed = policyPasses(routes, candidates, request, buyer, false);
+    assert.ok(passed);
+    candidates.forEach((f, i) => {
+      const a = policyExclusionReasons(request, f);
+      const b = policyExclusionReasons(buyer, { ...f, trustScore: routes[i].effectiveReputationScore });
+      assert.equal(!!passed[9 + i * 10], a.length + b.length === 0);
+    });
+    assert.equal(policyPasses(routes, candidates, request, buyer, true), null);
+  }
+
+  for (const n of [2, 128, 512]) {
+    const facts = Array.from({ length: n }, (_, i) => seller(i));
+    const routes = facts.map(f => ({ effectiveReputationScore: f.trustScore }));
+    const buyer = { minTrustScore: 60, blockedPeerIds: known };
+    const filter = fast => {
+      const mask = fast && routes.length > 2 && policyPasses(routes, facts, baseline, buyer, false);
+      return routes.filter((r, i) => {
+        if (mask && mask[9 + i * 10]) return true;
+        const f = facts[i];
+        const a = policyExclusionReasons(baseline, f);
+        const b = policyExclusionReasons(buyer, { ...f, trustScore: r.effectiveReputationScore });
+        return !a.length && !b.length;
+      });
+    };
+    compare('policy ' + n, () => filter(false), () => filter(true), Math.ceil(100 / n));
+  }
+  console.log('ok   automatic policy, seller capabilities, peer groups, prices and trust');
+}

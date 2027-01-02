@@ -173,8 +173,16 @@ const hook = registerHooks({ load(url, context, next) {
 }
 
 function proxy(source) {
-  source = "import { rankBuyerRoutes } from './blood-ranking.mjs';\n" +
+  source = "import { rankBuyerRoutes, policyPasses } from './blood-ranking.mjs';\n" +
     replace(source, 'rankModelRoutes(', 'rankBuyerRoutes(', 2);
+  const filter = `const allowed = ranked.filter((candidate) => {
+                const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol });`;
+  source = replace(source, filter, `const evidence = ranked.length > 2 && !includeFreeOnlyPricing ? ranked.map(candidate =>
+                this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })) : null;
+            const passes = evidence && policyPasses(ranked, evidence, requestPolicy, buyerPreferences, includeFreeOnlyPricing);
+            const allowed = ranked.filter((candidate, i) => {
+                if (passes?.[9 + i * 10]) return true;
+                const facts = evidence ? evidence[i] : this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol });`);
   return replace(source, 'extractConversationIdentity(serializedReq.headers, conversationBody)',
     'extractConversationIdentity(serializedReq.headers, conversationBody, serializedReq.body)');
 }

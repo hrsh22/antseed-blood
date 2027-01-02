@@ -1,0 +1,32 @@
+/// apps/cli/src/proxy/route-policy.ts. A fast affirmative for the
+/// request-policy and buyer-preference pass over automatic candidates.
+/// Everything else asks Antseed for the exact exclusion reasons.
+namespace buyer
+
+priv fn minimum(value: f64, threshold: f64) -> bool {
+    threshold <= 0.0 || value >= threshold
+}
+
+priv fn under(price: f64, cap: f64) -> bool {
+    std.f64.is_nan(cap) || price <= cap
+}
+
+/// Header: two trust minima, reputation minimum, verification, TEE and
+/// four price caps. A missing price or absent cap is represented by NaN.
+/// Each row is independent. Only its first slot is overwritten.
+@export("antseed_policy")
+pub fn filter_policy(mut a: [f64]) -> bool {
+    if a.len < 9 || (a.len - 9) % 10 != 0 { return false }
+    let i: u64 = 9
+    while i < a.len {
+        let allowed = a[i] != 0.0 && minimum(a[i + 1], a[0]) && minimum(a[i + 2], a[1]) &&
+            minimum(a[i + 3], a[2]) && a[i + 4] >= a[3] && a[i + 5] >= a[4]
+        if std.f64.is_nan(a[i + 9]) {
+            allowed = allowed && under(a[i + 6], a[5]) && under(a[i + 7], a[6]) &&
+                (std.f64.is_nan(a[i + 8]) || under(a[i + 8], a[7]))
+        } else { allowed = allowed && under(a[i + 9], a[8]) }
+        a[i] = if allowed { 1.0 } else { 0.0 }
+        i = i + 10
+    }
+    true
+}
