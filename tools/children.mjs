@@ -8,10 +8,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { portPairs } from './ports.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -73,18 +73,17 @@ async function main() {
   writeFileSync(stand, `#!/bin/sh\nSTAND_IN=1 exec "${process.execPath}" "${fileURLToPath(import.meta.url)}" "$@"\n`);
   chmodSync(stand, 0o755);
 
-  const freePort = () => new Promise((done) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); });
   const get = (port, path, headers = {}) => new Promise((done) => {
     http.get({ host: '127.0.0.1', port, path, headers, agent: false }, (res) => { let body = ''; res.on('data', (d) => { body += d; }); res.on('end', () => done({ status: res.statusCode, body })); res.on('error', () => done({})); }).on('error', (e) => done({ error: e.code }));
   });
   const until = async (check, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await check(); if (v) return v; assert.ok(Date.now() < end, `waited too long for ${what}`); await sleep(20); } };
 
-  async function run(name, { env = {}, plan, before, antseed = stand } = {}, check) {
+  const run = (name, { env = {}, plan, before, antseed = stand } = {}, check) => async ({ port, buyer }) => {
     const dir = join(root, name.replaceAll(' ', '-'));
     mkdirSync(join(dir, 'gateway'), { recursive: true });
     cpSync(database, join(dir, 'gateway/gateway.db'));
     if (plan) writeFileSync(join(dir, 'plan'), plan);
-    const t = { dir, port: await freePort(), buyer: await freePort(), log: '' };
+    const t = { dir, port, buyer, log: '' };
     t.events = () => (existsSync(join(dir, 'events')) ? readFileSync(join(dir, 'events'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
     t.starts = (who) => t.events().filter((e) => e.name === who && e.started).length;
     await before?.(t);
@@ -104,10 +103,10 @@ async function main() {
       child.kill('SIGKILL');
       return 1;
     }
-  }
+  };
 
   const healthy = (t) => until(async () => (await get(t.port, '/healthz')).status === 200, 10_000, 'the gateway');
-  const failures = await Promise.all([
+  const cases = [
     run('a buyer is started, restarted and stopped', { env: { ANTSEED_PASSPHRASE: 'open sesame', NODE_OPTIONS: '--no-warnings' } }, async (t) => {
       await healthy(t);
       const [first] = t.events();
@@ -285,7 +284,9 @@ async function main() {
       assert.equal(t.code, 1);
       assert.match(t.log, /version 99/);
     }),
-  ]);
+  ];
+  const ports = await portPairs(cases.length);
+  const failures = await Promise.all(cases.map((check, i) => check(ports[i])));
   const failed = failures.reduce((a, b) => a + b, 0);
   console.log(`${failures.length - failed} of ${failures.length} passed`);
   process.exit(failed === 0 ? 0 : 1);

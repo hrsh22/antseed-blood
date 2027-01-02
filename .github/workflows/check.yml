@@ -80,7 +80,9 @@ jobs:
           pnpm --filter "@antseed/cli..." run build
 
       - name: Compare with the official gateway
-        run: node --no-warnings tools/compare.mjs antseed-upstream
+        run: |
+          node --test tools/ports.test.mjs
+          node --no-warnings tools/compare.mjs antseed-upstream
 
       - name: Test starting and stopping the buyer
         run: node --no-warnings tools/children.mjs antseed-upstream

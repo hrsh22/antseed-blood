@@ -21,6 +21,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { portPairs } from './ports.mjs';
 
 const [upstreamArg, program = 'build/gateway', only] = process.argv.slice(2);
 if (!upstreamArg) {
@@ -47,9 +48,6 @@ async function until(check, ms, what) {
     await sleep(20);
   }
 }
-const freePort = () => new Promise((done) => {
-  const server = net.createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => done(port)); });
-});
 
 // --- the fake buyer ---
 
@@ -450,7 +448,7 @@ if (!['catalogues', 'uploads'].includes(only)) {
 class Side {
   constructor(name, group) { this.name = name; this.group = group; this.dir = join(root, group, name); this.home = join(root, group, `${name}-home`); this.log = join(root, `${group}-${name}.log`); }
 
-  async start() {
+  async start(ports) {
     cpSync(this.group.startsWith('console') ? reportSeed : seed, this.dir, { recursive: true });
     if (this.group === 'requests' || this.group === 'counts') {
       const db = new DatabaseSync(join(this.dir, 'gateway', 'gateway.db'));
@@ -459,8 +457,9 @@ class Side {
     }
     mkdirSync(this.home, { recursive: true });
     writeFileSync(join(this.dir, 'config.json'), '{}');
-    this.port = await freePort();
-    this.buyer = new Buyer(await freePort(), () => { try { return readFileSync(join(this.dir, 'gateway/buyer-control.secret'), 'utf8').trim(); } catch { return ''; } });
+    const { port, buyer } = ports ?? (await portPairs(1))[0];
+    this.port = port;
+    this.buyer = new Buyer(buyer, () => { try { return readFileSync(join(this.dir, 'gateway/buyer-control.secret'), 'utf8').trim(); } catch { return ''; } });
     await this.buyer.start();
     await this.launch();
   }
@@ -499,7 +498,9 @@ class Side {
     await until(async () => {
       if (this.exited !== undefined) throw new Error(`${this.name} ended (${this.exited}):\n${readFileSync(this.log, 'utf8')}`);
       const answer = await send(this.port, { method: 'GET', path: '/healthz' });
-      return answer.status === 200;
+      if (answer.status !== 200) return false;
+      assert.equal(answer.body, '{"status":"ok"}', `Unexpected /healthz response for ${this.group} ${this.name}`);
+      return true;
     }, 60_000, `${this.name} to start`);
   }
 
@@ -1276,11 +1277,11 @@ const LEDGER = `SELECT kind, key_id, buyer_identity, amount_usdc, external_ref, 
 const show = (value) => JSON.stringify(value, null, 1).split('\n').map((line) => `      ${line}`).join('\n');
 
 /** Runs one group on its own pair of gateways. Returns how many cases differ, and what to print. */
-async function runGroup(group, cases, names) {
+async function runGroup(group, cases, names, ports) {
   const lines = [];
   let failed = 0;
   const sides = [new Side('official', group), new Side('blood', group)];
-  await Promise.all(sides.map((side) => side.start()));
+  await Promise.all(sides.map((side, i) => side.start(ports[i])));
   // Requests that depend on what the buyer said about itself need that first.
   await sleep(1_000);
   const differ = (name, what, [a, b]) => {
@@ -1304,7 +1305,8 @@ async function runGroup(group, cases, names) {
     const calls = sides.map((side, i) => tidy(side.buyer.requests.slice(seen[i]).filter((r) => !r.url.startsWith('/_antseed/')), side));
     if (group === 'counts') {
       assert.equal(answers[0].status, 200, name);
-      assert.deepEqual(calls.map(list => list.length), [1, 0], name);
+      const paths = calls.map(list => list.map(r => r.method + ' ' + r.url.split('?')[0]));
+      assert.deepEqual(calls.map(list => list.length), [1, 0], name + ' ' + JSON.stringify(paths));
     }
     const wrong = onPurpose[name] ? !onPurpose[name](answers[1]) : [
       differ(name, 'the answer', answers),
@@ -1351,11 +1353,16 @@ async function runGroup(group, cases, names) {
 
 let total = 0;
 let failed = 0;
-await Promise.all(Object.entries(groups).map(async ([group, cases]) => {
+const selected = [];
+for (const [group, cases] of Object.entries(groups)) {
   const names = Object.keys(cases).filter((name) => !only || group === only || name.includes(only));
-  if (names.length === 0) return;
+  if (names.length === 0) continue;
   total += names.length;
-  const done = await runGroup(group, cases, names);
+  selected.push({ group, cases, names });
+}
+const ports = await portPairs(2 * selected.length);
+await Promise.all(selected.map(async ({ group, cases, names }, i) => {
+  const done = await runGroup(group, cases, names, ports.slice(2 * i, 2 * i + 2));
   failed += done.failed;
   console.log(`${group}\n${done.lines.map((line) => `  ${line}`).join('\n')}`);
 }));

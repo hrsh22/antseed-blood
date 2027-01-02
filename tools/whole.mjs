@@ -13,12 +13,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { portPairs } from './ports.mjs';
 
 const [upstreamArg, program = 'build/gateway'] = process.argv.slice(2);
 if (!upstreamArg) {
@@ -45,10 +45,6 @@ process.on('exit', () => {
   rmSync(root, { recursive: true, force: true });
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit(1));
-
-const freePort = () => new Promise((done) => {
-  const server = net.createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => done(port)); });
-});
 
 // --- the official programs ---
 
@@ -95,10 +91,10 @@ const retail = http.createServer((_req, res) => {
   res.end(JSON.stringify({ data: [{ id: model, pricing: { prompt: '0.00001', completion: '0.00002' } }] }));
 });
 await new Promise(done => retail.listen(0, '127.0.0.1', done));
-const port = await freePort();
+const [{ port, buyer }] = await portPairs(1);
 const log = openSync(logFile, 'a');
 const binary = [...sandbox, resolve(program)];
-const gateway = spawn(binary[0], [...binary.slice(1), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(await freePort())], {
+const gateway = spawn(binary[0], [...binary.slice(1), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
   env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
     ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
   stdio: ['ignore', log, log],

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { portPairs } from './ports.mjs';
 
 function populate(db, count, start, keys) {
   const { id: sparse, workspaceId: other } = keys.team.key;
@@ -80,7 +81,8 @@ export async function measureReports({ reportSeed, auth, keys, Side, send, until
   }
   const reference = new Side('official', 'consoleReference');
   const sides = [...gateways, reference];
-  await Promise.all(sides.map(side => side.start()));
+  const ports = await portPairs(sides.length);
+  await Promise.all(sides.map((side, i) => side.start(ports[i])));
   const period = `from=${start}&to=${end}`;
   const page = '/console/api/requests?limit=20&' + period;
   const usage = '/console/api/usage?' + period;
