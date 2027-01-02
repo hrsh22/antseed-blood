@@ -95,10 +95,11 @@ fn Store.page(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>,
     .Some(s.request_rows(source, args.view_of(), if csv { .Csv } else { .List })?)
 }
 
-fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64, page: bool = false) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
     let limit = std.num.max(1, std.num.min(200, size))
     let .Some(rows) = s.page(q, mut args, lo, hi, limit + 1)? else { return .None }
+    if page { return activity(q, rows, limit) }
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("requests")

@@ -35,7 +35,7 @@ priv fn Store.outside(mut s: Store, lo: u64, hi: u64) -> bool needs { sqlite.Nat
     s.db.first(sql, [sqlite.int(lo), sqlite.int(hi)])? is .Some(_)
 }
 
-fn Store.statistics(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+fn Store.statistics(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64, page: bool = false) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
     let .Some((group, split)) = grouping(q) else { return .None }
     if !s.usage_ready()? || hi <= lo { return .None }
     let .Some(state) = s.db.first("SELECT requests_pruned_before FROM usage_rollup_state WHERE id=1", [])? else { return .None }
@@ -65,7 +65,7 @@ fn Store.statistics(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.V
     let sql = usage_sql(args.view_of(), group, split, edges)
     let rows = s.db.rows_once(sql, args.view_of())?
     if rows.len() > 4096 { return .None }
-    usage_body(rows, group, split, lo, hi)
+    if page { overview(rows, group, lo, hi) } else { usage_body(rows, group, split, lo, hi) }
 }
 
 /// Only fixed column names enter the SQL. A missing dimension in the
@@ -204,11 +204,11 @@ priv fn group_output() -> str {
 }
 
 @derive(Copy)
-priv struct Totals {
+struct Totals {
     n: u64 = 0, failed: u64 = 0, spent: u64 = 0, input: u64 = 0, cached: u64 = 0, output: u64 = 0,
 }
 
-priv fn Totals.add(mut t: Totals, r: sqlite.Row) -> bool {
+fn Totals.add(mut t: Totals, r: sqlite.Row) -> bool {
     // Leave signed adjustments and values outside the CLI's exact range to it.
     for i in 4..10 { if (r.count(i) ?? return false) > MAX_SAFE { return false } }
     t.n = t.n + (r.count(4) ?? 0)

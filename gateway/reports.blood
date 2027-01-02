@@ -1,0 +1,156 @@
+/// Script-free views of the same authorized rows as the console API.
+/// Formatting never receives logged request bodies or credentials.
+namespace gateway.store
+
+priv const REPORT_CSS: str = """
+    :root{color-scheme:light dark;--bg:#fff;--ink:#0a0a0a;--muted:#525252;--line:#e5e5e5;--track:#f5f5f4;--ok:#15803d;--bad:#b91c1c}
+    @media(prefers-color-scheme:dark){:root{--bg:#111;--ink:#fafafa;--muted:#bcbcbc;--line:#353535;--track:#252525;--ok:#74de97;--bad:#ffa19d}}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 Geist,'Geist Variable',Inter,system-ui,sans-serif}
+    nav,main{max-width:1240px;margin:auto;padding:0 clamp(16px,4vw,56px)}header{border-bottom:1px solid var(--line)}
+    nav,.row,form,footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap}nav{gap:24px}nav b{font-size:18px;letter-spacing:-.6px}
+    a{color:var(--ink);text-underline-offset:4px}nav a{color:var(--muted);padding:17px 0;text-decoration:none;border-bottom:2px solid transparent}
+    nav a:last-child,.row a,footer a:last-child{margin-left:auto}nav [aria-current],nav a:hover{color:var(--ink);border-color:currentColor}
+    h1{font-size:clamp(25px,3vw,32px);font-weight:580;letter-spacing:-.04em;margin:0}.row{margin:36px 0 20px}form{gap:10px;align-items:end}
+    input,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:7px 12px;min-height:38px}
+    label,small,th,footer,p{color:var(--muted);font-size:13px;font-weight:450}label{display:grid;gap:5px}label.search{flex:1;min-width:180px}
+    input,select{min-width:0;font-size:14px;color:var(--ink)}button{cursor:pointer;font-weight:550;background:var(--ink);color:var(--bg);padding-inline:19px}
+    :focus-visible{outline:3px solid #3b82f6;outline-offset:3px}.sheet{overflow:auto;margin-top:24px}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+    th,td{padding:14px 12px;border-bottom:1px solid var(--line)}th{background:var(--track)}th:first-child,td:first-child,.left{text-align:left}
+    small,code{display:block;font:12px/1.6 'Geist Mono',ui-monospace,Menlo,monospace;color:var(--muted)}
+    td:first-child{white-space:normal;overflow-wrap:anywhere;min-width:160px;max-width:300px}td:first-child b{font-weight:550}
+    .ok{color:var(--ok)}.bad{color:var(--bad)}.strip{display:flex;background:var(--track);height:6px;width:100%;min-width:90px;margin-top:5px;border-radius:2px;overflow:hidden}
+    .strip i{background:var(--ink)}.strip em{background:var(--bad)}tfoot{font-weight:600}footer{margin:18px 0 48px}
+    @media(max-width:620px){nav{gap:15px}nav b{font-size:16px}nav a{font-size:13px}nav a:last-child{margin-left:0}.row{margin-top:24px}label.search{flex-basis:100%}form label{flex:1}th,td{padding:10px 8px}th:first-child,td:first-child{position:sticky;left:0;min-width:128px;max-width:140px;background:var(--bg);border-right:1px solid var(--line)}}
+    """
+
+fn html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn shell(title: str, csv: str) -> str {
+    let requests = if title == "Requests" { " aria-current='page'" } else { "" }
+    let usage = if title == "Usage" { " aria-current='page'" } else { "" }
+    """
+    <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>$title · Antseed</title><style>$REPORT_CSS</style></head><body>
+    <header><nav aria-label="Console"><b>Antseed</b><a href="/console/reports"$requests>Requests</a><a href="/console/reports/usage"$usage>Usage</a><a href="/console/">Full console</a></nav></header>
+    <main><div class="row"><h1>$title</h1><a href="/console/api/usage/export.csv?$csv">Export CSV</a></div>
+    """
+}
+
+priv fn choice(mut out: str, value: str, label: str, current: str) {
+    let selected = if current == value { " selected" } else { "" }
+    out.push("<option value='$value'$selected>$label</option>")
+}
+
+priv fn duration(r: sqlite.Row, column: u64) -> str {
+    if r.count(column) is .Some(n) { "$n ms" } else { "—" }
+}
+
+priv fn request_line(mut out: str, r: sqlite.Row) -> bool {
+    let model = html(r.text(10) ?? r.text(9) ?? "—")
+    let key = html(r.text(4) ?? r.text(3) ?? "—")
+    let time = gateway.limits.iso(r.count(1) ?? return false)
+    let day = time[0..10]
+    let clock = time[11..19]
+    let code = r.count(11)
+    let result = if code is .Some(n) { "$n" } else if r.int(2) is .None { "Running" } else { "Failed" }
+    let tone = if code is .Some(n) && n < 400 { "ok" } else if r.int(2) is .Some(_) { "bad" } else { "" }
+    let tokens = token_offset(r)
+    let input = r.count(tokens) ?? 0
+    let output = r.count(tokens + 2) ?? 0
+    let spent = if r.count(28) is .Some(v) { gateway.limits.exact(v) } else if r.count(18) == .Some(1) { "Free" } else { "—" }
+    let first = duration(r, 14)
+    let latency = duration(r, 13)
+    let tag = html(r.text(0) ?? "")
+    out.push("<tr><td><b>$model</b><small>$key</small></td><td class='left'>$clock<small>$day</small></td><td class='$tone'>$result</td><td>$first</td><td>$latency</td><td>$input</td><td>$output</td><td>$spent</td><td><code>$tag</code></td></tr>")
+    true
+}
+
+fn activity(q: std.url.QueryParams, rows: Vec<sqlite.Row>, limit: u64) -> Option<str> {
+    let filters = std.url.QueryParams.parse("") ?? return .None
+    for name in ["q", "status", "model", "from", "to", "workspace", "member", "key", "router"] {
+        if q.contains(name) { filters.set(name, param(q, name)) }
+    }
+    let out = shell("Requests", html(filters.to_str()))
+    let search = html(param(q, "q"))
+    out.push("<form method='get'><label class='search'>Search requests<input type='search' name='q' value='$search' placeholder='Model, key, seller or request ID'></label>")
+    for name in ["model", "from", "to", "workspace", "member", "key", "router", "limit"] {
+        if q.contains(name) {
+            let value = html(param(q, name))
+            out.push("<input type='hidden' name='$name' value='$value'>")
+        }
+    }
+    let status = param(q, "status")
+    out.push("<label>Status<select name='status'>")
+    choice(mut out, "", "All requests", status)
+    choice(mut out, "ok", "Successful", if status == "success" { "ok" } else { status })
+    choice(mut out, "error", "Failed", status)
+    if status.len == 3 { choice(mut out, status, status, status) }
+    out.push("</select></label><button>Apply</button></form>")
+    if rows.is_empty() {
+        out.push("<p>No requests match these filters. <a href='/console/reports'>Clear filters</a></p>")
+    } else {
+        out.push("<div class='sheet' role='region' aria-label='Request history' tabindex='0'><table><thead><tr><th>Model and key</th><th class='left'>Time (UTC)</th><th>Status</th><th>First token</th><th>Duration</th><th>Input</th><th>Output</th><th>USDC</th><th>Request ID</th></tr></thead><tbody>")
+        for i in 0..std.num.min(rows.len(), limit) { if !request_line(mut out, rows[i]) { return .None } }
+        out.push("</tbody></table></div>")
+    }
+    if q.contains("limit") { filters.set("limit", "$limit") }
+    let latest = html(filters.to_str())
+    out.push("<footer><a href='/console/reports?$latest'>Newest requests</a>")
+    if rows.len() > limit {
+        let last = rows[limit - 1]
+        filters.set("before", next_page(last.count(1) ?? return .None, last.text(0) ?? return .None))
+        let older = html(filters.to_str())
+        out.push("<a href='/console/reports?$older'>Older requests</a>")
+    }
+    out.push("</footer></main></body></html>")
+    .Some(out)
+}
+
+priv fn usage_line(mut out: str, label: str, part: Totals, peak: u64) {
+    let spent = gateway.limits.exact(part.spent)
+    let good = (part.n - part.failed) * 100 / peak
+    let bad = part.failed * 100 / peak
+    let tone = if part.failed > 0 { "bad" } else { "" }
+    out.push("<tr><td><b>$label</b></td><td>${part.n}<span class='strip' aria-hidden='true'><i style='width:$good%'></i><em style='width:$bad%'></em></span></td><td class='$tone'>${part.failed}</td><td>${part.input}</td><td>${part.cached}</td><td>${part.output}</td><td>$spent</td></tr>")
+}
+
+fn overview(rows: Vec<sqlite.Row>, group: str, lo: u64, hi: u64) -> Option<str> {
+    let title = match group { "model" => "Model", "key" => "Key", "day" => "Day (UTC)", "peer" => "Seller", _ => return .None }
+    let out = shell("Usage", "from=$lo&amp;to=$hi")
+    let days = (hi - lo) / 86_400_000
+    out.push("<form method='get'><label>Period<select name='days'>")
+    for (value, text) in [("1", "Last 24 hours"), ("7", "Last 7 days"), ("30", "Last 30 days")] {
+        choice(mut out, value, text, "$days")
+    }
+    out.push("</select></label><label>Group by<select name='groupBy'>")
+    for (name, text) in [("model", "Model"), ("key", "Key"), ("day", "Day"), ("peer", "Seller")] {
+        choice(mut out, name, text, group)
+    }
+    out.push("</select></label><button>Apply</button></form>")
+    let peak: u64 = 1
+    let all = Totals {}
+    for r in rows {
+        if !all.add(r) || (r.count(5) ?? 0) > (r.count(4) ?? 0) { return .None }
+        peak = std.num.max(peak, r.count(4) ?? 0)
+    }
+    if rows.is_empty() {
+        out.push("<p>No usage in this period. Select a longer period to see earlier requests.</p>")
+    } else {
+        out.push("<div class='sheet' role='region' aria-label='Usage by $title' tabindex='0'><table><thead><tr><th>$title</th><th>Requests</th><th>Failed</th><th>Input</th><th>Cached input</th><th>Output</th><th>USDC</th></tr></thead><tbody>")
+        for r in rows {
+            let part = Totals {}
+            if !part.add(r) { return .None }
+            let label = html(r.text(2) ?? r.text(0) ?? "—")
+            usage_line(mut out, if label.is_empty() { "Unassigned" } else { label }, part, peak)
+        }
+        out.push("</tbody><tfoot>")
+        usage_line(mut out, "Total", all, std.num.max(1, all.n))
+        out.push("</tfoot></table></div>")
+    }
+    let start = gateway.limits.iso(lo)
+    let end = gateway.limits.iso(hi)
+    out.push("<footer>UTC · ${start[0..10]} ${start[11..16]} – ${end[0..10]} ${end[11..16]}<a href='/console/reports?from=$lo&amp;to=$hi'>View requests</a></footer></main></body></html>")
+    .Some(out)
+}

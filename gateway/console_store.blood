@@ -3,7 +3,7 @@
 namespace gateway.store
 
 @derive(Copy, Eq)
-pub enum ConsoleRead { Usage, Requests, Profile, Keys, DenyPeers, Detail, Deliveries }
+pub enum ConsoleRead { Usage, Requests, Profile, Keys, DenyPeers, Detail, Deliveries, Activity, Overview }
 
 struct Viewer {
     admin: bool,
@@ -159,10 +159,19 @@ priv fn Store.console_body(mut s: Store, who: Viewer, q: std.url.QueryParams, ki
             let .Some(keys) = s.audience(who, "")? else { return .None }
             s.detail(subject, move keys)?
         }
-        .Usage | .Requests => {
+        .Overview => {
+            let .Some(keys) = s.audience(who, "")? else { return .None }
+            let period: u64 = match param(q, "days") { "1" => 1, "7" => 7, _ => 30 }
+            if now < period * 86_400_000 { return .None }
+            let group = match param(q, "groupBy") { "key" => "key", "day" => "day", "peer" => "peer", _ => "model" }
+            let clean = std.url.QueryParams.parse("groupBy=$group") ?? return .None
+            let .Some((args, _, _)) = report_params(clean, .Usage, now, move keys) else { return .None }
+            s.statistics(clean, mut args, now - period * 86_400_000, now, true)?
+        }
+        .Usage | .Requests | .Activity => {
             let .Some(keys) = s.audience(who, param(q, "workspace"))? else { return .None }
             let .Some((args, lo, hi)) = report_params(q, kind, now, move keys) else { return .None }
-            if kind == .Usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi)? }
+            if kind == .Usage { s.statistics(q, mut args, lo, hi)? } else { s.history(q, mut args, lo, hi, kind == .Activity)? }
         }
     }
 }

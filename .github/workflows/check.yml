@@ -91,6 +91,7 @@ jobs:
           node --test tools/ports.test.mjs
           node --no-warnings tools/compare.mjs antseed-upstream
           node --no-warnings tools/compare.mjs antseed-upstream build/gateway persistent
+          node --no-warnings tools/compare.mjs antseed-upstream build/gateway pages
 
       - name: Test starting and stopping the buyer
         run: BLOOD_OTLP=build/exporter node --no-warnings tools/children.mjs antseed-upstream

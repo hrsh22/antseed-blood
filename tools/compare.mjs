@@ -545,6 +545,12 @@ const one = (request) => async (side) => send(side.port, request);
 const countPath = '/v1/messages/count_tokens';
 const count = (body, options = {}) => one({ key: keys.open.secret, path: countPath, ...chat(body), ...options });
 
+if (only === 'pages') {
+  const { reports } = await import('./reports.mjs');
+  await reports({ Side, auth, send, until });
+  process.exit(0);
+}
+
 if (only === 'persistent') {
   const side = new Side('blood', 'persistent');
   await side.start();

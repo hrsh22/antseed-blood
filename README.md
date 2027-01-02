@@ -6,7 +6,7 @@ An unofficial [Blood](https://blood-lang.org) implementation of the
 The gateway is the program your apps talk to. It checks the key, applies your rules and spending caps,
 and writes the log. It starts Antseed's account buyer by default. The
 [native buyer](docs/native-buyer.md) can serve explicitly configured free sellers without
-a resident Node process. Antseed handles account payments, contracts, the console UI and sign-in.
+a resident Node process. Antseed handles account payments, contracts, the full management console and sign-in.
 
 **Early and experimental.** Nobody has audited it. It isn't made or endorsed by the Antseed team, and
 Blood itself is pre-release. Keep a copy of `~/.antseed` before you try it on a gateway you rely on.
@@ -140,6 +140,21 @@ It reads the conversation once for the estimate, including system text, tool sch
 and thinking blocks. It uses the same tokenx 1.3.0 rules as Antseed. Inputs where JavaScript
 serialization matters, including duplicate tool properties and floating-point arguments, go
 to the buyer. Both paths are free. Neither sends the request to a seller or sets billable usage.
+
+### Blood-rendered reports
+
+Sign in at `/console/`, then open `/console/reports` or `/console/reports/usage` on that
+same gateway. These pages use the same scoped queries as the API and render HTML directly
+in Blood. They need no JavaScript, browser polling or additional sign-in.
+
+- Requests includes model and key, time to first token, duration, token counts, status,
+  USDC, search, pagination and CSV download. Logged prompts and responses stay out of the page.
+- Usage shows the last day, week or 30 days by model, key, day or seller, including failures.
+  Its request and CSV links carry the exact start and end times.
+
+The regular console stays at `/console/` for authentication, account controls and other views.
+If an existing session, report or deployment is unsupported, the original console takes over.
+Run `node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway pages` for the HTTP tests.
 
 ### Leaving the console open
 

@@ -36,6 +36,8 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     let prefix = "/console/api/requests/"
     let suffix = "/alerts/deliveries"
     let local: Option<gateway.store.ConsoleRead> = match path {
+        "/console/reports" => .Some(.Activity),
+        "/console/reports/usage" => .Some(.Overview),
         "/console/api/usage" => .Some(.Usage),
         "/console/api/requests" => .Some(.Requests),
         "/console/api/auth/me" => .Some(.Profile),
@@ -112,6 +114,11 @@ fn Gateway.read_console(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>)
     let query = if end < target.len { target[end..target.len].clone() } else { "" }
     let params = std.url.QueryParams.parse(query) ?? return false
     let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall, subject)? else { return false }
+    if kind == .Activity || kind == .Overview {
+        s.handed = false
+        g.answer(mut s, 200u16, console_headers("no-store"), std.bytes.of_str(body).view_of(), "text/html; charset=utf-8")
+        return true
+    }
     g.console_reply(mut s, body, if kind == .DenyPeers { 403u16 } else { 200u16 })
     true
 }
