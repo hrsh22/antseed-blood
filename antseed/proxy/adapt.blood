@@ -16,6 +16,7 @@ struct Adapter {
     stream: bool = false,
     reply: adapter.TextReply = adapter.TextReply.new(),
     counts: shared.usage.Tokens = shared.usage.Tokens {},
+    reasoning: Option<u64> = .None,
     pending: std.bytes.Bytes = std.bytes.Bytes.new(),
     text: std.bytes.Bytes = std.bytes.Bytes.new(),
     started: bool = false,
@@ -51,24 +52,49 @@ priv fn Adapter.usage(a: Adapter, start: bool) -> Vec<u8> {
     let n = a.counts
     let target = a.reply.target
     if target == 1u32 {
-        if !a.stream || start {
-            w.field_u64("input_tokens", if a.stream { n.input } else { n.input - n.cached })
-            if !a.stream && n.cached > 0 { w.field_u64("cache_read_input_tokens", n.cached) }
+        // Upstream Chat often reports input only in the last event.
+        // Send the cumulative split, including an explicit zero cache.
+        if !a.stream || start || n.input > 0 {
+            w.field_u64("input_tokens", n.input - n.cached)
+            if n.cached > 0 || (a.stream && !start) { w.field_u64("cache_read_input_tokens", n.cached) }
         }
         w.field_u64("output_tokens", if start { 0 } else { n.output })
     } else {
         w.field_u64(if target == 0u32 { "prompt_tokens" } else { "input_tokens" }, n.input)
         w.field_u64(if target == 0u32 { "completion_tokens" } else { "output_tokens" }, n.output)
         w.field_u64("total_tokens", n.input + n.output)
-        if n.cached > 0 && !(target == 0u32 && a.stream) {
+        if n.cached > 0 {
             w.key(if target == 0u32 { "prompt_tokens_details" } else { "input_tokens_details" })
             w.begin_object()
             w.field_u64("cached_tokens", n.cached)
             w.end_object()
         }
     }
+    if !start && a.reasoning is .Some(tokens) {
+        w.key(if target == 0u32 { "completion_tokens_details" } else { "output_tokens_details" })
+        w.begin_object()
+        w.field_u64(if target == 1u32 { "thinking_tokens" } else { "reasoning_tokens" }, tokens)
+        w.end_object()
+    }
     w.end_object()
     std.bytes.of_str(w.finish())
+}
+
+priv fn Adapter.report(mut a: Adapter, usage: [u8]) {
+    let counts = shared.usage.read(usage)
+    let fields = shared.json.fields(usage) ?? return
+    if a.source == 1u32 {
+        // A Messages delta can omit any counter that hasn't changed.
+        let cached = if fields.given(usage, "cache_read_input_tokens") is .Some(_) { counts.cached } else { a.counts.cached }
+        let fresh = if fields.given(usage, "input_tokens") is .Some(_) { counts.input - counts.cached } else { a.counts.input - a.counts.cached }
+        a.counts.cached = cached
+        a.counts.input = fresh + cached
+        if fields.given(usage, "output_tokens") is .Some(_) { a.counts.output = counts.output }
+    } else { a.counts = counts }
+    let details = fields.get(usage, if a.source == 0u32 { "completion_tokens_details" } else { "output_tokens_details" }) ?? return
+    let info = shared.json.fields(details) ?? return
+    let tokens = info.number(details, if a.source == 1u32 { "thinking_tokens" } else { "reasoning_tokens" }) ?? return
+    if tokens >= 0.0 && tokens < 9.0e15 { a.reasoning = .Some(tokens.to_u64()) }
 }
 
 fn Adapter.complete(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
@@ -78,7 +104,7 @@ fn Adapter.complete(mut a: Adapter, src: [u8]) -> Option<std.bytes.Bytes> {
     let model = shared.json.text(src[spans[2].to_u64()..spans[3].to_u64()]) ?? return .None
     let text = src[spans[4].to_u64()..spans[5].to_u64()]
     a.identity(id, model)
-    if spans[6] > 0u32 { a.counts = shared.usage.read(src[spans[6].to_u64()..spans[7].to_u64()]) }
+    if spans[6] > 0u32 { a.report(src[spans[6].to_u64()..spans[7].to_u64()]) }
     if !a.stream { return .Some(a.reply.json(text, a.usage(false).view_of())) }
     let out = std.bytes.Bytes.new()
     let value = shared.json.text(text) ?? return .None
@@ -95,10 +121,7 @@ priv fn Adapter.record(mut a: Adapter, obj: shared.json.Fields, src: [u8]) -> bo
         if a.reply.id.is_empty() { a.identity(id, obj.text(src, "model") ?? a.reply.model.clone()) }
     }
     if obj.given(src, "usage") is .Some(usage) {
-        let counts = shared.usage.read(usage)
-        if a.source == 1u32 && counts.input == 0 {
-            a.counts.output = counts.output
-        } else { a.counts = counts }
+        a.report(usage)
     }
     true
 }
@@ -177,8 +200,10 @@ priv fn Adapter.event(mut a: Adapter, src: [u8], mut out: std.bytes.Bytes) -> bo
             "message_delta" => {
                 let raw = obj.get(src, "delta") ?? return false
                 let fields = shared.json.fields(raw) ?? return false
-                if fields.text(raw, "stop_reason") != .Some("end_turn") { return false }
-                a.stopped = true
+                if fields.given(raw, "stop_reason") is .Some(reason) {
+                    if shared.json.text(reason) != .Some("end_turn") { return false }
+                    a.stopped = true
+                }
                 return a.record(obj, src)
             }
             "message_stop" => { a.done = true; return a.stopped }

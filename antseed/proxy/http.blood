@@ -23,6 +23,7 @@ linear struct Client {
     model: str = "",
     pin: str = "",
     since: u64 = 0,
+    success: bool = false,
     attempts: Vec<u64> = Vec.new(),
 }
 
@@ -208,10 +209,11 @@ fn Client.begin(mut c: Client, response: antseed.httpmsg.Response, streaming: bo
     shared.http1.put_header(mut c.socket.tx, "x-antseed-peer-id", peer)
     shared.http1.put_header(mut c.socket.tx, "x-antseed-latency-ms", "$elapsed")
     c.socket.tx.push_str("x-antseed-input-usd-per-million: 0\r\nx-antseed-output-usd-per-million: 0\r\n")
+    c.success = status < 300u16
     if streaming {
         c.socket.tx.push_str("Transfer-Encoding: chunked\r\n\r\n")
         c.phase = .Streaming
-        if !c.piece(response.body.view_of(), false) { c.phase = .Gone }
+        if !c.piece(response.body.view_of(), false) { c.success = false; c.phase = .Gone }
     } else {
         let body = if adapt { converted.view_of() } else { response.body.view_of() }
         c.socket.tx.push_str("Content-Length: ")

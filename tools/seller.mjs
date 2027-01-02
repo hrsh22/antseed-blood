@@ -62,6 +62,13 @@ const provider = {
         body: audio ? Uint8Array.from([0, 128, 240, 255, 13, 10]) : req.body };
     }
     const { words, stream } = this.reply(req);
+    if (words.join('') === 'You said: [rate limited]') {
+      return { requestId: req.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '37' },
+        body: encode(JSON.stringify({ error: { type: 'rate_limit_error', message: 'slow down' } })) };
+    }
+    if (words.join('') === 'You said: [payment required]') {
+      return { requestId: req.requestId, statusCode: 402, headers: {}, body: encode('untrusted invoice') };
+    }
     const answer = {
       id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: MODEL,
       choices: [{ index: 0, message: { role: 'assistant', content: words.join('') }, finish_reason: 'stop' }],
@@ -92,6 +99,7 @@ const provider = {
       ...words.map((content) => ({ ...base, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
       { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: words.length, total_tokens: 7 + words.length } },
     ].map((event) => `data: ${JSON.stringify(event)}\n\n`).concat('data: [DONE]\n\n');
+    if (words.join('') === 'You said: [truncated]') lines.splice(-2);
     for (const line of lines) {
       await callbacks.onResponseChunk({ requestId: req.requestId, data: encode(line), done: false });
       await new Promise((r) => setTimeout(r, line === lines[0] ? pause + 5 : 5));

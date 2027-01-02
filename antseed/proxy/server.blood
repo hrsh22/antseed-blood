@@ -45,11 +45,18 @@ priv fn Loop.release(mut g: Loop, i: u64) {
     g.clients[i].slot = std.u64.MAX
 }
 
+priv fn Loop.finish(mut g: Loop, i: u64, slot: u64) {
+    if g.clients[i].success { g.peers[slot].completed = g.peers[slot].completed + 1 }
+    else { g.peers[slot].failures = g.peers[slot].failures + 1 }
+    g.release(i)
+}
+
 priv fn Loop.reply(mut g: Loop, slot: u64, peer: str, response: antseed.httpmsg.Response, streaming: bool) needs { Os } {
     let .Some(i) = g.find(slot, response.id) else { return }
     if g.clients[i].phase == .Streaming {
         g.clients[i].phase = .Gone
-        g.release(i)
+        g.clients[i].success = false
+        g.finish(i, slot)
         return
     }
     if g.clients[i].phase != .Sent && g.clients[i].phase != .Uploading { return }
@@ -57,9 +64,7 @@ priv fn Loop.reply(mut g: Loop, slot: u64, peer: str, response: antseed.httpmsg.
     g.clients[i].begin(response, streaming, peer, elapsed)
     g.peers[slot].first_ms = elapsed
     if g.clients[i].phase != .Streaming {
-        if response.status >= 200u16 && response.status < 300u16 { g.peers[slot].completed = g.peers[slot].completed + 1 }
-        else { g.peers[slot].failures = g.peers[slot].failures + 1 }
-        g.release(i)
+        g.finish(i, slot)
     }
     g.clients[i].flush(mut g.poll)
 }
@@ -75,8 +80,7 @@ priv fn Loop.chunk(mut g: Loop, slot: u64, chunk: antseed.httpmsg.Chunk) needs {
     if chunk.done {
         shared.http1.put_last_chunk(mut g.clients[i].socket.tx)
         g.clients[i].phase = .Flush
-        g.peers[slot].completed = g.peers[slot].completed + 1
-        g.release(i)
+        g.finish(i, slot)
     }
     g.clients[i].flush(mut g.poll)
 }

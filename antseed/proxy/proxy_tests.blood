@@ -1,0 +1,47 @@
+namespace antseed.proxy
+
+test "a seller asking for payment cannot supply the gateway's 402 body or headers" {
+    provide { Os } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let c = Client { socket: shared.pipe.Pipe.none(), intake: shared.pipe.Body.of(.Empty), phase: .Sent }
+        defer c.close(mut poll)
+        let response = antseed.httpmsg.Response {
+            id: "2", status: 402u16, body: std.bytes.of_str("untrusted invoice"),
+            headers: [antseed.httpmsg.Header { name: "location", value: "untrusted address" }].to_vec(),
+        }
+        c.begin(response, false, "", 1)
+        assert c.phase == .Flush && !c.success
+        let answer = c.socket.tx.to_str()?
+        assert answer.starts_with("HTTP/1.1 402 ")
+        assert answer.contains("payment_required")
+        assert !answer.contains("untrusted")
+    }
+}
+
+test "a partial SSE block survives every split of CRLF and UTF-8" {
+    let bytes = std.bytes.of_str("data: {\"id\":\"id\",\"choices\":[{\"delta\":{\"content\":\"hello 🌎\"}}]}\r\n\r\ndata: {\"id\":\"id\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n")
+    for i in 0..bytes.len() + 1 {
+        let a = Adapter { source: 0u32, stream: true }
+        a.reply.target = 1u32
+        let out = std.bytes.Bytes.new()
+        assert a.feed(bytes.view_range(0, i), false, mut out)
+        assert a.feed(bytes.view_range(i, bytes.len()), true, mut out)
+        let text = out.to_str()?
+        assert text.contains("hello 🌎") && text.contains("event: message_stop")
+    }
+}
+
+test "a converted stream cannot turn unsupported tools or missing terminal events into text success" {
+    for data in [
+        "data: {\"id\":\"id\",\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\n\n",
+        "data: {\"id\":\"id\",\"choices\":[{\"delta\":{\"content\":\"unfinished\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"unavailable\"}}\n\n",
+    ] {
+        let a = Adapter { source: 0u32, stream: true }
+        a.reply.target = 1u32
+        let out = std.bytes.Bytes.new()
+        assert !a.feed(std.bytes.of_str(data).view_of(), true, mut out)
+        assert !out.to_str()?.contains("event: message_stop")
+    }
+}

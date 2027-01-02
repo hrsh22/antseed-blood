@@ -164,6 +164,9 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
     } else {
       assert.match(response.headers['content-type'], /text\/event-stream/);
       const events = response.text.split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
+      const usage = dst === 0 ? events.at(-1).usage : dst === 1 ? events.find(e => e.type === 'message_delta').usage : events.at(-1).response.usage;
+      assert.equal(usage.input_tokens ?? usage.prompt_tokens, 7);
+      assert.equal(usage.output_tokens ?? usage.completion_tokens, 4);
       const delta = e => dst === 0 ? e.choices[0].delta.content : dst === 1 ? e.delta?.text : e.delta;
       assert.equal(events.map(delta).join(''), expected, from + ' to ' + to);
       if (dst === 0) assert.equal(events.at(-1).choices[0].finish_reason, 'stop');
@@ -225,6 +228,22 @@ const after = await metrics();
 assert.equal(after.active, 0);
 assert.equal(after.cancelled, 1);
 console.log('ok   split upload, cancelled stream and following request');
+const failuresBefore = (await metrics()).failures;
+// A provider-level 402 is sanitized by the official seller before it reaches
+// the buyer. Exercise the actual peer payment response in the Blood test.
+const invoice = await ask(chat('[payment required]'), { headers: { ...auth, 'x-antseed-pin-peer': messages.peerId } });
+assert.equal(invoice.status, 503, invoice.text.slice(0, 150));
+assert.equal(JSON.parse(invoice.text).error.code, 'upstream_unavailable');
+assert.ok(!invoice.text.includes('untrusted invoice'));
+await assert.rejects(ask(chat('[truncated]', true), { path: '/v1/messages', headers: simultaneous }),
+  err => err.code === 'ECONNRESET');
+const follow = await ask(chat('after failures'), { headers: simultaneous });
+assert.equal(follow.status, 200);
+const rate = await ask(chat('[rate limited]'), { headers: simultaneous });
+assert.equal(rate.status, 429);
+assert.equal(rate.headers['retry-after'], '37');
+assert.equal((await metrics()).failures - failuresBefore, 3);
+console.log('ok   provider limit, payment refusal, truncated conversion and recovery');
 const kib = Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8' }));
 console.log('native buyer resident KiB', kib);
 // A second handshake to the same address can supersede its previous TCP link.
