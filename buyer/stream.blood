@@ -83,7 +83,7 @@ priv fn text_delta(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, Use
     span
 }
 
-priv fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
+fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Bad, UseJS } {
     let event = if anthropic { "event: content_block_delta\n" } else { "event: response.output_text.delta\n" }
     let start = if std.bytes.starts_with(src, event) { event.len } else { 0 }
     if !std.bytes.starts_with(src[start..src.len], "data:") { fail UseJS {} }
@@ -110,13 +110,4 @@ priv fn event_text(src: [u8], anthropic: bool) -> (u64, u64) fails { std.json.Ba
     let (at, n) = span
     if !typed || at == 0 || !p.at_end() { fail UseJS {} }
     (at + base, n)
-}
-
-@export("antseed_event")
-pub fn event(src: [u8], anthropic: bool, mut out: [u64]) -> u64 {
-    if out.len != 2 { return 0 }
-    let (at, n) = event_text(src, anthropic) ?? return 0
-    out[0] = at
-    out[1] = n
-    1
 }

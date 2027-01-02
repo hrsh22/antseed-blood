@@ -47,16 +47,6 @@ export function streamDelta(events) {
   return null;
 }
 
-// A decoder-produced block is well-formed Unicode. Pass ambiguous,
-// multiline, escaped or error events to the original SSE/JSON parser.
-export function textBlock(block, anthropic) {
-  const text = native.event(block, anthropic);
-  if (text === null) return null;
-  return anthropic
-    ? { type: 'content_block_delta', delta: { type: 'text_delta', text } }
-    : { type: 'response.output_text.delta', delta: text };
-}
-
 export const score = native.score;
 
 const protocols = ['openai-chat-completions', 'anthropic-messages', 'openai-responses'];
@@ -82,4 +72,35 @@ export function encodeAnswer(protocol, body, canonical) {
       !body.model.isWellFormed() || !body.id.isWellFormed()) return null;
   return native.answer(to, body.id, body.model, item.text, finish, JSON.stringify(body.usage),
     body.created ?? body.created_at ?? 0, body.end_turn === undefined ? 0 : body.end_turn ? 2 : 1);
+}
+
+// The stock scanner holds a partial line or a partial block between feeds.
+// Never bypass its state until a complete blank line has arrived.
+export function readEvents(scanner, decoder, bytes, done, source, parse) {
+  const aligned = bytes.length > 0 && bytes[bytes.length - 1] === 10;
+  if (scanner.aligned && aligned && !scanner._partial && !scanner._block.length) {
+    const pairs = native.frames(bytes, source);
+    if (typeof pairs === 'string') {
+      if (source === 0) return [{ event: null, data: pairs }];
+      return [{ token: source === 1
+        ? { type: 'content_block_delta', delta: { type: 'text_delta', text: pairs } }
+        : { type: 'response.output_text.delta', delta: pairs } }];
+    }
+    if (pairs) {
+      const events = [];
+      for (let i = 0; i < pairs.length; i += 2) {
+        const event = pairs[i], data = pairs[i + 1];
+        if (event !== true) events.push({ event, data });
+        else events.push({ token: source === 1
+          ? { type: 'content_block_delta', delta: { type: 'text_delta', text: data } }
+          : { type: 'response.output_text.delta', delta: data } });
+      }
+      return events;
+    }
+  }
+  // Decode the first feed with TextDecoder so it owns BOM handling.
+  // A trailing LF guarantees no split UTF-8 sequence is pending.
+  const decoded = source === 0 && !bytes.length ? '' : decoder.decode(bytes, { stream: !done });
+  scanner.aligned = aligned;
+  return scanner.push(decoded).map(parse);
 }

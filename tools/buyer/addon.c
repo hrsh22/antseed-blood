@@ -167,33 +167,6 @@ static napi_value delta(napi_env env, napi_callback_info info) {
     return result;
 }
 
-static napi_value event(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2], result;
-    uint64_t span[2];
-    bool anthropic;
-    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
-    if (argc != 2) return invalid(env);
-    CHECK(napi_get_value_bool(env, args[1], &anthropic));
-    text block = {0};
-    if (!read_text(env, args[0], &block)) {
-        release(&block);
-        return invalid(env);
-    }
-    if (!antseed_event(block.data, block.len, anthropic, span, 2)) {
-        release(&block);
-        return miss(env);
-    }
-    if (span[0] > block.len || span[1] > block.len - span[0]) {
-        release(&block);
-        return invalid(env);
-    }
-    napi_status status = napi_create_string_utf8(env, (const char *)block.data + span[0], span[1], &result);
-    release(&block);
-    CHECK(status);
-    return result;
-}
-
 static napi_value score(napi_env env, napi_callback_info info) {
     size_t argc = 1, len;
     napi_value arg, buffer, result;
@@ -272,6 +245,55 @@ static napi_value answer(napi_env env, napi_callback_info info) {
     return ok ? dest.value : miss(env);
 }
 
+typedef struct { napi_env env; napi_value result, single; uint32_t index, source; } frame_list;
+
+bool antseed_push_event(uint64_t address, const uint8_t *name, size_t name_len,
+                        const uint8_t *data, size_t data_len, bool token) {
+    frame_list *list = (frame_list *)(uintptr_t)address;
+    napi_env env = list->env;
+    napi_value event, value;
+    if (napi_create_string_utf8(env, data_len ? (const char *)data : "", data_len, &value) != napi_ok)
+        return false;
+    // No pair allocation for the common single text event or chat data line.
+    if (!list->result && !list->single && (token || (!list->source && !name_len))) {
+        list->single = value;
+        return true;
+    }
+    if (!list->result) {
+        if (napi_create_array(env, &list->result) != napi_ok) return false;
+        if (list->single) {
+            napi_status tag = list->source ? napi_get_boolean(env, true, &event) : napi_get_null(env, &event);
+            if (tag != napi_ok || napi_set_element(env, list->result, 0, event) != napi_ok ||
+                napi_set_element(env, list->result, 1, list->single) != napi_ok) return false;
+            list->index = 2;
+        }
+    }
+    napi_status status = token ? napi_get_boolean(env, true, &event) :
+        name_len ? napi_create_string_utf8(env, (const char *)name, name_len, &event) :
+        napi_get_null(env, &event);
+    if (status != napi_ok || list->index >= UINT32_MAX - 1) return false;
+    return napi_set_element(env, list->result, list->index++, event) == napi_ok &&
+        napi_set_element(env, list->result, list->index++, value) == napi_ok;
+}
+
+static napi_value frames(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    uint32_t source;
+    CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    if (argc != 2) return invalid(env);
+    CHECK(napi_get_value_uint32(env, args[1], &source));
+    frame_list list = { env, NULL, NULL, 0, source };
+    bytes input;
+    if (!read_bytes(env, args[0], &input)) return invalid(env);
+    bool ok = antseed_frames(input.data, input.len, source, (uintptr_t)&list);
+    if (!ok) return miss(env);
+    if (list.result) return list.result;
+    if (list.single) return list.single;
+    CHECK(napi_create_array(env, &list.result));
+    return list.result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -284,7 +306,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(event), METHOD(convert), METHOD(answer), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

@@ -52,15 +52,19 @@ export function streams(original, migrated, native, compare) {
   const input = { type: 'text_delta', delta: escaped };
   assert.ok(native.chatDelta(input, info.id, info.model, 1, true));
   assert.equal(native.chatDelta({ ...input, delta: '\ud800' }, info.id, info.model, 1, true), null);
+  const scan = (data, source) => native.readEvents({ aligned: true, _block: [] }, null, Buffer.from(data), false, source);
+  const token = (line, anthropic) => scan(line + '\n\n', anthropic ? 1 : 2)[0]?.token ?? null;
+  assert.deepEqual(scan('event: old\nevent:new\r\ndata: a\r\ndata:b\r\n\r\n:x\n\ndata:\n\n', 0),
+    [{ event: 'new', data: 'a\nb' }, { event: null, data: '' }]);
   for (const from of [messages, responses]) {
     const line = text[from]('hi').toString().trimEnd();
     const anthropic = from === messages;
-    assert.ok(native.textBlock(line, anthropic));
-    assert.equal(native.textBlock(line.replace('{', '{"error":true,'), anthropic), null);
-    assert.equal(native.textBlock(line.replace('{', '{"type":"error",'), anthropic), null);
-    assert.equal(native.textBlock(line.replace('{', '{"err\\u006fr":true,'), anthropic), null);
-    assert.equal(native.textBlock(line.replace(/^event: .*/, 'event: error'), anthropic), null);
-    assert.equal(native.textBlock(line + '\ndata: {}', anthropic), null);
+    assert.ok(token(line, anthropic));
+    assert.equal(token(line.replace('{', '{"error":true,'), anthropic), null);
+    assert.equal(token(line.replace('{', '{"type":"error",'), anthropic), null);
+    assert.equal(token(line.replace('{', '{"err\\u006fr":true,'), anthropic), null);
+    assert.equal(token(line.replace(/^event: .*/, 'event: error'), anthropic), null);
+    assert.equal(token(line + '\ndata: {}', anthropic), null);
   }
   for (const from of [chat, messages, responses]) {
     for (const to of [chat, messages, responses]) {
@@ -72,6 +76,13 @@ export function streams(original, migrated, native, compare) {
         collect(migrated, settings, items, fail), collect(original, settings, items, fail), from + ' -> ' + to);
       check(frames);
       check([Buffer.concat(frames)]);
+      check([start[from], Buffer.concat(tokens), ...end[from]]);
+      check([start[from], Buffer.concat([tokens[0], tokens[1].subarray(0, 5)]), tokens[1].subarray(5), ...end[from]]);
+      const euro = tokens[2].indexOf('€');
+      check([start[from], tokens[2].subarray(0, euro + 1), tokens[2].subarray(euro + 1), tokens[0], ...end[from]]);
+      const malformed = Buffer.from(tokens[2]);
+      malformed[euro] = 255;
+      check([start[from], malformed, tokens[0], ...end[from]]);
       check(frames.map(data => Buffer.from(data.toString().replaceAll('\n', '\r\n'))));
       check([start[from], Buffer.from('data: {bogus}\n\n'), ...tokens, ...end[from]]);
       check([start[from], Buffer.from(tokens[0].toString().replace('{', '{"error":{"message":"stop"},')), ...end[from]]);

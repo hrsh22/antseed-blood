@@ -91,7 +91,21 @@ function streams() {
 
   conversions(adapter, entry);
   let source = read(join(adapter, 'dist/stream-transform.js'));
-  source = replace(source, "from './utils.js'", 'from ' + JSON.stringify(pathToFileURL(join(adapter, 'dist/utils.js')).href));
+  const utils = join(modules, 'blood-utils');
+  mkdirSync(join(utils, 'node_modules'), { recursive: true });
+  for (const dep of ['tokenx', '@antseed/protocol']) {
+    const path = [adapter, upstream].map(base => join(base, 'node_modules', dep)).find(existsSync);
+    const local = join(utils, 'node_modules', dep);
+    mkdirSync(dirname(local), { recursive: true });
+    symlinkSync(path, local, 'dir');
+  }
+  let scanner = read(join(adapter, 'dist/utils.js'));
+  scanner = replace(scanner, "from './speech-audio.js'", 'from ' + JSON.stringify(pathToFileURL(join(adapter, 'dist/speech-audio.js')).href));
+  scanner = replace(scanner, "const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';", '');
+  scanner = replace(scanner, 'for (const block of sseBlocks.push(decoded)) {\n                const event = parseSseBlock(block);',
+    'for (const event of readEvents(sseBlocks, streamDecoder, data, done, 0, parseSseBlock)) {');
+  writeFileSync(join(utils, 'index.js'), "import { readEvents } from '../blood.mjs';\n" + scanner);
+  source = replace(source, "from './utils.js'", "from './blood-utils/index.js'");
   source = replace(source, 'const chunks = [];', `if (events.length === 1) {
                 const data = chatDelta(events[0], responseId || fallbackId, responseModel, createdTimestamp, options.includeReasoning);
                 if (data) return [{ requestId: chunk.requestId, data, done: chunk.done }];
@@ -102,12 +116,13 @@ function streams() {
   const parts = source.split(boundary);
   if (parts.length !== 2) throw new Error('Unexpected stream normalizer layout');
   source = parts.map((part, i) => {
-    part = replace(part, 'const event = parseSseBlock(block);',
-      `const token = textBlock(block, ${i === 0});\n                const event = token || parseSseBlock(block);`);
+    part = replace(part, 'const text = decoder.decode(chunk.data, { stream: !chunk.done });', '');
+    part = replace(part, 'for (const block of sseBlocks.push(text)) {\n                const event = parseSseBlock(block);',
+      `for (const event of readEvents(sseBlocks, decoder, chunk.data, chunk.done, ${i + 1}, parseSseBlock)) {\n                const token = event?.token;`);
     return replace(part, 'const parsed = parseJsonSafe(event.data);', 'const parsed = token ?? parseJsonSafe(event.data);');
   }).join(boundary);
   const file = join(modules, 'blood-stream.js');
-  writeFileSync(file, "import { chatDelta, streamDelta, textBlock } from './blood.mjs';\n" + source);
+  writeFileSync(file, "import { chatDelta, streamDelta, readEvents } from './blood.mjs';\n" + source);
   run(process.execPath, ['--check', file]);
 }
 

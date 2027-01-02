@@ -1,0 +1,79 @@
+/// packages/api-adapter/src/utils.ts: SseBlockScanner and parseSseBlock.
+/// Only aligned, valid UTF-8 chunks take this path. Never
+/// consume part of a frame or apply a partial result to adapter state.
+namespace buyer
+
+extern service Events {
+    fn push(dest: u64, name: [u8], data: [u8], token: bool) -> bool = "antseed_push_event"
+}
+
+priv fn field_value(line: [u8], colon: u64) -> u64 {
+    if colon == line.len { return colon }
+    if colon + 1 < line.len && line[colon + 1] == ' ' { return colon + 2 }
+    colon + 1
+}
+
+priv fn fields(block: [u8], dest: u64) -> bool needs { Events } {
+    let name_start: u64 = 0
+    let name_end: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let count: u64 = 0
+    let joined = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < block.len {
+        let lf = std.bytes.find_byte(block, pos, block.len, '\n')
+        let end = if lf > pos && block[lf - 1] == '\r' { lf - 1 } else { lf }
+        if end > pos && block[end - 1] == '\r' { return false }
+        let line = block[pos..end]
+        let colon = std.bytes.find_byte(line, 0, line.len, ':')
+        let field = line[0..colon]
+        if std.bytes.eq(field, "event") {
+            name_start = pos + field_value(line, colon)
+            name_end = end
+        } else if std.bytes.eq(field, "data") {
+            let start = pos + field_value(line, colon)
+            if count == 0 { first = start; last = end }
+            else {
+                if count == 1 { joined.push_bytes(block[first..last]) }
+                joined.push_byte('\n')
+                joined.push_bytes(block[start..end])
+            }
+            count = count + 1
+        }
+        pos = lf + 1
+    }
+    if count == 0 { return true }
+    let name = block[name_start..name_end]
+    if count == 1 { return Events.push(dest, name, block[first..last], false) }
+    Events.push(dest, name, joined.view_of(), false)
+}
+
+@export("antseed_frames")
+pub fn frames(src: [u8], source: u32, dest: u64) -> bool needs { Events } {
+    if !std.bytes.is_valid_utf8(src) { return false }
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < src.len {
+        let lf = std.bytes.find_byte(src, pos, src.len, '\n')
+        if lf == src.len { return false }
+        let end = if lf > pos && src[lf - 1] == '\r' { lf - 1 } else { lf }
+        if end == pos {
+            if pos > start {
+                let block = src[start..pos - 1]
+                let sent = false
+                if source != 0u32 {
+                    let (at, n) = event_text(block, source == 1u32) ?? (0, 0)
+                    if at != 0 {
+                        if !Events.push(dest, "", block[at..at + n], true) { return false }
+                        sent = true
+                    }
+                }
+                if !sent && !fields(block, dest) { return false }
+            }
+            start = lf + 1
+        }
+        pos = lf + 1
+    }
+    start == src.len
+}
