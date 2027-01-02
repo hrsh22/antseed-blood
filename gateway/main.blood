@@ -37,13 +37,13 @@ priv fn database(c: gateway.config.Config) -> gateway.store.Store needs { gatewa
     let official = gateway.child.Official.new()
     defer (move official).close()
     let from = std.sys.Clock.now() / 1_000_000
-    if !official.want(c, from) { fail other("${c.antseed} can't be started") }
+    if !official.want(c, from, "database") { fail other("${c.antseed} can't be started") }
     while true {
         std.sys.Clock.sleep(std.time.millis(250))
         let now = std.sys.Clock.now() / 1_000_000
         let again = open(path) catch { _ => Result<gateway.store.Store, u64>.Err(0) }
         if move again is .Ok(store) {
-            official.stop(now)
+            official.stop(now, "database_ready")
             while !official.is_gone() && std.sys.Clock.now() / 1_000_000 - now < 30_000 { std.sys.Clock.sleep(std.time.millis(50)) }
             return store
         }

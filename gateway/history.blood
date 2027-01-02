@@ -1,0 +1,153 @@
+/// gateway/store.ts listRequests/_requestRows and services/usage.ts requestDto.
+/// Page before joining the ledger. Never select prompts or response bodies.
+namespace gateway.store
+
+priv fn next_page(at: u64, tag: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.u64(at)
+    w.str(tag)
+    w.end_array()
+    std.enc.base64_str(w.finish_bytes().view_of(), .UrlNoPad)
+}
+
+priv fn before_page(raw: str) -> Option<(u64, str)> {
+    if number_param(raw, MAX_SAFE) is .Some(n) { return .Some((n, "")) }
+    let data = std.enc.base64_decode_vec_with(std.bytes.of_str(raw).view_of(), .Url, .Lenient) ?? return .None
+    let value = std.json.Cursor.new(data.view_of())
+    let first = value.index(0) ?? return .None
+    let last = value.index(1) ?? return .None
+    let at = first.as_u64() ?? return .None
+    let tag = last.as_str() ?? return .None
+    if at > MAX_SAFE || next_page(at, tag) != raw { return .None }
+    .Some((at, tag))
+}
+
+fn Store.history(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some((at, tag)) = before_page(param(q, "before")) else { return .None }
+    let .Some(size) = number_param(param(q, "limit"), if q.contains("limit") { 1 } else { 50 }) else { return .None }
+    let limit = std.num.max(1, std.num.min(200, size))
+    let search = gateway.models.trim(param(q, "q"))
+    if search.len > 200 { return .None }
+    let status = param(q, "status")
+    let code: sqlite.Value = match status {
+        "" => .Null,
+        "ok" | "success" => .Text("ok"),
+        "error" => .Text("error"),
+        _ => {
+            let .Some(n) = number_param(status, 0) else { return .None }
+            if status.len != 3 { return .None }
+            sqlite.int(n)
+        }
+    }
+    args.push(sqlite.int(lo))
+    args.push(sqlite.int(hi))
+    args.push(sqlite.int(at))
+    args.push(sqlite.text(tag))
+    args.push(code)
+    args.push(filter_value(search))
+    args.push(sqlite.int(limit + 1))
+    let scope = report_scope("r")
+    let sql = """
+        WITH page AS (
+          SELECT r.tag, r.started_at, r.finished_at, r.key_id, k.label, COALESCE(r.workspace_id,k.workspace_id),
+            r.member_id, r.end_user, r.method, r.path, r.model, r.status, r.seller_peer_id, r.latency_ms,
+            r.first_token_ms, r.tokens_per_second, r.error_code, r.error_message, r.served_free,
+            r.usage_input_tokens, r.usage_cached_input_tokens, r.usage_output_tokens, r.video_action,
+            r.video_job_id, r.router_peer_id, r.router_service, r.router_rank, r.served_model
+          FROM gateway_requests r LEFT JOIN api_keys k ON k.id=r.key_id
+          WHERE $scope AND r.started_at>=?7 AND r.started_at<?8
+            AND (r.started_at<?9 OR (r.started_at=?9 AND r.tag<?10))
+            AND (?11 IS NULL OR (?11='ok' AND r.status<400) OR r.status=?11
+                 OR (?11='error' AND r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)))
+            AND (?12 IS NULL OR instr(lower(r.model),lower(?12)) OR instr(lower(r.served_model),lower(?12))
+                 OR instr(lower(k.label),lower(?12)) OR instr(lower(r.end_user),lower(?12))
+                 OR instr(lower(r.tag),lower(?12)) OR instr(lower(r.seller_peer_id),lower(?12))
+                 OR instr(lower(r.router_peer_id),lower(?12)) OR instr(lower(r.path),lower(?12))
+                 OR instr(lower(r.error_code),lower(?12)) OR instr(lower(r.error_message),lower(?12)))
+          ORDER BY r.started_at DESC,r.tag DESC LIMIT ?13
+        ), spend AS (
+          SELECT l.request_tag AS tag, -SUM(l.amount_usdc) AS spent,
+            -SUM(CASE WHEN l.routing_fee=1 THEN l.amount_usdc END) AS routing_spent,
+            SUM(l.routing_fee=0) AS inference_entries, SUM(l.input_tokens) AS i,
+            SUM(l.cached_input_tokens) AS c, SUM(l.output_tokens) AS o
+          FROM ledger_entries l WHERE l.kind='spend' AND l.request_tag IN (SELECT tag FROM page) GROUP BY l.request_tag
+        )
+        SELECT page.*, spend.spent, spend.routing_spent, spend.inference_entries, spend.i, spend.c, spend.o,
+          (SELECT -SUM(l.amount_usdc) FROM gateway_requests d JOIN ledger_entries l ON l.kind='spend' AND l.request_tag=d.tag
+            WHERE page.video_action='create' AND page.video_job_id IS NOT NULL AND d.video_job_id=page.video_job_id
+              AND d.key_id=page.key_id AND d.video_action='delivery')
+        FROM page LEFT JOIN spend ON spend.tag=page.tag ORDER BY page.started_at DESC,page.tag DESC
+        """
+    let rows = s.db.rows(sql, args.view_of())?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requests")
+    w.begin_array()
+    for i in 0..std.num.min(rows.len(), limit) {
+        if !write_request(mut w, rows[i]) { return .None }
+    }
+    w.end_array()
+    if rows.len() > limit {
+        let last = rows[limit - 1]
+        w.field_str("nextBefore", next_page(last.count(1) ?? return .None, last.text(0) ?? return .None))
+    } else { w.field_null("nextBefore") }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn write_request(mut w: std.json.Writer, r: sqlite.Row) -> bool {
+    for i in [28u64, 29u64, 34u64] { if r.int(i) is .Some(n) && n < 0i64 { return false } }
+    w.begin_object()
+    w.field("tag", r.text(0))
+    w.field("startedAt", r.int(1))
+    w.field("finishedAt", r.int(2))
+    w.field("keyId", r.text(3))
+    w.field_str("keyLabel", r.text(4) ?? r.text(3) ?? "")
+    w.field_str("workspaceId", r.text(5) ?? "ws_default")
+    w.field("memberId", r.text(6))
+    w.field("endUser", r.text(7))
+    w.field("method", r.text(8))
+    w.field("path", r.text(9))
+    w.field("model", r.text(10))
+    w.field("status", r.int(11))
+    w.field("sellerPeerId", r.text(12))
+    if r.text(27) is .Some(model) && !model.is_empty() && r.text(10) != .Some(model.clone()) { w.field_str("servedModel", model) }
+    if r.text(24) is .Some(peer) {
+        w.key("router")
+        w.begin_object()
+        w.field_str("peerId", peer)
+        w.field("service", r.text(25))
+        w.field("rank", r.int(26))
+        w.end_object()
+    }
+    w.field("latencyMs", r.int(13))
+    w.field("firstTokenMs", r.int(14))
+    if r.values[15] is .Real(rate) { w.field_f64("tokensPerSecond", rate) } else { w.field("tokensPerSecond", r.int(15)) }
+    if r.count(28) is .Some(cost) { w.field_str("spent", gateway.limits.exact(cost)) } else { w.field_null("spent") }
+    if r.count(29) is .Some(cost) { w.field_str("routingSpent", gateway.limits.exact(cost)) }
+    let ledger = (r.count(31) ?? 0) > 0 || (r.count(32) ?? 0) > 0 || (r.count(33) ?? 0) > 0
+    let tokens: u64 = if ledger { 31 } else { 19 }
+    w.field_u64("inputTokens", r.count(tokens) ?? 0)
+    w.field_u64("cachedInputTokens", r.count(tokens + 1) ?? 0)
+    w.field_u64("outputTokens", r.count(tokens + 2) ?? 0)
+    w.field("errorCode", r.text(16))
+    w.field("errorMessage", r.text(17))
+    let free = r.count(18) == .Some(1)
+    if free { w.field_bool("servedFree", true) }
+    let status = r.count(11) ?? 0
+    let chargeable = r.text(22) is .None || r.text(22) == .Some("delivery")
+    if chargeable && (r.count(30) ?? 0) == 0 && !free && r.text(10) is .Some(_) && (status < 400 || status == 424) {
+        w.field_bool("costPending", true)
+    }
+    if r.text(22) is .Some(action) {
+        w.key("video")
+        w.begin_object()
+        w.field_str("action", action)
+        w.field("jobId", r.text(23))
+        if r.count(34) is .Some(cost) { w.field_str("charged", gateway.limits.exact(cost)) } else { w.field_null("charged") }
+        w.end_object()
+    }
+    w.end_object()
+    true
+}

@@ -1,0 +1,203 @@
+/// gateway/store.ts usageReport and services/usage.ts. Aggregate hourly
+/// counters, reading the raw log and ledger only for partial boundary hours.
+namespace gateway.store
+
+priv const HOUR_MS: u64 = 3_600_000
+
+priv fn dimension(name: str) -> bool {
+    match name {
+        "" | "day" | "hour" | "model" | "key" | "member" | "workspace" | "peer" | "router" | "user" => true,
+        _ => false,
+    }
+}
+
+priv fn grouping(q: std.url.QueryParams) -> Option<(str, str)> {
+    let parts = param(q, "groupBy").split(",")
+    if parts.len() > 2 { return .None }
+    let group = gateway.models.trim(parts.get_cloned(0) ?? "")
+    let second = gateway.models.trim(parts.get_cloned(1) ?? "")
+    let split = param(q, "splitBy")
+    if !second.is_empty() {
+        if !split.is_empty() { return .None }
+        split = second
+    }
+    if !dimension(group) || !dimension(split) || (!split.is_empty() && (group.is_empty() || group == split)) { return .None }
+    .Some((group, split))
+}
+
+/// A whole hour is cheaper and exact if no events fall outside the window.
+priv fn Store.outside(mut s: Store, lo: u64, hi: u64) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    if lo >= hi { return false }
+    let sql = """
+        SELECT 1 WHERE EXISTS (SELECT 1 FROM gateway_requests WHERE started_at>=?1 AND started_at<?2)
+          OR EXISTS (SELECT 1 FROM ledger_entries WHERE created_at>=?1 AND created_at<?2)
+        """
+    s.db.first(sql, [sqlite.int(lo), sqlite.int(hi)])? is .Some(_)
+}
+
+fn Store.statistics(mut s: Store, q: std.url.QueryParams, mut args: Vec<sqlite.Value>, lo: u64, hi: u64) -> Option<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let .Some((group, split)) = grouping(q) else { return .None }
+    if !s.usage_ready()? || hi <= lo { return .None }
+    let .Some(state) = s.db.first("SELECT requests_pruned_before FROM usage_rollup_state WHERE id=1", [])? else { return .None }
+    let pruned = state.count(0) ?? return .None
+    let first = lo - lo % HOUR_MS
+    let last = hi - hi % HOUR_MS
+    let start = first
+    let end = last
+    if lo != first && (pruned > first || s.outside(first, lo)?) { start = first + HOUR_MS }
+    if hi != last {
+        // Antseed can subtract the excluded tail from a partially pruned hour.
+        if pruned > last { return .None }
+        if !s.outside(hi, last + HOUR_MS)? { end = last + HOUR_MS }
+    }
+    args.push(sqlite.int(start))
+    args.push(sqlite.int(end))
+    args.push(sqlite.text(group))
+    args.push(sqlite.text(split))
+    // Two disjoint raw ranges, or just one when both ends are in the same hour.
+    args.push(sqlite.int(lo))
+    args.push(sqlite.int(std.num.min(start, hi)))
+    args.push(sqlite.int(std.num.max(start, end)))
+    args.push(sqlite.int(hi))
+    let rows = s.db.rows(usage_sql(), args.view_of())?
+    if rows.len() > 4096 { return .None }
+    usage_body(rows, group, split, lo, hi)
+}
+
+/// SQL fragments are fixed here. Even the grouping names are bound parameters,
+/// so arbitrary filters share one prepared statement.
+priv fn dimension_sql(arg: str) -> str {
+    """
+    CASE $arg WHEN 'hour' THEN strftime('%Y-%m-%dT%H',stamp/1000,'unixepoch')
+      WHEN 'day' THEN strftime('%Y-%m-%d',stamp/1000,'unixepoch') WHEN 'model' THEN model
+      WHEN 'key' THEN key_id WHEN 'member' THEN member_id WHEN 'workspace' THEN workspace_id
+      WHEN 'peer' THEN seller_peer_id WHEN 'router' THEN router_peer_id WHEN 'user' THEN end_user END
+    """
+}
+
+priv fn label_sql(arg: str, column: str) -> str {
+    """
+    COALESCE(CASE $arg WHEN 'key' THEN (SELECT label FROM api_keys WHERE id=$column)
+      WHEN 'member' THEN (SELECT label FROM members WHERE id=$column)
+      WHEN 'workspace' THEN (SELECT name FROM workspaces WHERE id=$column AND deleted_at IS NULL) END,
+      $column, CASE WHEN $arg='user' THEN '(no end user)' ELSE '(none)' END)
+    """
+}
+
+priv fn usage_sql() -> str {
+    let hourly = report_scope("h")
+    let requests = report_scope("r")
+    let ledger = report_scope("l")
+    let group = dimension_sql("?9")
+    let split = dimension_sql("?10")
+    let title = label_sql("?9", "g")
+    let subtitle = label_sql("?10", "part")
+    """
+    WITH edges(lo,hi) AS (VALUES (?11,?12),(?13,?14)),
+    facts(stamp,key_id,workspace_id,member_id,model,seller_peer_id,router_peer_id,end_user,n,f,cost,i,c,o,other) AS (
+      SELECT h.hour_start,h.key_id,NULLIF(h.workspace_id,''),NULLIF(h.member_id,''),NULLIF(h.model,''),
+        NULLIF(h.seller_peer_id,''),NULLIF(h.router_peer_id,''),NULLIF(h.end_user,''),
+        h.requests,h.failed_requests,h.spent_usdc,h.input_tokens,h.cached_input_tokens,h.output_tokens,
+        (h.credited_usdc<>0 OR h.billed_requests<>0)
+      FROM usage_hourly h WHERE h.hour_start>=?7 AND h.hour_start<?8 AND $hourly
+      UNION ALL
+      SELECT r.started_at,r.key_id,r.workspace_id,r.member_id,r.model,r.seller_peer_id,r.router_peer_id,r.end_user,
+        1,(r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status>=400)),0,0,0,0,0
+      FROM edges e CROSS JOIN gateway_requests r WHERE e.lo<e.hi AND r.started_at>=e.lo AND r.started_at<e.hi AND $requests
+      UNION ALL
+      SELECT r.started_at,r.key_id,r.workspace_id,r.member_id,r.model,r.seller_peer_id,r.router_peer_id,r.end_user,
+        0,0,0,r.usage_input_tokens,COALESCE(r.usage_cached_input_tokens,0),COALESCE(r.usage_output_tokens,0),0
+      FROM edges e CROSS JOIN gateway_requests r WHERE e.lo<e.hi AND r.started_at>=e.lo AND r.started_at<e.hi AND $requests
+        AND r.usage_input_tokens IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ledger_entries t
+          WHERE t.request_tag=r.tag AND t.kind='spend' AND t.input_tokens+t.cached_input_tokens+t.output_tokens>0)
+      UNION ALL
+      SELECT l.created_at,l.key_id,l.workspace_id,l.member_id,l.model,l.seller_peer_id,l.router_peer_id,l.end_user,
+        0,0,-l.amount_usdc,l.input_tokens,l.cached_input_tokens,l.output_tokens,1
+      FROM edges e CROSS JOIN ledger_entries l WHERE e.lo<e.hi AND l.created_at>=e.lo AND l.created_at<e.hi AND l.kind='spend' AND $ledger
+    ), grouped AS (
+      SELECT $group AS g, $split AS part, SUM(n) AS req,SUM(f) AS failed,SUM(cost) AS spent,
+        SUM(i) AS inputs,SUM(c) AS cached,SUM(o) AS outputs
+      FROM facts GROUP BY g,part HAVING req<>0 OR failed<>0 OR spent<>0 OR inputs<>0 OR cached<>0 OR outputs<>0 OR SUM(other)<>0
+    )
+    SELECT g,part,$title,$subtitle,req,failed,spent,inputs,cached,outputs,
+      SUM(spent) OVER(PARTITION BY g) AS total_cost,SUM(req) OVER(PARTITION BY g) AS total_requests
+    FROM grouped ORDER BY CASE WHEN ?9 IN ('day','hour') THEN g END, total_cost DESC,total_requests DESC,g,
+      spent DESC,req DESC,part LIMIT 4097
+    """
+}
+
+@derive(Copy)
+priv struct Totals {
+    n: u64 = 0, failed: u64 = 0, spent: u64 = 0, input: u64 = 0, cached: u64 = 0, output: u64 = 0,
+}
+
+priv fn Totals.add(mut t: Totals, r: sqlite.Row) -> bool {
+    // Leave signed adjustments and values outside the CLI's exact range to it.
+    for i in 4..10 { if (r.count(i) ?? return false) > MAX_SAFE { return false } }
+    t.n = t.n + (r.count(4) ?? 0)
+    t.failed = t.failed + (r.count(5) ?? 0)
+    t.spent = t.spent + (r.count(6) ?? 0)
+    t.input = t.input + (r.count(7) ?? 0)
+    t.cached = t.cached + (r.count(8) ?? 0)
+    t.output = t.output + (r.count(9) ?? 0)
+    t.n <= MAX_SAFE && t.failed <= MAX_SAFE && t.spent <= MAX_SAFE && t.input <= MAX_SAFE && t.cached <= MAX_SAFE && t.output <= MAX_SAFE
+}
+
+priv fn Totals.write(t: Totals, mut w: std.json.Writer) {
+    w.field_u64("requests", t.n)
+    w.field_u64("failedRequests", t.failed)
+    w.field_str("spent", gateway.limits.exact(t.spent))
+    w.field_u64("inputTokens", t.input)
+    w.field_u64("cachedInputTokens", t.cached)
+    w.field_u64("outputTokens", t.output)
+}
+
+priv fn usage_body(rows: Vec<sqlite.Row>, group: str, split: str, lo: u64, hi: u64) -> Option<str> {
+    let total = Totals {}
+    for r in rows { if !total.add(r) { return .None } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("from", lo)
+    w.field_u64("to", hi)
+    w.key("totals")
+    w.begin_object()
+    total.write(mut w)
+    w.end_object()
+    w.key("groups")
+    w.begin_array()
+    let i: u64 = 0
+    let count: u64 = 0
+    while !group.is_empty() && i < rows.len() {
+        let start = i
+        let part = Totals {}
+        while i < rows.len() && rows[i].text(0) == rows[start].text(0) {
+            if !part.add(rows[i]) { return .None }
+            i = i + 1
+        }
+        count = count + 1
+        // Larger user breakdowns need Antseed's synthetic "other users" row.
+        if (group == "user" && count > 100) || (split == "user" && i - start > 100) { return .None }
+        w.begin_object()
+        w.field_str("group", rows[start].text(0) ?? "")
+        w.field_str("label", rows[start].text(2) ?? "")
+        part.write(mut w)
+        if !split.is_empty() {
+            w.key("splits")
+            w.begin_array()
+            for j in start..i {
+                let sub = Totals {}
+                if !sub.add(rows[j]) { return .None }
+                w.begin_object()
+                w.field_str("group", rows[j].text(1) ?? "")
+                w.field_str("label", rows[j].text(3) ?? "")
+                sub.write(mut w)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Some(w.finish())
+}

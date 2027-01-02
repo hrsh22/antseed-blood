@@ -146,16 +146,16 @@ pub fn Store.setting(mut s: Store, key: str, now: u64) -> Option<str> needs { sq
 
 // --- spending ---
 
-/// What was spent in every period that has a cap.
-pub fn Store.spent(mut s: Store, level: gateway.limits.Level, id: str, caps: gateway.limits.Caps, now: u64) -> gateway.limits.Spent needs { sqlite.Native } fails { sqlite.Error } {
+/// Admission only needs capped periods. The key page reports all four.
+pub fn Store.spent(mut s: Store, level: gateway.limits.Level, id: str, caps: gateway.limits.Caps, now: u64, all: bool = false) -> gateway.limits.Spent needs { sqlite.Native } fails { sqlite.Error } {
     let spent = gateway.limits.Spent {}
-    if caps.total is .Some(_) {
+    if all || caps.total is .Some(_) {
         let row = s.db.first("SELECT total_usdc FROM spend_totals WHERE scope_kind = ? AND scope_id = ?", [sqlite.text(level.name()), sqlite.text(id)])?
         if row is .Some(r) { spent.total = r.count(0) ?? 0 }
     }
-    if caps.daily is .Some(_) { spent.daily = s.spent_since(level, id, gateway.limits.period_start(.Daily, now))? }
-    if caps.weekly is .Some(_) { spent.weekly = s.spent_since(level, id, gateway.limits.period_start(.Weekly, now))? }
-    if caps.monthly is .Some(_) { spent.monthly = s.spent_since(level, id, gateway.limits.period_start(.Monthly, now))? }
+    if all || caps.daily is .Some(_) { spent.daily = s.spent_since(level, id, gateway.limits.period_start(.Daily, now))? }
+    if all || caps.weekly is .Some(_) { spent.weekly = s.spent_since(level, id, gateway.limits.period_start(.Weekly, now))? }
+    if all || caps.monthly is .Some(_) { spent.monthly = s.spent_since(level, id, gateway.limits.period_start(.Monthly, now))? }
     spent
 }
 
@@ -379,10 +379,15 @@ pub fn Store.end_abandoned(mut s: Store, before: u64, now: u64) -> u64 needs { s
 
 // --- work for Antseed's own gateway ---
 
-/// Whether Antseed's own gateway has to keep running: someone wants alerts, or a top-up hasn't settled.
-pub fn Store.needs_official(mut s: Store) -> bool needs { sqlite.Native } fails { sqlite.Error } {
-    let row = s.db.first("SELECT EXISTS (SELECT 1 FROM alert_destinations WHERE enabled = 1) OR EXISTS (SELECT 1 FROM topup_payments WHERE status = 'pending')", [])?
-    if row is .Some(r) { (r.count(0) ?? 0) != 0 } else { false }
+/// Background tasks that keep Antseed's own gateway running.
+pub fn Store.official_tasks(mut s: Store) -> Vec<str> needs { sqlite.Native } fails { sqlite.Error } {
+    let row = s.db.first("SELECT EXISTS (SELECT 1 FROM alert_destinations WHERE enabled = 1), EXISTS (SELECT 1 FROM topup_payments WHERE status = 'pending')", [])?
+    let tasks: Vec<str> = Vec.new()
+    if row is .Some(r) {
+        if (r.count(0) ?? 0) != 0 { tasks.push("alerts") }
+        if (r.count(1) ?? 0) != 0 { tasks.push("pending_topup") }
+    }
+    tasks
 }
 
 /// Whether some active key exists, so the gateway has anyone to serve.

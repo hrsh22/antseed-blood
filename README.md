@@ -4,8 +4,8 @@ An unofficial rewrite of the [Antseed](https://github.com/Antseed/antseed) gatew
 [Blood](https://blood-lang.org), to make it use far less memory.
 
 The gateway is the program your apps talk to. It checks the key, applies your rules and spending caps,
-and writes the log. This one does that in about 5 MiB instead of about 250. Everything else stays
-Antseed's own, unchanged: the buyer that finds sellers and pays them, the contracts, and the console.
+and writes the log. This one does that in about 5 MiB instead of about 250. Antseed's buyer still
+finds sellers and pays them. Antseed still owns the contracts, the console UI and sign-in.
 
 **Early and experimental.** Nobody has audited it. It isn't made or endorsed by the Antseed team, and
 Blood itself is pre-release. Keep a copy of `~/.antseed` before you try it on a gateway you rely on.
@@ -56,11 +56,76 @@ passphrase, set `ANTSEED_PASSPHRASE` or `ANTSEED_PASSPHRASE_FILE`, because this 
 |---|---|
 | Chat, messages, responses, images, speech, models, credits | This gateway |
 | Keys, routing rules, presets, spending caps, the log | This gateway |
-| Console, `/v1/key`, top-ups, videos | Antseed's gateway, started when someone needs it and stopped after 10 quiet minutes |
+| `GET /v1/key`, `GET /v1/key/savings` | This gateway with the local buyer extension, otherwise Antseed's gateway |
+| Console usage reports and request history | This gateway for supported reads with a valid session or management token |
+| Other console routes, rewards, top-ups, videos | Antseed's gateway, started on demand and stopped after two quiet minutes |
 | Finding sellers, choosing one, paying | Antseed's buyer, always |
 
-While Antseed's gateway runs, its memory counts too. It keeps running as long as you have alerts set up or
-a top-up is pending. With an OpenTelemetry endpoint set, it answers every request.
+While Antseed's gateway runs, its memory counts too. The timer starts when its last request finishes.
+Only requests that reach the helper reset it. The next visit after shutdown can take a few extra seconds.
+It stays up while alerts are enabled or a top-up is pending. With an OpenTelemetry endpoint set, it
+answers every request.
+
+### Console reports
+
+Blood can answer `GET /console/api/usage` and `GET /console/api/requests` without starting the helper.
+It checks Antseed's existing session or management token, live roles and key visibility in the same
+database snapshot as the report. Session reads require auth schema 2. A key session sees its key
+only. Blood updates the session or token activity timestamp at most once per minute.
+
+Usage reads combine hourly totals with the request log and ledger for partial hours. Request history
+supports filters, search and pagination and never selects stored prompts or response bodies.
+Antseed handles sign-in, passkeys, access failures, Cloudflare assertions, individual request details,
+CSV exports and all changes. It also handles ISO dates, unfinished rollups, partial end hours with
+pruned requests, reports over 4,096 rows, and breakdowns that need the “other users” group.
+Opening the console can still start the helper for the UI and other API calls.
+
+### Concurrent model lists
+
+Overlapping `GET /v1/models` calls can share a lookup until the buyer sends response headers.
+Every caller first passes its own checks and gets a distinct gateway tag and request log entry.
+Only matching keys, wallets, queries, headers and effective policies can share. The buyer's request
+ID identifies the shared lookup. There is no cache after completion.
+
+At most 24 readers can share a complete JSON list up to 2 MiB. Failed, malformed, encoded or
+cookie-setting replies, and interrupted lookups, leave the other clients to make their own requests.
+Single-model lookups and inference calls stay separate.
+
+### Read-only key pages
+
+The optional local CLI build adds two loopback reads guarded by the gateway control secret.
+Pass its built executable to `--antseed` to use them. The released CLI still works through the helper.
+When running a separate buyer, use the same config and retail price settings for both processes.
+
+- Blood reads this key's usage, limits and holds from the shared database and the requests in flight.
+  The buyer supplies the wallet address and balance through `/_antseed/key-wallet`, including pending
+  spend, stale status and support for `?fresh=1`. Signing and settlement stay in Antseed.
+- For savings, the buyer supplies its cached retail prices through `/_antseed/key-prices`. Blood matches
+  the served models, prices cached input separately and counts only requests with a retail match.
+  Missing prices or no matching usage produce `{"data":null}`.
+
+Both reads use the full helper when the buyer lacks the extension, a response fails validation,
+the usage backfill is incomplete or telemetry export is enabled. A buyer reply over 1 MiB, a read
+taking over 12 seconds or a savings report with more than 4,096 distinct models also uses the helper.
+For a key that accepts top-ups, the helper handles status if only the CLI can resolve its facilitator
+setting from an environment file. Successful local reads neither start the helper nor extend its idle timer.
+
+### Helper logs
+
+To see why this helper runs, look for `helper started` and `helper stopping` in the gateway's
+standard error. Each start names its trigger. On shutdown, the gateway reports elapsed milliseconds
+and counts by category for that run. A key lookup on an older buyer followed by a console visit could log
+
+```text
+[gateway] helper started reason=key
+[gateway] helper stopping reason=idle uptime_ms=140021 key=1 console=3
+```
+
+Request categories are `console`, `key`, `rewards`, `savings`, `topup`, `video` and `otlp` (telemetry
+export). Counts include requests during startup. The helper also runs for database setup. Background
+counts are checks that found work, once every 30 seconds for alerts or pending top-ups and once a day
+for log retention. A `+` joins tasks found together. These lines contain no URLs, query strings or
+credentials.
 
 ### What is different
 
@@ -77,11 +142,16 @@ blood test                                                    # no network neede
 node --no-warnings tools/compare.mjs ../antseed-upstream      # both gateways side by side
 node --no-warnings tools/children.mjs ../antseed-upstream     # starting and stopping the buyer
 node --no-warnings tools/whole.mjs ../antseed-upstream        # with Antseed's real buyer and a local seller
+EXPECT_KEY_READS=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # require the local buyer extension
+EXPECT_KEY_READS=1 COMPARE_REPORT_HELPER=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # repeat 20 reports through the helper
+node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway uploads  # memory while replies wait
 ```
 
-`compare.mjs` sends 98 kinds of requests to both gateways. It compares the answers, what reaches the
+`compare.mjs` sends the same requests to both gateways. It compares the answers, what reaches the
 buyer, the log and the recorded payments. The buyer is a fake one, so nothing is bought, and your
-`~/.antseed` is never touched. The last three need Node 24, pnpm, and Antseed next to this folder:
+`~/.antseed` is never touched. The optional `uploads` check delays all replies and checks the bytes
+received by the buyer and the memory held by the gateway. The Node checks need Node 24, pnpm, and a
+built copy of Antseed next to this folder.
 
 ```sh
 git clone https://github.com/Antseed/antseed ../antseed-upstream

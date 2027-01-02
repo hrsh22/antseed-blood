@@ -185,7 +185,7 @@ pub enum State {
 pub const START_WAIT: u64 = 60_000
 /// It may still be settling a top-up or downloading a video.
 priv const STOP_WAIT: u64 = 75_000
-priv const IDLE: u64 = 600_000
+priv const IDLE: u64 = 120_000
 
 pub linear struct Official {
     priv io: Option<std.sys.IoChild>,
@@ -193,9 +193,11 @@ pub linear struct Official {
     pub port: u16,
     priv since: u64,
     priv used: u64,
+    /// Calls for this run, by fixed category. No request targets or key data.
+    priv counts: Map<str, u64>,
 }
 
-pub fn Official.new() -> Official { Official { io: .None, state: .Off, port: 0u16, since: 0, used: 0 } }
+pub fn Official.new() -> Official { Official { io: .None, state: .Off, port: 0u16, since: 0, used: 0, counts: Map.new() } }
 
 /// A port nobody uses right now.
 priv fn free_port() -> u16 needs { gateway.Os } fails { std.sys.IoError } {
@@ -205,14 +207,27 @@ priv fn free_port() -> u16 needs { gateway.Os } fails { std.sys.IoError } {
 }
 
 /// Somebody needs it: starts it when it's off. Returns false when it can't be started.
-pub fn Official.want(mut o: Official, c: gateway.config.Config, now: u64) -> bool needs { gateway.Os } {
+pub fn Official.want(mut o: Official, c: gateway.config.Config, now: u64, reason: str) -> bool needs { gateway.Os } {
     o.used = now
-    if o.state != .Off { return true }
-    o.start(c, now) catch { e => {
-        say("could not start Antseed's own gateway: $e. Is ${c.antseed} installed?")
-        return false
-    } }
+    // A request arriving during shutdown will ask again once the child exits.
+    if o.state == .Stopping { return true }
+    if o.state == .Off {
+        o.start(c, now) catch { e => {
+            say("could not start Antseed's own gateway: $e. Is ${c.antseed} installed?")
+            return false
+        } }
+        o.counts.clear()
+        say("helper started reason=$reason")
+    }
+    let count = o.counts.get(reason) ?? 0
+    let _ = o.counts.put(reason.clone(), count + 1)
     true
+}
+
+priv fn Official.report(o: Official, now: u64, reason: str) needs { std.sys.Stdio } {
+    let line = "helper stopping reason=$reason uptime_ms=${now - o.since}"
+    for (name, count) in o.counts.entries() { line.push(" $name=$count") }
+    say(line)
 }
 
 priv fn Official.start(mut o: Official, c: gateway.config.Config, now: u64) needs { gateway.Os } fails { std.sys.IoError } {
@@ -238,8 +253,9 @@ priv fn Official.start(mut o: Official, c: gateway.config.Config, now: u64) need
 /// It answers now.
 pub fn Official.answered(mut o: Official) { if o.state == .Starting { o.state = .Ready } }
 
-pub fn Official.stop(mut o: Official, now: u64) needs { gateway.Os } {
+pub fn Official.stop(mut o: Official, now: u64, reason: str) needs { gateway.Os } {
     if o.state == .Off || o.state == .Stopping { return }
+    o.report(now, reason)
     let held = std.mem.replace(mut o.io, .None)
     if move held is .Some(child) {
         child.close_stdin()
@@ -254,16 +270,19 @@ pub fn Official.tick(mut o: Official, busy: bool, now: u64) -> bool needs { gate
     if o.state == .Off { return false }
     if busy { o.used = now }
     if reap(mut o.io) is .Some(exit) {
-        if o.state != .Stopping { say("Antseed's own gateway exited (${ended(exit)})") }
+        if o.state != .Stopping {
+            o.report(now, "exit")
+            say("Antseed's own gateway exited (${ended(exit)})")
+        }
         o.state = .Off
         return true
     }
     match o.state {
         .Starting => if now - o.since > START_WAIT {
             say("Antseed's own gateway didn't answer within a minute; stopping it")
-            o.stop(now)
+            o.stop(now, "startup_timeout")
         }
-        .Ready => if now - o.used > IDLE { o.stop(now) }
+        .Ready => if now - o.used >= IDLE { o.stop(now, "idle") }
         .Stopping => if now - o.since > STOP_WAIT { signal(o.io, std.sys.SIGKILL) }
         .Off => (),
     }

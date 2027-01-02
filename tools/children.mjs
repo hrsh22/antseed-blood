@@ -39,6 +39,13 @@ if (process.env.STAND_IN === '1') {
     if (req.url === '/exit-1') { res.end('ok', () => process.exit(1)); return; }
     if (req.url.startsWith('/_antseed/attributed-spend')) { res.end(JSON.stringify({ bootId: 'b', oldestSeq: 1, cursor: 0, events: [], capabilities: [] })); return; }
     if (req.url.startsWith('/_antseed/route-preview')) { res.end('{"candidates":[]}'); return; }
+    if (isBuyer && plan === 'reads' && req.url.startsWith('/_antseed/key-')) {
+      note({ name, read: req.url });
+      res.end(JSON.stringify(req.url.endsWith('prices')
+        ? { version: 1, prices: null }
+        : { version: 1, identity: 'default', address: null, balance: null }));
+      return;
+    }
     res.end(`${name} ${req.url}`);
   });
   setTimeout(() => server.listen(Number(option('--port')), '127.0.0.1'), isBuyer ? 50 : 300);
@@ -59,7 +66,7 @@ async function main() {
   process.on('exit', () => rmSync(root, { recursive: true, force: true }));
   const { GatewayStore } = await import(pathToFileURL(resolve(upstream, 'apps/cli/dist/gateway/store.js')).href);
   const store = new GatewayStore(join(root, 'made'));
-  store.createKey({ label: 'test', limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null });
+  const { secret } = store.createKey({ label: 'test', limits: { daily: null, weekly: null, monthly: null, total: null }, expiresAt: null });
   store.close();
   const database = join(root, 'made/gateway/gateway.db');
   const stand = join(root, 'antseed');
@@ -67,8 +74,8 @@ async function main() {
   chmodSync(stand, 0o755);
 
   const freePort = () => new Promise((done) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); });
-  const get = (port, path) => new Promise((done) => {
-    http.get({ host: '127.0.0.1', port, path, agent: false }, (res) => { let body = ''; res.on('data', (d) => { body += d; }); res.on('end', () => done({ status: res.statusCode, body })); res.on('error', () => done({})); }).on('error', (e) => done({ error: e.code }));
+  const get = (port, path, headers = {}) => new Promise((done) => {
+    http.get({ host: '127.0.0.1', port, path, headers, agent: false }, (res) => { let body = ''; res.on('data', (d) => { body += d; }); res.on('end', () => done({ status: res.statusCode, body })); res.on('error', () => done({})); }).on('error', (e) => done({ error: e.code }));
   });
   const until = async (check, ms, what) => { const end = Date.now() + ms; for (;;) { const v = await check(); if (v) return v; assert.ok(Date.now() < end, `waited too long for ${what}`); await sleep(20); } };
 
@@ -154,6 +161,113 @@ async function main() {
       assert.equal(start.env.ANTSEED_GATEWAY_PARENT_PID, String(t.child.pid));
       await t.stop();
       assert.ok(t.events().some((e) => e.name === 'gateway' && e.stdin !== undefined), 'its input was closed');
+      assert.equal(t.log.match(/helper started reason=console/g)?.length, 1);
+      assert.match(t.log, /helper stopping reason=shutdown uptime_ms=\d+ .*console=2/);
+      assert.doesNotMatch(t.log, /b=c/);
+    }),
+    run('explicitly unavailable prices and balances are valid reads', {
+      plan: 'reads', env: { ANTSEED_X402_FACILITATOR_URL: ' Off ' },
+      before: async (t) => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec('UPDATE api_keys SET topup_enabled = 1');
+        db.close();
+      },
+    }, async (t) => {
+      await healthy(t);
+      const headers = { authorization: `Bearer ${secret}` };
+      assert.equal((await get(t.port, '/v1/key/savings')).status, 401);
+      const info = JSON.parse((await get(t.port, '/key?fresh=0&fresh=1', headers)).body).data;
+      assert.equal(info.balance, null);
+      assert.equal(info.buyer_address, null);
+      assert.equal(info.topup_enabled, false);
+      assert.deepEqual(JSON.parse((await get(t.port, '/key/savings', headers)).body), { data: null });
+      assert.deepEqual(t.events().filter(e => e.read).map(e => e.read), ['/_antseed/key-wallet?identity=default', '/_antseed/key-prices']);
+      assert.equal(t.starts('gateway'), 0);
+    }),
+    run('the CLI resolves top-up settings from its private environment file', {
+      plan: 'reads', env: { ANTSEED_ENV_FILE: 'private.env' },
+      before: async (t) => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec('UPDATE api_keys SET topup_enabled = 1');
+        db.close();
+      },
+    }, async (t) => {
+      await healthy(t);
+      const headers = { authorization: `Bearer ${secret}` };
+      assert.equal((await get(t.port, '/v1/key', headers)).body, 'gateway /v1/key');
+      assert.deepEqual(JSON.parse((await get(t.port, '/v1/key/savings', headers)).body), { data: null });
+      assert.equal(t.starts('gateway'), 1);
+    }),
+    run('incomplete usage rollups stay with the full gateway', {
+      plan: 'reads',
+      before: async (t) => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec('UPDATE usage_rollup_state SET ledger_from = ledger_cursor + 1');
+        db.close();
+      },
+    }, async (t) => {
+      await healthy(t);
+      for (const path of ['/v1/key', '/v1/key/savings']) {
+        const reply = await get(t.port, path, { authorization: `Bearer ${secret}` });
+        assert.equal(reply.body, `gateway ${path}`);
+      }
+      assert.equal(t.starts('gateway'), 1);
+      assert.ok(!t.events().some(e => e.read));
+    }),
+    run('key lookups on an older buyer wake the helper once and later requests count separately', {}, async (t) => {
+      await healthy(t);
+      assert.equal((await get(t.port, '/v1/key')).status, 401);
+      assert.equal(t.starts('gateway'), 0);
+      const headers = { authorization: `Bearer ${secret}` };
+      for (const path of ['/key?check=private-value', '/v1/key/rewards', '/v1/key/savings']) {
+        assert.equal((await get(t.port, path, headers)).status, 200);
+      }
+      for (const path of ['/v1/key/topup', '/api/v1/video/queue']) {
+        const reply = await fetch(`http://127.0.0.1:${t.port}${path}`, { method: 'POST', headers, body: '{}' });
+        assert.equal(await reply.text(), `gateway ${path}`);
+      }
+      await t.stop();
+      assert.equal(t.starts('gateway'), 1);
+      assert.match(t.log, /helper started reason=key\b/);
+      const summary = t.log.split('\n').find(line => line.includes('helper stopping'));
+      for (const reason of ['key', 'rewards', 'savings', 'topup', 'video']) assert.ok(summary?.split(' ').includes(`${reason}=1`));
+      assert.ok(!t.log.includes(secret) && !t.log.includes('private-value'));
+    }),
+    run('a model list needs the helper when telemetry export is enabled', {
+      before: async (t) => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec(`INSERT INTO settings (key, value) VALUES ('observability', '{"otlpEndpoint":"https://private.example.test"}')`);
+        db.close();
+      },
+    }, async (t) => {
+      await healthy(t);
+      assert.equal(t.starts('gateway'), 0);
+      const answer = await get(t.port, '/v1/models', { authorization: `Bearer ${secret}` });
+      assert.equal(answer.body, 'gateway /v1/models');
+      assert.match(t.log, /helper started reason=otlp/);
+      assert.doesNotMatch(t.log, /private\.example\.test/);
+    }),
+    run('background work can start the helper without a client', {
+      before: async (t) => {
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(join(t.dir, 'gateway/gateway.db'));
+        db.exec(`INSERT INTO alert_destinations (id, workspace_id, kind, label, target, events, created_at)
+                   VALUES ('one', 'test', 'webhook', 'test', 'private-target', '[]', 1);
+                 INSERT INTO topup_payments (network, payer, nonce, key_id, buyer_identity, pay_to, amount_usdc,
+                   valid_before, from_block, signature_hash, status, created_at)
+                   VALUES ('test', 'a', '1', 'key', 'test', 'b', 1, 1, 1, 'hash', 'pending', 1);
+                 INSERT INTO settings (key, value) VALUES ('observability', '{"retentionDays":7}')`);
+        db.close();
+      },
+    }, async (t) => {
+      await healthy(t);
+      await until(() => t.starts('gateway') === 1, 5_000, 'background work');
+      assert.match(t.log, /helper started reason=alerts\+pending_topup\+retention/);
+      assert.doesNotMatch(t.log, /private-target/);
     }),
     run('a missing program is reported', { antseed: '/nonexistent/antseed' }, async (t) => {
       await until(() => t.log.includes('could not start the buyer'), 5_000, 'the report');

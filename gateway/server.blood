@@ -2,7 +2,7 @@
 ///
 /// Nothing in here waits for one client, so one slow answer doesn't hold up another. Matches
 /// `apps/cli/src/gateway/server.ts` of Antseed for the requests it serves itself. Requests for the console,
-/// key pages, top-ups and videos go to Antseed's own gateway, which runs only while someone needs it.
+/// rewards, top-ups and videos go to Antseed's own gateway, which runs only while someone needs it.
 namespace gateway.server
 
 pub linear struct Gateway {
@@ -56,6 +56,10 @@ enum Stage {
     Feed,
     /// Waiting to hear whether the buyer keeps free requests free.
     Probe,
+    /// Waiting for the buyer's wallet snapshot or retail prices.
+    KeyRead,
+    /// A model list can join an identical lookup until the buyer answers.
+    List, Publish,
     /// Waiting for Antseed's own gateway to start.
     Official,
     /// Connecting, or waiting to try again.
@@ -108,6 +112,9 @@ linear struct Session {
     needs_free: bool,
     /// `up` leads to a buyer that said so.
     bound: bool,
+    /// A list waits on another client token, or serves this many clients itself.
+    listing: u64 = 0,
+    readers: u64 = 0,
     /// Antseed's own gateway answers this.
     handed: bool,
     /// What tells the buyer about the policy.
@@ -179,7 +186,6 @@ fn Session.close(move s: Session, mut poll: std.sys.Poller) needs { gateway.Os }
 }
 
 /// Why a question is asked.
-@derive(Copy)
 enum What {
     Spend,
     /// Only whether the buyer reports, while Antseed's own gateway records the payments.
@@ -191,6 +197,7 @@ enum What {
     /// For the client with this token.
     FreeOnly { client: u64 },
     Wallet { client: u64 },
+    KeyRead { client: u64, summary: Option<gateway.store.Summary> },
 }
 
 linear struct Asking { what: What, call: gateway.call.Call }
@@ -210,7 +217,7 @@ fn Gateway.look(mut g: Gateway) needs { std.sys.Clock } {
 priv fn header(name: str, value: str) -> gateway.http1.Header { gateway.http1.Header { name: name.clone(), value: value.clone() } }
 
 /// Asks a program on this machine something.
-fn Gateway.ask(mut g: Gateway, mut asking: Vec<Asking>, what: What, q: gateway.call.Question) needs { gateway.Os } {
+fn Gateway.ask(mut g: Gateway, mut asking: Vec<Asking>, move what: What, q: gateway.call.Question) needs { gateway.Os } {
     let token = g.token()
     let call = gateway.call.Call.start(mut g.poll, q, token, g.now)
     asking.push_linear(Asking { what, call })
@@ -272,6 +279,7 @@ pub fn serve(move config: gateway.config.Config, move secret: str, move store: g
         g.hear(mut sessions, mut asking)
         g.chores(mut asking, sessions)
         for i in 0..sessions.len_linear() { g.wake(mut sessions[i], mut asking) }
+        g.catalogues(mut sessions)
         g.sweep(mut sessions)
         if g.is_over(mut sessions, asking) { break }
     }
@@ -385,7 +393,7 @@ fn Gateway.is_over(mut g: Gateway, mut sessions: Vec<Session>, asking: Vec<Askin
 
 /// Stops the programs this one started, the buyer last.
 fn Gateway.leave(move g: Gateway) needs { gateway.Os, sqlite.Native } {
-    g.official.stop(g.now)
+    g.official.stop(g.now, "shutdown")
     let from = g.now
     while !g.official.is_gone() && g.now - from < 20_000 { std.sys.Clock.sleep(std.time.millis(50)); g.look() }
     g.buyer.stop()
@@ -461,6 +469,18 @@ fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Ask
                 g.credited(mut sessions[i], address)
             }
         }
+        .KeyRead { client, summary } => {
+            for i in 0..sessions.len_linear() {
+                if sessions[i].client.token != client || sessions[i].stage != .KeyRead { continue }
+                let body = if good && call.status == 200u16 {
+                    g.key_body(sessions[i], summary, call.body.view_of()) ?? .None
+                } else { Option<str>.None }
+                if body is .Some(text) { g.answer(mut sessions[i], 200u16, [], std.bytes.of_str(text).view_of()) }
+                else { g.hand_over(mut sessions[i]) }
+                g.settle(mut sessions[i])
+                break
+            }
+        }
     }
     (move call).close(mut g.poll)
 }
@@ -515,7 +535,7 @@ fn Gateway.chores(mut g: Gateway, mut asking: Vec<Asking>, sessions: Vec<Session
     if g.now >= g.spend_at && !is_asked(asking, is_spend) {
         // While Antseed's own gateway runs, it records the payments, and two would get in each other's way.
         let (what, path) = if g.official.state == .Off { (What.Spend, g.feed.path()) } else { (What.Abilities, gateway.feed.ABILITIES) }
-        g.ask(mut asking, what, gateway.call.Question { port, path, headers: [g.pass()], most: 67_108_864, wait: 3_000 })
+        g.ask(mut asking, move what, gateway.call.Question { port, path, headers: [g.pass()], most: 67_108_864, wait: 3_000 })
         g.spend_at = g.now + 2_000
     }
     if g.now >= g.policy_at && !is_asked(asking, is_policy) {
@@ -545,11 +565,11 @@ priv const DAY: u64 = 86_400_000
 
 /// Starts Antseed's own gateway for work that only it does.
 fn Gateway.housekeep(mut g: Gateway) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
-    let wanted = g.store.needs_official()?
+    let tasks = g.store.official_tasks()?
     if g.now >= g.daily_at {
         g.daily_at = g.now + DAY
         // Old requests are deleted when it starts.
-        if g.extras()?.trims { wanted = true }
+        if g.extras()?.trims { tasks.push("retention") }
     }
-    if wanted { let _ = g.official.want(g.config, g.now) }
+    if !tasks.is_empty() { let _ = g.official.want(g.config, g.now, std.text.join(tasks, "+")) }
 }

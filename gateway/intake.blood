@@ -141,7 +141,11 @@ fn Gateway.take_body(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) ne
     s.whole = true
     s.due = NEVER
     s.client.rx = std.bytes.Bytes.new()
-    if s.handed { g.hand_over(mut s) } else { g.prepare(mut s, mut asking)? }
+    if s.handed {
+        if g.read_key(mut s, mut asking) ?? false { return }
+        if g.read_console(mut s) ?? false { return }
+        g.hand_over(mut s)
+    } else { g.prepare(mut s, mut asking)? }
 }
 
 // --- the rules ---
@@ -354,6 +358,10 @@ fn Gateway.begin(mut g: Gateway, mut s: Session, holds: bool) needs { gateway.Os
     }
     s.head = s.buyer_head(g.config.buyer_port, g.secret)
     s.since = 0
+    if s.route.prefix == gateway.shape.MODELS && (s.route.path == "/v1/models" || s.route.path.starts_with("/v1/models?")) && s.body.is_empty() {
+        s.stage = .List
+        return
+    }
     if s.bound { g.connected(mut s) } else { g.connect(mut s) }
 }
 
@@ -400,12 +408,26 @@ fn Session.official_head(s: Session) -> std.bytes.Bytes {
     out
 }
 
+/// Only console requests bypass routing. Other ordinary routes are handed
+/// over when Antseed's own gateway is exporting telemetry.
+priv fn Session.helper_reason(s: Session) -> str {
+    match s.route.prefix {
+        "" => "console",
+        "/v1/key" => "key",
+        "/v1/key/rewards" => "rewards",
+        "/v1/key/savings" => "savings",
+        "/v1/key/topup" => "topup",
+        _ => if s.route.kind == .Official { "video" } else { "otlp" },
+    }
+}
+
 /// Leaves the request to Antseed's own gateway, once that runs.
 fn Gateway.hand_over(mut g: Gateway, mut s: Session) needs { gateway.Os } {
+    s.handed = true
     s.head = s.official_head()
     s.stage = .Official
     s.due = g.now + gateway.child.START_WAIT + 30_000
-    if !g.official.want(g.config, g.now) { g.no_official(mut s) }
+    if !g.official.want(g.config, g.now, s.helper_reason()) { g.no_official(mut s) }
 }
 
 fn Gateway.no_official(mut g: Gateway, mut s: Session) needs { gateway.Os } {
@@ -420,7 +442,10 @@ fn Gateway.wake(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs {
         .Official => match g.official.state {
             .Ready => g.connect(mut s),
             // It was just stopping, or it failed to start.
-            .Off => if g.now >= s.due { g.no_official(mut s) } else if s.since == 0 { s.since = g.now; if !g.official.want(g.config, g.now) { g.no_official(mut s) } } else { g.no_official(mut s) }
+            .Off => if g.now >= s.due { g.no_official(mut s) } else if s.since == 0 {
+                s.since = g.now
+                if !g.official.want(g.config, g.now, s.helper_reason()) { g.no_official(mut s) }
+            } else { g.no_official(mut s) }
             .Starting | .Stopping => if g.now >= s.due { g.no_official(mut s) }
         }
         _ => if g.now >= s.due { g.expired(mut s) }

@@ -17,10 +17,10 @@ priv fn error_body(kind: str, code: str, message: str) -> std.bytes.Bytes {
 }
 
 /// Answers the client without the buyer.
-fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [gateway.http1.Header], body: [u8]) needs { gateway.Os } {
+fn Gateway.answer(mut g: Gateway, mut s: Session, status: u16, extra: [gateway.http1.Header], body: [u8], media: str = "application/json") needs { gateway.Os } {
     s.up.drop(mut g.poll)
     gateway.http1.put_status(mut s.client.tx, status)
-    gateway.http1.put_header(mut s.client.tx, "content-type", "application/json")
+    gateway.http1.put_header(mut s.client.tx, "content-type", media)
     for h in extra { gateway.http1.put_header(mut s.client.tx, h.name, h.value) }
     gateway.http1.put_header(mut s.client.tx, "connection", "close")
     gateway.http1.put_header(mut s.client.tx, "content-length", "${body.len}")
@@ -71,7 +71,8 @@ fn Gateway.settle(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
     }
     if s.stage == .Gone { return }
     s.client.watch(mut g.poll, true, !s.client.tx.is_empty() || s.replaying)
-    if s.up.is_open() {
+    if s.stage == .List { s.up.watch(mut g.poll, false, false) }
+    else if s.up.is_open() {
         let sending = !s.up.tx.is_empty() || s.sent < s.body.len()
         s.up.watch(mut g.poll, !s.up.connecting && !s.replaying && s.client.tx.len() < MAX_WAITING, s.up.connecting || sending)
     }
@@ -112,6 +113,9 @@ fn Session.send_on(mut s: Session) needs { gateway.Os } {
         let (next, at) = s.up.send(s.body, s.sent)
         step = next
         s.sent = at
+        // Once the socket has the whole upload, only the count is still needed
+        // (trouble uses it to decide whether the request can have been charged).
+        if step == .Moved && at > 0 { s.body = std.bytes.Bytes.new() }
     }
     if step == .Failed || step == .Refused || step == .Ended {
         s.up.tx.clear()
@@ -189,7 +193,7 @@ fn Gateway.take_answer(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) 
         if s.stage == .Collect {
             s.kept.push_bytes(data.view_of())
             // Only a short answer can be the one that's changed.
-            if s.rewrite == .Credits && s.kept.len() > MAX_REWRITTEN {
+            if (s.rewrite == .Credits && s.kept.len() > MAX_REWRITTEN) || (s.rewrite == .No && s.kept.len() > MAX_LIST) {
                 s.put_head(s.res.status, .None)
                 s.pass_on(s.kept.view_of())
                 s.kept = std.bytes.Bytes.new()
@@ -270,6 +274,7 @@ fn Gateway.take_answer_head(mut g: Gateway, mut s: Session, move res: gateway.ht
     if status == 200u16 && s.route.prefix == gateway.shape.MODELS && (s.policy.models is .Some(_) || s.zero_cap) { s.rewrite = .Models }
     else if status == 402u16 && kind.starts_with("application/json") { s.rewrite = .Credits }
     if s.rewrite != .No { s.stage = .Collect; return }
+    if s.readers > 1 && s.shareable() { s.stage = .Collect; return }
     if status == 200u16 && !s.print.is_empty() && kind.starts_with("text/event-stream") { s.copy = gateway.keep.Copy.start() }
     s.put_head(status, .None)
 }
@@ -293,6 +298,18 @@ fn Session.put_head(mut s: Session, status: u16, len: Option<u64>) {
 /// The whole answer arrived.
 fn Gateway.completed(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
     s.up.drop(mut g.poll)
+    if s.readers > 1 && s.stage == .Collect && s.shareable() {
+        if s.complete_list() {
+            s.stage = .Publish
+            return
+        }
+        // Preserve a malformed response for the original caller alone.
+        if s.rewrite == .No {
+            s.put_head(s.res.status, .Some(s.kept.len()))
+            s.client.tx.push_bytes(s.kept.view_of())
+            s.kept = std.bytes.Bytes.new()
+        }
+    }
     match s.rewrite {
         .Models if s.stage == .Collect => {
             let (status, changed) = gateway.shape.visible_models(s.kept.view_of(), s.policy, s.zero_cap)
@@ -397,7 +414,7 @@ fn Gateway.left(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nativ
         if s.over { s.stage = .Kept }
         return
     }
-    let waiting = s.stage == .Connect
+    let waiting = s.stage == .Connect || s.stage == .List
     let streamed = s.stage == .Stream && s.route.kind == .Paid && s.res.status == 200u16
         && std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type")).starts_with("text/event-stream")
     if waiting || s.stage == .Answer || (streamed && !s.over) {
@@ -454,7 +471,7 @@ fn Gateway.replay(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Nat
 
 /// The program stops and can't wait any longer.
 fn Gateway.cut(mut g: Gateway, mut s: Session) needs { gateway.Os, sqlite.Native } {
-    if s.stage == .Connect || s.stage == .Answer || (s.away && !s.over) {
+    if s.stage == .List || s.stage == .Connect || s.stage == .Answer || (s.away && !s.over) {
         g.end(mut s, 503u16, .Some(gateway.shape.Problem { code: "gateway_stopping", message: .Some("The gateway stopped before the buyer answered") }))
     } else { g.end(mut s, s.res.status, .None) }
     s.stage = .Gone

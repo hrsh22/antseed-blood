@@ -1,0 +1,17 @@
+namespace gateway.child.tests
+
+test "the console gets two quiet minutes after its last active request" {
+    provide { gateway.Os } {
+        let helper = gateway.child.Official.new()
+        defer (move helper).close()
+        // Exercise the timer without spawning a process or sleeping.
+        helper.state = .Ready
+        let _ = helper.tick(true, 1_000)
+        let _ = helper.tick(true, 151_000)
+        assert helper.state == .Ready
+        let _ = helper.tick(false, 270_999)
+        assert helper.state == .Ready
+        let _ = helper.tick(false, 271_000)
+        assert helper.state == .Stopping
+    }
+}

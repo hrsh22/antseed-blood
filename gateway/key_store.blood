@@ -1,0 +1,73 @@
+/// The hourly usage reads from Antseed's gateway/store.ts. The triggers count
+/// metered and free requests once, even after the raw request log is pruned.
+namespace gateway.store
+
+/// Let Antseed do the historical scan while its backfill is incomplete.
+pub fn Store.usage_ready(mut s: Store) -> bool needs { sqlite.Native } fails { sqlite.Error } {
+    s.db.first("SELECT 1 FROM usage_rollup_state WHERE id = 1 AND requests_cursor >= requests_from AND ledger_cursor >= ledger_from", [])? is .Some(_)
+}
+
+pub struct Summary {
+    pub label: str,
+    pub created: u64,
+    pub topup: bool,
+    pub spent: gateway.limits.Spent,
+    pub requests: u64,
+    pub cost: u64,
+    pub credit: u64,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+/// As in _keyInfo, take the spend and usage snapshot before asking for a balance.
+pub fn Store.summary(mut s: Store, key: Key, now: u64) -> Option<Summary> needs { sqlite.Native } fails { sqlite.Error } {
+    let sql = """
+        SELECT k.label, k.created_at, k.topup_enabled,
+          SUM(CASE WHEN h.model <> '' THEN h.requests ELSE 0 END),
+          COALESCE(SUM(h.spent_usdc), 0), COALESCE(SUM(h.credited_usdc), 0),
+          COALESCE(SUM(h.input_tokens), 0), COALESCE(SUM(h.cached_input_tokens), 0), COALESCE(SUM(h.output_tokens), 0)
+        FROM api_keys k LEFT JOIN usage_hourly h ON h.key_id = k.id AND h.hour_start >= 0
+        WHERE k.id = ? GROUP BY k.id
+        """
+    let .Some(row) = s.db.first(sql, [sqlite.text(key.id)])? else { return .None }
+    // The official formatter also handles signed adjustments. Leave those to it.
+    for i in 1..9 { if row.count(i) is .None { return .None } }
+    .Some(Summary {
+        label: row.text(0) ?? "", created: row.count(1) ?? 0, topup: row.count(2) == .Some(1),
+        spent: s.spent(.Key, key.id, key.caps, now, true)?,
+        requests: row.count(3) ?? 0, cost: row.count(4) ?? 0, credit: row.count(5) ?? 0,
+        input: row.count(6) ?? 0, cached: row.count(7) ?? 0, output: row.count(8) ?? 0,
+    })
+}
+
+pub struct ModelUsage {
+    pub model: str,
+    pub cost: u64,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub requests: u64,
+}
+
+/// Group by the actual model before matching aliases to retail prices. Cap
+/// the number of results materialized in the gateway's single event loop.
+pub fn Store.by_model(mut s: Store, id: str) -> Option<Vec<ModelUsage>> needs { sqlite.Native } fails { sqlite.Error } {
+    let sql = """
+        SELECT COALESCE(NULLIF(h.served_model, ''), h.model),
+          SUM(h.spent_usdc), SUM(h.input_tokens), SUM(h.cached_input_tokens), SUM(h.output_tokens), SUM(h.billed_requests)
+        FROM usage_hourly h WHERE h.key_id = ? AND (h.served_model <> '' OR h.model <> '')
+        GROUP BY h.key_id, 1 LIMIT 4097
+        """
+    let rows = s.db.rows(sql, [sqlite.text(id)])?
+    if rows.len() > 4096 { return .None }
+    let usage: Vec<ModelUsage> = Vec.new()
+    for r in rows {
+        // Like totalRetailUsage, clamp each negative count to zero.
+        usage.push(ModelUsage {
+            model: r.text(0) ?? "", cost: r.count(1) ?? 0, input: r.count(2) ?? 0,
+            cached: r.count(3) ?? 0, output: r.count(4) ?? 0, requests: r.count(5) ?? 0,
+        })
+    }
+    .Some(usage)
+}

@@ -4,6 +4,8 @@
 // is bought. Both run in a home of their own and never touch ~/.antseed.
 //
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
+//   Use "uploads" as the last argument to check memory with a slow buyer.
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, createWriteStream, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -133,7 +135,12 @@ function json(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
+const retail = { data: [
+  { id: 'vendor/gpt-5.6', pricing: { prompt: '0.00001', completion: '0.00003', input_cache_read: '0.000001' } },
+  { id: 'model-a-full', pricing: { prompt: '0.00002', completion: '0.00004' } },
+] };
 class Buyer {
+  keyReads = [];
   requests = [];
   events = [];
   capabilities = ['free-only-routing', 'video-budget'];
@@ -162,6 +169,30 @@ class Buyer {
 
   handle(req, res) {
     const url = new URL(req.url, 'http://buyer');
+    if (url.pathname === '/retail') return json(res, 200, retail);
+    if (url.pathname === '/_antseed/key-wallet' || url.pathname === '/_antseed/key-prices') {
+      if (req.headers['x-antseed-gateway-auth'] !== this.secret() || req.headers.authorization || req.headers.cookie) return res.writeHead(401).end();
+      this.keyReads.push(req.url);
+      if (this.incompatible) return json(res, 200, { version: 1, identity: 'wrong' });
+      if (url.pathname.endsWith('prices')) return json(res, 200, { version: 1, prices: [
+        { model: 'gpt56', input: 10, output: 30, cached: 1 },
+        { model: 'modelafull', input: 20, output: 40, cached: 20 },
+      ] });
+      const identity = url.searchParams.get('identity');
+      const address = '0x' + (identity === 'team' ? '2' : '1').repeat(40);
+      const balance = identity === 'team' ? null : {
+        available: url.searchParams.get('fresh') === '1' ? '5.000000' : '4.000000',
+        reserved: '1.000000', pending: '0.400000', wallet: null, creditLimit: '20.000000', operator: null, stale: true,
+      };
+      return json(res, 200, { version: 1, identity, address, balance });
+    }
+    if (url.pathname === '/_antseed/balances') {
+      if (url.searchParams.get('identity') === 'team') return res.writeHead(503).end();
+      return json(res, 200, { available: url.searchParams.get('fresh') === '1' ? '5' : '4', reserved: '1', creditLimit: '20', walletUsdc: null, stale: true });
+    }
+    if (url.pathname === '/_antseed/channels') {
+      return json(res, 200, { channels: [{ status: 'active', cumulativeSigned: '500000', settledAmount: '100000' }] });
+    }
     if (url.pathname === '/_antseed/attributed-spend') {
       if (!this.spends) { res.writeHead(404).end(); return; }
       if (req.headers['x-antseed-gateway-auth'] !== this.secret()) { res.writeHead(401).end(); return; }
@@ -194,7 +225,7 @@ class Buyer {
       const wanted = req.headers['x-test'];
       if (wanted) {
         res.once('close', () => { if (!res.writableFinished) this.cancelled += 1; });
-        void ANSWERS[wanted](res, this);
+        void ANSWERS[wanted](res, this, body);
         return;
       }
       if (url.pathname === '/v1/models') { json(res, 200, MODELS); return; }
@@ -280,6 +311,25 @@ mkdirSync(join(seed, 'gateway'), { recursive: true });
   store.updateMember(owner.id, { limits: { ...none, daily: 2_000_000 }, routingPolicy: { maxOutputUsdPerMillion: 20 } });
   store.setWorkspaceMember(team.id, owner.id, 'admin');
   add('team', { workspaceId: team.id, ownerMemberId: owner.id });
+  const report = add('report', { label: 'Usage "α"', topupEnabled: true, limits: { ...none, daily: 1_000_000 }, ownerLimits: { ...none, daily: 2_000, total: 100_000 } });
+  const createdAt = Date.now();
+  const account = { keyId: report.id, buyerIdentity: report.buyerIdentity };
+  const sample = { ...account, startedAt: createdAt, method: 'POST', path: '/v1/chat/completions' };
+  for (const [tag, model] of [['paid', 'aliased'], ['free', 'model-a-full'], ['unknown', 'unpriced']]) {
+    store.startRequest({ ...sample, tag, model });
+    if (tag === 'paid') store.recordRequestOutcome(tag, { servedModel: 'gpt-5-6' });
+    store.recordResponseUsage(tag, { inputTokens: 500, cachedInputTokens: 200, outputTokens: 10 });
+    store.finishRequest(tag, { status: 200, buyerRequestId: null });
+  }
+  const entry = { ...account, createdAt, kind: 'spend', requestTag: 'paid', amountUsdc: 1_234, inputTokens: 101, cachedInputTokens: 39, outputTokens: 25 };
+  store.recordLedgerEntry({ ...entry, externalRef: 'part1' });
+  store.recordLedgerEntry({ ...entry, externalRef: 'part2' });
+  store.recordLedgerEntry({ ...entry, externalRef: 'unknown', requestTag: 'unknown' });
+  store.recordLedgerEntry({ ...account, createdAt, kind: 'credit', amountUsdc: 543_210, externalRef: 'credit' });
+  const over = add('above-retail');
+  store.recordLedgerEntry({ keyId: over.id, buyerIdentity: over.buyerIdentity, createdAt, kind: 'spend',
+    model: 'gpt-5.6', amountUsdc: 20_000, inputTokens: 50, cachedInputTokens: 70, externalRef: 'above-retail' });
+  store.saveVideoCommitment({ keyId: report.id, memberId: null, workspaceId: report.workspaceId, job: 'video', amountUsdc: 500, expiresAt: createdAt + 86_400_000, deliveredAt: null });
   store.createPreset({ slug: 'support', name: 'Support', workspaceId: null, model: 'model-a', routingPolicy: { allowedPeerIds: [SELLER] }, systemPrompt: 'Be kind.', params: { temperature: 0.25, max_tokens: 50, user: 'preset-user' } });
   store.close();
   const db = new DatabaseSync(join(seed, 'gateway', 'gateway.db'));
@@ -287,11 +337,67 @@ mkdirSync(join(seed, 'gateway'), { recursive: true });
   db.close();
 }
 
+// Real console credentials issued by Antseed, all inside a disposable copy.
+const reportSeed = join(root, 'reports');
+const reportTo = Date.now() + 1_000;
+const auth = {};
+const teamId = keys.team.key.workspaceId;
+if (!['catalogues', 'uploads'].includes(only)) {
+  const { AuthDb } = await load('apps/cli/dist/gateway/auth/db.js');
+  cpSync(seed, reportSeed, { recursive: true });
+  const store = new GatewayStore(reportSeed);
+  const db = new AuthDb(store.database, () => Date.now() - 120_000);
+  const session = (principal) => ({ cookie: 'other=1; antseed_console=' + db.createSession(principal, { userAgent: null, ip: null }) });
+  const owner = keys.team.key.ownerMemberId;
+  auth.owner = session({ kind: 'member', memberId: owner });
+  auth.idle = session({ kind: 'member', memberId: owner });
+  store.database.prepare('UPDATE auth_sessions SET last_seen_at=1 WHERE id=?')
+    .run(createHash('sha256').update(auth.idle.cookie.split('=').at(-1)).digest('hex'));
+  for (const name of ['open', 'report', 'revoked', 'expired']) auth[name] = session({ kind: 'key', keyId: keys[name].key.id });
+  const member = (label, role, status = 'active') => {
+    const workspaces = role ? [{ workspaceId: teamId, role }] : [];
+    const { invite } = store.createInvite({ label, email: null, orgRole: 'member', workspaces, expiresAt: reportTo + 60_000, createdBy: owner });
+    store.setMemberStatus(invite.memberId, status);
+    auth[label] = session({ kind: 'member', memberId: invite.memberId });
+    return invite.memberId;
+  };
+  const personal = member('personal', 'member');
+  auth.teamAdminId = member('teamAdmin', 'admin');
+  member('empty');
+  member('disabled', 'admin', 'disabled');
+  const token = (createdBy, expiresAt) => ({ authorization: 'Bearer ' + store.createAdminToken({ label: 'usage', scope: 'read', createdBy, expiresAt }).secret });
+  auth.token = token(owner);
+  auth.cli = token(null);
+  auth.unprivileged = token(personal);
+  auth.expiredToken = token(null, 1_000);
+  store.recordRequestOutcome('free', { servedFree: true });
+  store.recordRequestOutcome('paid', { router: { peerId: ROUTER, service: 'route', rank: 2 },
+    sellerPeerId: SELLER, latencyMs: 230, firstTokenMs: 125, tokensPerSecond: 12.5 });
+  const account = { keyId: keys.report.key.id, buyerIdentity: keys.report.key.buyerIdentity };
+  store.recordLedgerEntry({ ...account, kind: 'spend', amountUsdc: 15, requestTag: 'paid', routingFee: true,
+    externalRef: 'routing', createdAt: reportTo - 1_000 });
+  const previous = reportTo - 86_400_000;
+  for (const action of ['create', 'poll']) {
+    store.startRequest({ ...account, startedAt: previous, method: 'POST', tag: action, model: 'clip-1',
+      path: '/api/v1/video/' + (action === 'create' ? 'queue' : 'retrieve'), video: { action, jobId: 'job' } });
+    if (action === 'poll') store.recordRequestOutcome(action, { videoDelivered: true });
+    store.finishRequest(action, { status: 200, buyerRequestId: null });
+  }
+  store.recordLedgerEntry({ ...account, kind: 'spend', amountUsdc: 123, requestTag: 'poll', externalRef: 'video', createdAt: previous });
+  const own = store.createKey({ label: 'Personal', workspaceId: teamId, ownerMemberId: personal, limits: none, expiresAt: null }).key;
+  for (const [key, tag, status] of [[keys.team.key, 'other', 429], [own, 'own', 200]]) {
+    store.startRequest({ keyId: key.id, buyerIdentity: key.buyerIdentity, startedAt: reportTo - 10_000,
+      method: 'POST', path: '/v1/responses', model: 'model-a', endUser: 'user_%', tag });
+    store.finishRequest(tag, { status, buyerRequestId: null });
+  }
+  store.close();
+}
+
 class Side {
   constructor(name, group) { this.name = name; this.group = group; this.dir = join(root, group, name); this.home = join(root, group, `${name}-home`); this.log = join(root, `${group}-${name}.log`); }
 
   async start() {
-    cpSync(seed, this.dir, { recursive: true });
+    cpSync(this.group.startsWith('console') ? reportSeed : seed, this.dir, { recursive: true });
     if (this.group === 'requests') {
       const db = new DatabaseSync(join(this.dir, 'gateway', 'gateway.db'));
       db.prepare("INSERT INTO settings (key, value) VALUES ('observability', ?)").run(JSON.stringify({ logContent: true }));
@@ -312,6 +418,8 @@ class Side {
       ? [process.execPath, [cli, ...shared, 'gateway', 'start', ...options]]
       : [resolve(program), [...shared, ...options, '--antseed', official]];
     const env = { ...process.env, HOME: this.home, ANTSEED_TELEMETRY_DISABLED: '1', ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', NO_UPDATE_NOTIFIER: '1', DO_NOT_TRACK: '1' };
+    env.ANTSEED_COMPARABLE_PRICES_URL = `http://127.0.0.1:${this.buyer.port}/retail`;
+    env.ANTSEED_X402_FACILITATOR_URL = 'network';
     this.child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     children.push(this.child);
     const log = createWriteStream(this.log, { flags: 'a' });
@@ -346,9 +454,159 @@ const chat = (body, extra = {}) => ({ headers: { 'content-type': 'application/js
 const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
 
+// Unlike the parity cases below, the buyer deliberately sees fewer reads here.
+if (!only || only === 'catalogues') {
+  const side = new Side('blood', 'catalogues');
+  await side.start();
+  ANSWERS.catalogue = async (res) => { await sleep(140); json(res, 200, MODELS); };
+  ANSWERS.unavailableList = async (res) => { await sleep(50); json(res, 503, { error: 'try later' }); };
+  ANSWERS.malformedList = async (res) => { await sleep(50); json(res, 200, { error: 'not a catalogue' }); };
+  ANSWERS.hugeList = async (res) => { await sleep(50); json(res, 200, { ...MODELS, padding: 'a'.repeat(2_097_152) }); };
+  ANSWERS.cookieList = async (res) => {
+    await sleep(50);
+    res.setHeader('set-cookie', 'private=1');
+    json(res, 200, MODELS);
+  };
+  const list = (name = 'open', path = '/v1/models', extra = {}) => send(side.port, {
+    key: keys[name].secret, path, method: 'GET', headers: { 'x-test': 'catalogue' }, ...extra,
+  });
+  const calls = () => side.buyer.requests.filter(r => r.url.startsWith('/v1/models')).length;
+  const burst = await Promise.all(Array.from({ length: 20 }, () => list()));
+  assert.equal(calls(), 1);
+  for (const res of burst) {
+    assert.equal(res.status, 200);
+    assert.ok(res.whole);
+    assert.deepEqual(JSON.parse(res.body), MODELS);
+  }
+  const tags = new Set(burst.map(res => res.headers['x-antseed-gateway-tag']));
+  assert.equal(tags.size, 20);
+  assert.deepEqual(new Set(side.rows("SELECT tag FROM gateway_requests WHERE path='/v1/models' AND finished_at IS NOT NULL AND status=200").map(r => r.tag)), tags);
+  await list();
+  assert.equal(calls(), 2, 'no stale result');
+  const mixed = await Promise.all([list(), list('models'), list('models'), list('team'),
+    list('open', '/v1/models?q=1'), list('open', '/v1/models?q=1'),
+    list('open', undefined, { headers: { 'x-test': 'catalogue', accept: 'application/json' } }), list('revoked')]);
+  assert.equal(calls(), 7, 'key, policy, query and header isolation');
+  assert.deepEqual(JSON.parse(mixed[0].body), MODELS);
+  for (const i of [1, 2]) assert.deepEqual(JSON.parse(mixed[i].body).data.map(m => m.id), ['model-b']);
+  assert.equal(mixed[7].status, 401);
+  for (const [test, status] of [['unavailableList', 503], ['cookieList', 200], ['malformedList', 200], ['hugeList', 200]]) {
+    const before = calls();
+    const responses = await Promise.all([1, 2, 3].map(() => list('open', undefined, { headers: { 'x-test': test } })));
+    assert.equal(calls() - before, 3);
+    assert.deepEqual(responses.map(r => r.status), [status, status, status]);
+    assert.ok(responses.every(r => r.whole && r.body === responses[0].body));
+  }
+  const zero = await Promise.all([list('zero'), list('zero')]);
+  for (const res of zero) assert.deepEqual(JSON.parse(res.body).data.map(m => m.id), ['model-a', 'model-b']);
+  const [gone, alive] = await Promise.all([list('open', undefined, { leaveAfter: 40 }), list()]);
+  assert.ok(gone.left && alive.whole);
+  assert.deepEqual(JSON.parse(alive.body), MODELS);
+  assert.doesNotMatch(readFileSync(side.log, 'utf8'), /helper started/);
+  side.child.kill('SIGTERM');
+  await until(() => side.exited !== undefined, 40_000, 'catalogue gateway to stop');
+  await side.buyer.stop();
+  console.log('catalogues: 20 concurrent reads, 1 lookup, 20 tags and logs. Isolation, freshness, errors and cancellation passed.');
+  if (only) process.exit(0);
+}
+
+// Let uploads finish in pairs before starting the next two. All replies wait,
+// so keeping the prompts until the first response header costs at least 20 MiB.
+if (only === 'uploads') {
+  const side = new Side('blood', 'uploads');
+  await side.start();
+  const pending = [];
+  ANSWERS.hold = (res, _, body) => pending.push({ res, hash: createHash('sha256').update(body).digest('hex') });
+  const replies = [];
+  const before = await side.memory();
+  for (let i = 0; i < 20; i++) {
+    const request = chat({ ...ask, extra: 'y'.repeat(1_048_576) + i }, { 'x-test': 'hold' });
+    const hash = createHash('sha256').update(request.body).digest('hex');
+    replies.push({ hash, reply: send(side.port, { ...request, key: keys.open.secret, chunked: i % 2 === 1 }) });
+    if (i % 2 === 1) await until(() => pending.length === i + 1, 5_000, 'two complete uploads');
+  }
+  const waiting = await side.memory();
+  for (const { res, hash } of pending) json(res, 200, { hash });
+  for (const { reply, hash } of replies) {
+    const answer = await reply;
+    assert.equal(answer.status, 200);
+    assert.equal(JSON.parse(answer.body).hash, hash);
+  }
+  side.child.kill('SIGTERM');
+  await until(() => side.exited !== undefined, 40_000, 'the gateway to stop');
+  await side.buyer.stop();
+  console.log(`20 uploads verified, RSS before ${before.toFixed(1)} MiB, waiting ${waiting.toFixed(1)} MiB`);
+  assert.ok(before > 0 && waiting > 0 && waiting - before < 20, 'the gateway should release completed uploads');
+  process.exit(0);
+}
+
 /** Groups that don't depend on each other. Each runs on its own pair of gateways, all at once. */
 const numbered = { get key() { return keys.open.secret; }, ...chat({ ...ask, stream: true }, { 'x-test': 'numbered' }) };
-const groups = { requests: {
+const consoleRead = (path, headers = auth.owner) => one({ method: 'GET', path: '/console/api/' + path, headers });
+const stats = 'usage?to=' + reportTo;
+const groups = { consoleReads: {
+  'console default 30 days': async side => {
+    const result = await consoleRead('usage?groupBy=day')(side);
+    const { from, to, ...rest } = JSON.parse(result.body);
+    assert.equal(to - from, 30 * 86_400_000);
+    assert.ok(Math.abs(Date.now() - to) < 60_000);
+    return { ...result, body: rest };
+  },
+  'console history': consoleRead('requests'),
+  'console cursor with tied timestamps': async side => {
+    const page = await consoleRead('requests?limit=1')(side);
+    const { nextBefore } = JSON.parse(page.body);
+    assert.ok(nextBefore);
+    return { page, ...await consoleRead('requests?limit=2&before=' + nextBefore)(side) };
+  },
+  'console history bare cursor': consoleRead('requests?before=' + (reportTo - 5_000)),
+  'console history search alias': consoleRead('requests?q=GPT-5&status=success'),
+  'console router, routing fees and speed': consoleRead('requests?router=' + ROUTER),
+  'console video charges': consoleRead('requests?model=clip-1'),
+  'console literal wildcards': consoleRead('requests?q=%25&status=error'),
+  'console numeric status': consoleRead('requests?status=429&workspace=' + teamId, auth.teamAdmin),
+  'console totals': consoleRead(stats),
+  'console key labels and split': consoleRead(stats + '&groupBy=key&splitBy=model', auth.token),
+  'console workspace and members': consoleRead(stats + '&groupBy=workspace,member', auth.cli),
+  'console hours and users': consoleRead(stats + '&groupBy=hour,user'),
+  'console daily and peer': consoleRead(stats + '&groupBy=day,peer'),
+  'console router filter': consoleRead(stats + '&router=' + ROUTER + '&groupBy=router'),
+  'console partial hour starts inside activity': consoleRead(stats + '&from=' + (reportTo - 5_000) + '&groupBy=model'),
+  'console partial hour ends inside activity': consoleRead('usage?from=0&to=' + (reportTo - 5_000) + '&groupBy=model'),
+  'console single key': consoleRead('requests', auth.report),
+  'console single key denies another key': consoleRead(stats + '&key=' + keys.report.key.id, auth.open),
+  'console single key workspace outside scope': consoleRead('requests?workspace=' + teamId, auth.report),
+  'console member own only': consoleRead('requests', auth.personal),
+  'console member cannot expand scope': consoleRead(stats + '&key=' + keys.team.key.id, auth.personal),
+  'console workspace admin': consoleRead('requests', auth.teamAdmin),
+  'console workspace scoped totals': consoleRead(stats + '&workspace=' + teamId + '&groupBy=key', auth.teamAdmin),
+  'console member with no keys': consoleRead('requests', auth.empty),
+  'console role change with the same cookie': async side => {
+    const requests = consoleRead('requests', auth.teamAdmin);
+    const initial = await requests(side);
+    assert.equal(JSON.parse(initial.body).requests.length, 2);
+    const db = new DatabaseSync(join(side.dir, 'gateway', 'gateway.db'));
+    try {
+      db.prepare("UPDATE workspace_members SET role='member' WHERE workspace_id=? AND member_id=?").run(teamId, auth.teamAdminId);
+    } finally { db.close(); }
+    const changed = await requests(side);
+    assert.deepEqual(JSON.parse(changed.body).requests, []);
+    return changed;
+  },
+}, consoleFallback: {
+  'unauthenticated': consoleRead('requests', {}),
+  'expired key cookie': consoleRead(stats, auth.expired),
+  'revoked key cookie': consoleRead('requests', auth.revoked),
+  'disabled member cookie': consoleRead('requests', auth.disabled),
+  'idle session': consoleRead('requests', auth.idle),
+  'bad bearer overrides good cookie': consoleRead('requests', { ...auth.owner, authorization: 'Bearer invalid' }),
+  'inactive token creator role': consoleRead('requests', auth.unprivileged),
+  'expired management token': consoleRead(stats, auth.expiredToken),
+  'forbidden workspace': consoleRead('requests?workspace=ws_default', auth.personal),
+  'bad cursor': consoleRead('requests?before=xxx'),
+  'bad grouping': consoleRead(stats + '&groupBy=day&splitBy=day'),
+  'bad status': consoleRead('requests?status=okish'),
+}, requests: {
   'health': one({ method: 'GET', path: '/healthz' }),
   'unknown route': one({ method: 'GET', path: '/v1/nope', key: keys.open.secret }),
   'only the head': one({ method: 'HEAD', path: '/v1/models', key: keys.open.secret }),
@@ -475,6 +733,28 @@ const groups = { requests: {
     side.buyer.spends = true;
     await sleep(2_500);
     return answer;
+  },
+}, keyReads: {
+  'key usage, credit, owner caps, uncapped periods and video holds': one({ method: 'GET', path: '/v1/key', key: keys.report.secret }),
+  'key fresh, without passing through arbitrary parameters': one({ method: 'GET', path: '/KEY?identity=team&%66resh=%31&fresh=0', key: keys.report.secret, headers: { cookie: 'private', 'x-antseed-spending-auth': 'x' } }),
+  'key on another wallet with no balance': one({ method: 'GET', path: '/v1/v1/key', key: keys.team.secret }),
+  'key savings, split spend, served model, cached and free tokens': one({ method: 'GET', path: '/v1/key/savings', key: keys.report.secret }),
+  'key savings with no matching usage': one({ method: 'GET', path: '/key/savings', key: keys.team.secret }),
+  'key savings clamp cached input and floor savings at zero': one({ method: 'GET', path: '/v1/key/savings', key: keys['above-retail'].secret }),
+  'revoked key savings': one({ method: 'GET', path: '/v1/key/savings', key: keys.revoked.secret }),
+  'expired key status': one({ method: 'GET', path: '/v1/key', key: keys.expired.secret }),
+  'key status while a request is in flight': async (side) => {
+    const underway = send(side.port, { key: keys.capped.secret, ...chat(ask, { 'x-test': 'slow' }) });
+    await until(() => side.buyer.requests.some(r => r.headers['x-test'] === 'slow'), 5_000, 'pending request');
+    const status = await send(side.port, { method: 'GET', path: '/v1/key', key: keys.capped.secret });
+    await underway;
+    return status;
+  },
+  'incomplete buyer replies use the official helper': async (side) => {
+    side.buyer.incompatible = true;
+    const answers = await Promise.all(['/v1/key', '/v1/key/savings'].map(path => send(side.port, { method: 'GET', path, key: keys.report.secret })));
+    side.buyer.incompatible = false;
+    return answers;
   },
 }, connections: {
   'buyer that starts again': async (side) => {
@@ -615,11 +895,36 @@ async function runGroup(group, cases, names) {
       differ(name, 'what the buyer got', sides.map((side, i) => tidy(side.buyer.requests.slice(seen[i]).filter((r) => !r.url.startsWith('/_antseed/')), side))),
       differ(name, 'the log', sides.map((side, i) => tidy(side.rows(LOG).slice(logged[i]), side))),
     ].some(Boolean);
+    if (group.startsWith('console')) {
+      for (const answer of answers) {
+        const expected = group === 'consoleReads' ? 200 : name === 'forbidden workspace' ? 403 : name.startsWith('bad ') && !name.includes('bearer') ? 400 : 401;
+        assert.equal(answer.status, expected, name + ' ' + (answer.thrown ?? ''));
+      }
+      if (group === 'consoleReads') assert.doesNotMatch(readFileSync(sides[1].log, 'utf8'), /helper started/, name);
+    }
+    if (group === 'keyReads') {
+      const [official, blood] = sides;
+      assert.ok(!answers[0].thrown && !answers[1].thrown, name);
+      assert.equal(official.buyer.keyReads.length, 0);
+      if (name.startsWith('incomplete')) {
+        assert.match(readFileSync(blood.log, 'utf8'), /helper started/);
+      } else {
+        assert.doesNotMatch(readFileSync(blood.log, 'utf8'), /helper started/);
+      }
+      if (name.startsWith('key fresh')) assert.equal(blood.buyer.keyReads.at(-1), '/_antseed/key-wallet?identity=default&fresh=1');
+    }
     if (wrong) failed += 1;
     const took = Date.now() - began;
     lines.push(`${wrong ? 'FAIL' : 'ok  '} ${name}${onPurpose[name] ? ' (differs on purpose)' : ''}${took > 2_000 ? ` (${(took / 1000).toFixed(1)} s)` : ''}`);
   }
   if (!only && differ(group, 'the ledger', sides.map((side) => tidy(side.rows(LEDGER), side)))) failed += 1;
+  if (group === 'consoleReads' && (!only || only === group)) {
+    const blood = sides[1];
+    assert.doesNotMatch(readFileSync(blood.log, 'utf8'), /helper started/);
+    assert.equal(blood.rows('SELECT COUNT(*) AS n FROM admin_tokens WHERE last_used_at IS NOT NULL')[0].n, 2);
+    assert.ok(blood.rows('SELECT MAX(last_seen_at) AS latest FROM auth_sessions')[0].latest > reportTo - 60_000);
+    assert.ok(blood.buyer.requests.every(r => !r.url.startsWith('/console') && !r.headers.cookie));
+  }
   lines.push(`memory: official ${(await sides[0].memory()).toFixed(1)} MiB, blood ${(await sides[1].memory()).toFixed(1)} MiB`);
   for (const side of sides) side.child.kill('SIGTERM');
   await until(() => sides.every((side) => side.exited !== undefined), 40_000, 'both to stop').catch((error) => { lines.push(error.message); failed += 1; });

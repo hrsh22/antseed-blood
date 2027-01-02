@@ -1,0 +1,103 @@
+/// The buyer builds a model list from live peer state. Only overlap is shared:
+/// after delivery even the very next caller gets a new lookup. Each reader
+/// has passed its own auth and policy checks and already has its own log tag.
+namespace gateway.server
+
+/// Keep the copies queued for slow clients bounded. A lone read streams as usual.
+priv const MAX_LIST: u64 = 2_097_152
+priv const MAX_READERS: u64 = 24
+
+priv fn Session.matches_list(s: Session, other: Session) -> bool {
+    other.readers > 0 && other.readers < MAX_READERS && (other.stage == .Connect || other.stage == .Answer)
+        && s.who.key.id == other.who.key.id && s.who.key.identity == other.who.key.identity
+        && s.route.path == other.route.path && s.req.headers == other.req.headers && s.first_most == other.first_most
+        && s.zero_cap == other.zero_cap && s.bound == other.bound && s.policy == other.policy && s.orders == other.orders
+}
+
+fn Session.shareable(s: Session) -> bool {
+    let media = std.text.ascii_lower_str(gateway.http1.value(s.res.headers, "content-type"))
+    if s.res.status != 200u16 || gateway.models.trim(media[0..media.find(";") ?? media.len]) != "application/json" { return false }
+    if s.res.framing is .Sized { len } && len > MAX_LIST { return false }
+    for h in s.res.headers {
+        if h.name == "set-cookie" || h.name == "content-encoding" || h.name == "www-authenticate" { return false }
+    }
+    true
+}
+
+fn Session.complete_list(s: Session) -> bool {
+    if s.kept.len() > MAX_LIST || s.intake.trailer("x-antseed-stream-error") is .Some(_) { return false }
+    let data = s.kept.view_of()
+    let .Some(root) = gateway.json.fields(data) else { return false }
+    let .Some(models) = root.get(data, "data") else { return false }
+    gateway.json.is_array(models)
+}
+
+/// Called before finished sessions disappear. A disconnected leader or an
+/// unshareable reply releases waiters to make their own requests.
+fn Gateway.catalogues(mut g: Gateway, mut sessions: Vec<Session>) needs { gateway.Os, sqlite.Native } {
+    let pending = false
+    for i in 0..sessions.len_linear() {
+        if sessions[i].stage == .Publish { g.publish(mut sessions, i) }
+        if sessions[i].stage == .List { pending = true }
+    }
+    if !pending { return }
+    // Existing waiters check their leader once per turn, even with many
+    // unrelated chat streams open. Only new arrivals need to compare headers.
+    let active: Map<u64, bool> = Map.new()
+    let candidates: Vec<u64> = Vec.new()
+    for i in 0..sessions.len_linear() {
+        if sessions[i].readers == 0 { continue }
+        let stage = sessions[i].stage
+        if stage == .Connect || stage == .Answer {
+            candidates.push(i)
+        } else if stage != .Collect || !sessions[i].shareable() || sessions[i].kept.len() > MAX_LIST { continue }
+        active.insert(sessions[i].client.token, true)
+    }
+    for i in 0..sessions.len_linear() {
+        if sessions[i].stage != .List { continue }
+        let token = sessions[i].listing
+        if token != 0 && active.contains(token) { continue }
+        if token == 0 {
+            for j in candidates {
+                if !sessions[i].matches_list(sessions[j]) { continue }
+                sessions[i].listing = sessions[j].client.token
+                sessions[j].readers = sessions[j].readers + 1
+                break
+            }
+            if sessions[i].listing != 0 { continue }
+        }
+        sessions[i].listing = 0
+        sessions[i].readers = 1
+        if sessions[i].bound { g.connected(mut sessions[i]); g.settle(mut sessions[i]) }
+        else { g.connect(mut sessions[i]) }
+        if token == 0 { candidates.push(i) }
+    }
+}
+
+/// Filter once for the matched policy. The buyer request id identifies the
+/// single lookup, while put_head gives each client its own gateway tag.
+priv fn Gateway.publish(mut g: Gateway, mut sessions: Vec<Session>, leader: u64) needs { gateway.Os, sqlite.Native } {
+    let token = sessions[leader].client.token
+    let res = sessions[leader].res.clone()
+    let body = std.mem.replace(mut sessions[leader].kept, std.bytes.Bytes.new())
+    let status = res.status
+    if sessions[leader].rewrite == .Models {
+        let (code, changed) = gateway.shape.visible_models(body.view_of(), sessions[leader].policy, sessions[leader].zero_cap)
+        status = code
+        if changed is .Some(content) { body = content.clone() }
+    }
+    for i in 0..sessions.len_linear() {
+        if i != leader {
+            if sessions[i].stage != .List || sessions[i].listing != token { continue }
+            sessions[i].res = res.clone()
+            sessions[i].buyer_request = gateway.http1.find(res.headers, "x-antseed-request-id")
+            sessions[i].outcome = outcome_of(res, gateway.shape.MODELS)
+            sessions[i].first = sessions[leader].first.clone()
+        }
+        sessions[i].put_head(status, .Some(body.len()))
+        sessions[i].client.tx.push_bytes(body.view_of())
+        g.end(mut sessions[i], status, .None)
+        g.flush(mut sessions[i])
+        g.settle(mut sessions[i])
+    }
+}

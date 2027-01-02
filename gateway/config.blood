@@ -18,6 +18,8 @@ pub struct Config {
     pub public_url: str,
     /// Options that only Antseed's own gateway understands.
     pub passed: Vec<str>,
+    /// None if the CLI might get its facilitator setting from a dotenv file.
+    pub topups: Option<bool> = .None,
     /// What a running request may cost at most, held back until it's paid for. In millionths of a dollar.
     pub hold: u64 = 300_000,
 }
@@ -111,6 +113,7 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
     if std.sys.Env.var_non_empty("ANTSEED_PROGRAM") is .Some(program) { c.antseed = program }
     let data_dir = std.sys.Env.var("ANTSEED_DATA_DIR") ?? ""
     let file = std.sys.Env.var("ANTSEED_CONFIG") ?? ""
+    let facilitator = std.sys.Env.var("ANTSEED_X402_FACILITATOR_URL")
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
@@ -143,6 +146,7 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
             "--config" | "-c" => { file = value }
             "--antseed" => { c.antseed = value }
             "--x402-facilitator" | "--topup-min-usd" | "--topup-max-usd" => {
+                if name == "--x402-facilitator" { facilitator = .Some(value.clone()) }
                 c.passed.push(name)
                 c.passed.push(value)
             }
@@ -160,6 +164,13 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
     let (buyer_port, hold) = found ?? (8377u16, 300_000)
     if c.buyer_port == 0u16 { c.buyer_port = buyer_port }
     c.hold = hold
+    // Antseed's loadEnvFromFiles runs in the CLI, after this process starts.
+    // Leave those files (which can contain credentials) to the CLI.
+    if facilitator is .Some(value) {
+        c.topups = .Some(std.text.ascii_lower_str(gateway.models.trim(value)) != "off")
+    } else if std.sys.Env.var_non_empty("ANTSEED_ENV_FILE") is .None && !(std.sys.Fs.exists(".env.local") ?? true) && !(std.sys.Fs.exists(".env") ?? true) {
+        c.topups = .Some(true)
+    }
     if c.public_url.is_empty() { c.public_url = "http://localhost:${c.port}" }
     c
 }

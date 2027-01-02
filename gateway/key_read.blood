@@ -1,0 +1,198 @@
+/// Read-only key pages from apps/cli/src/gateway/server.ts. Only Antseed reads
+/// wallets, channel state and retail sources. Never send it a client's query,
+/// credentials or usage history when asking for those inputs.
+namespace gateway.server
+
+fn Gateway.read_key(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if s.route.prefix != "/v1/key" && s.route.prefix != "/v1/key/savings" { return false }
+    if g.extras()?.exports || !g.store.usage_ready()? { return false }
+    let path = ""
+    let summary: Option<gateway.store.Summary> = .None
+    if s.route.prefix == "/v1/key" {
+        let .Some(data) = g.store.summary(s.who.key, g.wall)? else { return false }
+        if data.topup && g.config.topups is .None { return false }
+        summary = .Some(data)
+        std.url.push_with_query(mut path, "/_antseed/key-wallet", "identity", s.who.key.identity)
+        // Same first query and first value as URLSearchParams(path.split('?')[1]).
+        let query = s.route.path.split("?").get_cloned(1) ?? ""
+        let fresh = std.url.query_param(query, "fresh") catch { std.NotFound => "0", std.Malformed => return false }
+        if fresh == "1" { path.push("&fresh=1") }
+    } else {
+        path = "/_antseed/key-prices"
+    }
+    s.handed = false
+    s.stage = .KeyRead
+    g.ask(mut asking, .KeyRead { client: s.client.token, summary }, gateway.call.Question {
+        port: g.config.buyer_port, path, headers: [g.pass()], most: 1_048_576, wait: 12_000,
+    })
+    true
+}
+
+/// None means the full helper must answer. An explicit null from a compatible
+/// buyer is different: it is a valid answer when a balance or prices are unknown.
+fn Gateway.key_body(mut g: Gateway, s: Session, summary: Option<gateway.store.Summary>, src: [u8]) -> Option<str> needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if summary is .Some(data) {
+        let .Some(wallet) = wallet_read(src, s.who.key.identity) else { return .None }
+        let requests = g.holds.held(.Key, s.who.key.id)
+        let video = g.store.videos(.Key, s.who.key.id, g.wall)?.all
+        return .Some(key_info(s.who.key, data, wallet, g.config.topups ?? false, requests, video))
+    }
+    let prices = std.json.decode_bytes<PriceRead>(src) ?? return .None
+    if prices.version != 1 { return .None }
+    let _ = std.json.Cursor.new(src).field("prices") ?? return .None
+    let .Some(rows) = prices.prices else { return .Some(r#"{"data":null}"#) }
+    let .Some(usage) = g.store.by_model(s.who.key.id)? else { return .None }
+    savings(usage, rows)
+}
+
+@derive(std.Json)
+priv struct WalletRead {
+    version: u64,
+    identity: str,
+    address: Option<str>,
+    balance: Option<WalletBalance>,
+}
+
+@derive(std.Json)
+priv struct WalletBalance {
+    available: str,
+    reserved: str,
+    pending: str,
+    wallet: Option<str>,
+    creditLimit: Option<str>,
+    operator: Option<str>,
+    stale: bool,
+}
+
+priv fn wallet_read(src: [u8], identity: str) -> Option<WalletRead> {
+    let wallet = std.json.decode_bytes<WalletRead>(src) ?? return .None
+    if wallet.version != 1 || wallet.identity != identity { return .None }
+    // Option fields may be explicitly null but must be present in this version.
+    let root = std.json.Cursor.new(src)
+    let _ = root.field("address") ?? return .None
+    let balance = root.field("balance") ?? return .None
+    if wallet.balance is .Some(_) {
+        for name in ["wallet", "creditLimit", "operator"] { let _ = balance.field(name) ?? return .None }
+    }
+    .Some(wallet)
+}
+
+@derive(std.Json)
+priv struct Balance {
+    available_usd: str,
+    reserved_usd: str,
+    pending_usd: str,
+    wallet_usd: Option<str>,
+    credit_limit_usd: Option<str>,
+    operator: Option<str>,
+    stale: bool,
+}
+
+@derive(std.Json)
+priv struct KeyInfo {
+    id: str,
+    label: str,
+    created_at: str,
+    expires_at: Option<str>,
+    topup_enabled: bool,
+    buyer_address: Option<str>,
+    balance: Option<Balance>,
+    usage: KeyUsage,
+    limits: Map<str, PeriodLimit>,
+    held: KeyHeld,
+}
+
+@derive(std.Json)
+priv struct KeyUsage {
+    requests: u64,
+    spent_usd: str,
+    topped_up_usd: str,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct PeriodLimit { limit_usd: Option<str>, spent_usd: str, remaining_usd: Option<str> }
+
+@derive(std.Json)
+priv struct KeyHeld { held_usd: str, requests_usd: str, video_usd: str }
+
+priv fn key_info(key: gateway.store.Key, data: gateway.store.Summary, wallet: WalletRead, topups: bool, requests: u64, video: u64) -> str {
+    let limits: Map<str, PeriodLimit> = Map.new()
+    for period in gateway.limits.PERIODS {
+        let cost = data.spent.of(period)
+        let row = PeriodLimit { limit_usd: .None, spent_usd: gateway.limits.exact(cost), remaining_usd: .None }
+        if key.caps.of(period) is .Some(limit) {
+            row.limit_usd = .Some(gateway.limits.exact(limit))
+            row.remaining_usd = .Some(gateway.limits.exact(limit - std.num.min(limit, cost)))
+        }
+        limits.insert(period.name(), row)
+    }
+    let balance: Option<Balance> = .None
+    if wallet.balance is .Some(b) {
+        balance = .Some(Balance {
+            available_usd: b.available.clone(), reserved_usd: b.reserved.clone(), pending_usd: b.pending.clone(),
+            wallet_usd: b.wallet.clone(), credit_limit_usd: b.creditLimit.clone(), operator: b.operator.clone(), stale: b.stale,
+        })
+    }
+    let info = KeyInfo {
+        id: key.id.clone(), label: data.label.clone(), created_at: gateway.limits.iso(data.created),
+        expires_at: if key.expires_at is .Some(at) { .Some(gateway.limits.iso(at)) } else { .None },
+        topup_enabled: data.topup && topups, buyer_address: wallet.address.clone(), balance,
+        usage: KeyUsage {
+            requests: data.requests, spent_usd: gateway.limits.exact(data.cost), topped_up_usd: gateway.limits.exact(data.credit),
+            input_tokens: data.input, cached_input_tokens: data.cached, output_tokens: data.output,
+        },
+        limits, held: KeyHeld {
+            held_usd: gateway.limits.exact(requests + video), requests_usd: gateway.limits.exact(requests), video_usd: gateway.limits.exact(video),
+        },
+    }
+    "{\"data\":${std.json.encode(info)}}"
+}
+
+// gateway/key-savings.ts and packages/node/src/retail-prices.ts.
+@derive(std.Json)
+priv struct PriceRead { version: u64, prices: Option<Vec<Price>> }
+
+@derive(std.Json)
+priv struct Price { model: str, input: f64, output: f64, cached: f64 }
+
+@derive(std.Json)
+priv struct Savings { retail_usd: std.json.Value, paid_usd: std.json.Value, saved_usd: std.json.Value, matched_requests: u64 }
+
+/// JSON.stringify writes whole dollar amounts without a trailing .0.
+priv fn round_usd(usd: f64) -> std.json.Value {
+    let n = std.f64.round(usd * 10_000.0) / 10_000.0
+    if n >= 0.0 && n < 1.0e15 && std.f64.floor(n) == n { std.json.Value.from_u64(n.to_u64()) } else { std.json.Value.from_f64(n) }
+}
+
+priv fn savings(usage: [gateway.store.ModelUsage], prices: [Price]) -> Option<str> needs { std.sys.Random } {
+    let index = std.SecureMap.new<str, u64>() ?? return .None
+    for i in 0..prices.len {
+        let price = prices[i]
+        if price.input < 0.0 || price.output < 0.0 || price.cached < 0.0 || index.contains(price.model) { return .None }
+        index.insert(price.model.clone(), i)
+    }
+    let retail = 0.0
+    let paid = 0.0
+    let requests: u64 = 0
+    for row in usage {
+        let i = index.get(gateway.models.canonical_key(row.model)) ?? continue
+        let price = prices[i]
+        let cached = std.num.min(row.cached, row.input)
+        let cost = ((row.input - cached).to_f64() * price.input + cached.to_f64() * price.cached + row.output.to_f64() * price.output) / 1_000_000.0
+        if cost <= 0.0 || !std.f64.is_finite(cost) { continue }
+        if row.requests > std.u64.MAX - requests { return .None }
+        retail = retail + cost
+        paid = paid + row.cost.to_f64() / 1_000_000.0
+        requests = requests + row.requests
+    }
+    if retail == 0.0 { return .Some(r#"{"data":null}"#) }
+    if !std.f64.is_finite(retail * 10_000.0) { return .None }
+    let totals = Savings {
+        retail_usd: round_usd(retail), paid_usd: round_usd(paid),
+        saved_usd: round_usd(if retail > paid { retail - paid } else { 0.0 }), matched_requests: requests,
+    }
+    .Some("{\"data\":${std.json.encode(totals)}}")
+}

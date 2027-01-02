@@ -12,7 +12,7 @@ pub enum Kind {
     Paid,
     /// The buyer answers it itself, for free.
     Free,
-    /// Antseed's own gateway answers it: key pages, top-ups and video jobs.
+    /// Antseed's own gateway answers it unless we can serve a read-only key page.
     Official,
 }
 

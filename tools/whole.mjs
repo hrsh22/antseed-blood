@@ -5,6 +5,10 @@
 // at all.
 //
 //   node tools/whole.mjs <antseed checkout, built> [build/gateway]
+//   Set EXPECT_KEY_READS=1 with the local buyer extension to require both
+//   key reads to work without the full gateway.
+//   COMPARE_REPORT_HELPER=1 repeats the console polls through the helper.
+import { isDeepStrictEqual } from 'node:util';
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -76,27 +80,35 @@ chmodSync(antseed, 0o755);
 const { GatewayStore } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/gateway/store.js')).href);
 const store = new GatewayStore(data);
 const noCaps = { daily: null, weekly: null, monthly: null, total: null };
-const open = store.createKey({ label: 'open', limits: noCaps, expiresAt: null }).secret;
+const { secret: open, key: openKey } = store.createKey({ label: 'open', limits: noCaps, expiresAt: null });
 const capped = store.createKey({ label: 'capped', limits: { ...noCaps, daily: 90_000_000 }, expiresAt: null }).secret;
+const { AuthDb } = await import(pathToFileURL(join(upstream, 'apps/cli/dist/gateway/auth/db.js')).href);
+const cookie = 'antseed_console=' + new AuthDb(store.database, Date.now).createSession(
+  { kind: 'key', keyId: openKey.id }, { userAgent: null, ip: null });
 store.close();
 
 // --- this gateway ---
 
+const retail = http.createServer((_req, res) => {
+  res.end(JSON.stringify({ data: [{ id: model, pricing: { prompt: '0.00001', completion: '0.00002' } }] }));
+});
+await new Promise(done => retail.listen(0, '127.0.0.1', done));
 const port = await freePort();
 const log = openSync(logFile, 'a');
 const gateway = spawn(resolve(program), ['--data-dir', data, '--config', config, '--antseed', antseed, '--port', String(port), '--buyer-port', String(await freePort())], {
-  env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1' },
+  env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
+    ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
   stdio: ['ignore', log, log],
 });
 children.push(gateway);
 let ended = null;
 gateway.on('exit', (code, signal) => { ended = code ?? signal; });
 
-function ask({ path = '/v1/chat/completions', method = 'POST', key = open, body, leaveAfter }) {
+function ask({ path = '/v1/chat/completions', method = 'POST', key = open, body, leaveAfter, headers }) {
   return new Promise((done) => {
     const text = body === undefined ? undefined : JSON.stringify(body);
     const sized = text === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) };
-    const req = http.request({ host: '127.0.0.1', port, path, method, agent: false, headers: { authorization: `Bearer ${key}`, 'x-antseed-pin-peer': peerId, ...sized } }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method, agent: false, headers: headers ?? { authorization: `Bearer ${key}`, 'x-antseed-pin-peer': peerId, ...sized } }, (res) => {
       let answer = '';
       res.on('data', (chunk) => {
         answer += chunk;
@@ -140,8 +152,43 @@ a = await ask({ key: capped, body: chat('with a cap') });
 check('a key with a spending cap', a.status === 200, a);
 a = await ask({ method: 'GET', path: '/v1/models' });
 check('the list of models', a.status === 200, a);
-a = await ask({ method: 'GET', path: '/v1/key' });
-check("the key's page, from Antseed's own gateway", a.status === 200, a);
+a = await ask({ method: 'GET', path: '/v1/key?fresh=1' });
+const info = a.status === 200 && JSON.parse(a.answer).data;
+check('key status includes usage from this key only', info?.label === 'open' && info.usage.requests === 2 && info.buyer_address, a);
+a = await ask({ method: 'GET', path: '/v1/key/savings' });
+const savings = a.status === 200 && JSON.parse(a.answer).data;
+check('key savings at the local retail price', savings?.matched_requests === 2 && savings.saved_usd > 0 && savings.paid_usd === 0, a);
+const repeated = await Promise.all(Array.from({ length: 20 }, (_, i) => ask({ method: 'GET', path: i % 2 ? '/v1/key' : '/v1/key/savings' })));
+check('concurrent key reads agree', repeated.every((r, i) => {
+  if (r.status !== 200) return false;
+  const data = JSON.parse(r.answer).data;
+  return i % 2 ? data?.usage.requests === 2 : data?.matched_requests === 2;
+}), repeated.find(r => r.status !== 200));
+if (process.env.EXPECT_KEY_READS === '1') check('key reads leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
+console.log(`     memory after key reads: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+const lists = await Promise.all(Array.from({ length: 20 }, () => ask({ method: 'GET', path: '/v1/models' })));
+check('concurrent model lists from the buyer', lists.every(r => r.status === 200 && Array.isArray(JSON.parse(r.answer).data)), lists[0]);
+const reportEnd = Date.now() + 1;
+const pollReports = to => Promise.all(Array.from({ length: 20 }, (_, i) => ask({
+  method: 'GET', path: (i % 2 ? '/console/api/requests?limit=50' : '/console/api/usage?groupBy=key') + '&to=' + to, headers: { cookie },
+})));
+const reports = await pollReports(reportEnd);
+check('console polls agree on this key and exclude the capped key', reports.every((r, i) => {
+  if (r.status !== 200) return false;
+  const data = JSON.parse(r.answer);
+  if (i % 2) return data.requests.length >= 23 && data.requests.every(row => row.keyId === openKey.id);
+  return data.groups.length === 1 && data.groups[0].group === openKey.id && data.totals.requests >= 23;
+}), reports.find(r => r.status !== 200) ?? reports[0]);
+if (process.env.EXPECT_KEY_READS === '1') check('lists and reports leave the helper asleep', !readFileSync(logFile, 'utf8').includes('helper started'), running());
+console.log(`     memory after model lists and console polls: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+if (process.env.COMPARE_REPORT_HELPER === '1') {
+  // Both timestamps identify the same millisecond. ISO parsing goes through Antseed.
+  const delegated = await pollReports(new Date(reportEnd).toISOString());
+  check('same 20 reports via the helper', running().some(p => p.what === "Antseed's gateway") &&
+    delegated.every((r, i) => r.status === 200 && isDeepStrictEqual(JSON.parse(r.answer), JSON.parse(reports[i].answer))), delegated[0]);
+  console.log(`     memory with the helper: ${running().map(({ what, mib }) => `${what} ${mib} MiB`).join(', ')}`);
+}
+retail.close();
 a = await ask({ key: 'nope', body: chat('hello') });
 check('a wrong key is refused', a.status === 401, a);
 

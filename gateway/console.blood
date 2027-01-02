@@ -1,0 +1,40 @@
+/// Two read-only console API routes. Antseed still issues sessions, checks
+/// passkeys, handles sign-in and answers every refusal or unsupported query.
+namespace gateway.server
+
+priv const CONSOLE_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
+priv fn console_cookie(headers: Vec<gateway.http1.Header>) -> str {
+    for part in gateway.http1.value(headers, "cookie").split(";") {
+        let i = part.find("=") ?? part.len
+        if i < part.len && gateway.models.trim(part[0..i]) == "antseed_console" {
+            return gateway.models.trim(part[i + 1..part.len])
+        }
+    }
+    ""
+}
+
+fn Gateway.read_console(mut g: Gateway, mut s: Session) -> bool needs { gateway.Os, sqlite.Native } fails { sqlite.Error } {
+    if !g.config.console || !s.route.prefix.is_empty() || s.req.method != "GET" || !s.body.is_empty() { return false }
+    let target = s.req.target.clone()
+    let end = target.find("?") ?? target.len
+    let path = target[0..end].clone()
+    if path != "/console/api/usage" && path != "/console/api/requests" { return false }
+    if target.contains("#") || g.extras()?.exports || gateway.http1.find(s.req.headers, "cf-access-jwt-assertion") is .Some(_) { return false }
+    let auth = gateway.http1.value(s.req.headers, "authorization")
+    let bearer = auth.starts_with("Bearer ")
+    let secret = if bearer { gateway.models.trim(auth[7..auth.len]) } else { console_cookie(s.req.headers) }
+    if secret.is_empty() || (bearer && !secret.starts_with("antseed_admin_")) { return false }
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
+    let query = if end < target.len { target[end..target.len].clone() } else { "" }
+    let params = std.url.QueryParams.parse(query) ?? return false
+    let kind: gateway.store.Report = if path == "/console/api/usage" { .Usage } else { .Requests }
+    let .Some(body) = g.store.console(hash, bearer, params, kind, g.wall)? else { return false }
+    s.handed = false
+    g.answer(mut s, 200u16, [
+        header("cache-control", "no-store"), header("x-content-type-options", "nosniff"),
+        header("referrer-policy", "no-referrer"), header("x-frame-options", "DENY"),
+        header("content-security-policy", CONSOLE_CSP),
+    ], std.bytes.of_str(body).view_of(), "application/json; charset=utf-8")
+    true
+}
