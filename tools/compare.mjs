@@ -5,6 +5,7 @@
 //
 //   node tools/compare.mjs <antseed checkout, built> [build/gateway] [only this group or case]
 //   Use "uploads" as the last argument to check memory with a slow buyer.
+//   Use "streams" to verify and time concurrent streaming clients on loopback.
 //   Use "reports" to measure console reads on a large, shared request log.
 //   Use "startup" to compare the first console HTML request and the next one.
 //   Use "idle" to leave the signed-in console open in Chrome for 15 minutes.
@@ -523,6 +524,19 @@ const ask = { model: 'model-a', messages: [{ role: 'user', content: 'hi' }] };
 const one = (request) => async (side) => send(side.port, request);
 const countPath = '/v1/messages/count_tokens';
 const count = (body, options = {}) => one({ key: keys.open.secret, path: countPath, ...chat(body), ...options });
+
+if (only === 'streams') {
+  const { measureStreams } = await import('./stream-bench.mjs');
+  for (const n of [64, 512, 1024, 2048]) {
+    const side = new Side('blood', 'streams-' + n);
+    await side.start();
+    await measureStreams(side, ANSWERS, keys.open.secret, n);
+    side.child.kill('SIGTERM');
+    await until(() => side.exited !== undefined, 40_000, 'stream gateway to stop');
+    await side.buyer.stop();
+  }
+  process.exit(0);
+}
 
 if (only === 'startup') {
   const timings = [[], []];

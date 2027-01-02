@@ -27,6 +27,8 @@ pub linear struct Gateway {
     /// Milliseconds since 1970, for the log and the caps.
     wall: u64,
     next_token: u64,
+    /// A token is unique across client, upstream and control sockets.
+    positions: Map<u64, u64> = Map.new(),
     /// How many connections fit, two sockets each.
     room: u64,
     /// Clients are let in once the buyer answers, or after a minute.
@@ -90,6 +92,7 @@ enum Rewrite { No, Models, Credits, Held }
 
 /// One client's connection, and the one that serves it.
 linear struct Session {
+    indexed: Sockets = Sockets {},
     client: gateway.pipe.Pipe,
     asset: Asset,
     up: gateway.pipe.Pipe,
@@ -229,6 +232,7 @@ priv fn header(name: str, value: str) -> gateway.http1.Header { gateway.http1.He
 fn Gateway.ask(mut g: Gateway, mut asking: Vec<Asking>, move what: What, q: gateway.call.Question) needs { gateway.Os } {
     let token = g.token()
     let call = gateway.call.Call.start(mut g.poll, q, token, g.now)
+    if call.token() != 0 { g.positions.insert(call.token(), asking.len_linear()) }
     asking.push_linear(Asking { what, call })
 }
 
@@ -311,13 +315,14 @@ fn Gateway.wait(g: Gateway, sessions: Vec<Session>, asking: Vec<Asking>) -> u64 
 fn Gateway.handle(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Asking>, token: u64, reads: bool, writes: bool) needs { gateway.Os, sqlite.Native, std.os.Libc } {
     if token == LISTENER { g.accept(mut sessions); return }
     if token == SIGNALS { g.signalled(); return }
-    for i in 0..sessions.len_linear() {
+    // Earlier events in this batch may have closed one side. Always
+    // confirm the token before using either vector.
+    let i = g.positions.get(token) ?? return
+    if i < sessions.len_linear() {
         if sessions[i].client.token == token { g.on_client(mut sessions[i], mut asking, reads, writes); return }
         if sessions[i].up.token == token { g.on_up(mut sessions[i], mut asking, reads, writes); return }
     }
-    for i in 0..asking.len_linear() {
-        if asking[i].call.token() == token { asking[i].call.step(mut g.poll, reads, writes, g.now); return }
-    }
+    if i < asking.len_linear() && asking[i].call.token() == token { asking[i].call.step(mut g.poll, reads, writes, g.now) }
 }
 
 fn Gateway.accept(mut g: Gateway, mut sessions: Vec<Session>) needs { gateway.Os, std.os.Libc } {
@@ -353,10 +358,33 @@ fn Gateway.listen(mut g: Gateway, on: bool) needs { gateway.Os } {
     else { std.sys.Poll.deregister_fd(mut g.poll, g.listener.borrow()) ?? () }
 }
 
+/// A socket can change owners when a client resumes a stream. Removing
+/// the previous session must leave the new owner's position intact.
+@derive(Copy, Eq)
+struct Sockets { slot: u64 = 0, client: u64 = 0, up: u64 = 0 }
+
+fn Sockets.update(mut old: Sockets, mut positions: Map<u64, u64>, next: Sockets) {
+    if old == next { return }
+    for token in [old.client, old.up] {
+        if token != 0 && (positions.get(token) ?? std.u64.MAX) == old.slot { let _ = positions.remove(token) }
+    }
+    if next.client != 0 { positions.insert(next.client, next.slot) }
+    if next.up != 0 { positions.insert(next.up, next.slot) }
+    old = next
+}
+
+/// Publish socket moves after all events and call completions, before
+/// polling again. A swapped-in session is checked at its new position.
 fn Gateway.sweep(mut g: Gateway, mut sessions: Vec<Session>) needs { gateway.Os } {
     let i: u64 = 0
     while i < sessions.len_linear() {
-        if sessions[i].stage != .Gone { i = i + 1; continue }
+        if sessions[i].stage != .Gone {
+            let next = Sockets { slot: i, client: sessions[i].client.token, up: sessions[i].up.token }
+            sessions[i].indexed.update(mut g.positions, next)
+            i = i + 1
+            continue
+        }
+        sessions[i].indexed.update(mut g.positions, Sockets {})
         sessions[i].copy.forget(mut g.shelf)
         let gone = sessions.swap_remove(i) catch { std.NotFound => return }
         (move gone).close(mut g.poll)
@@ -435,8 +463,16 @@ fn Gateway.hear(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Aski
         asking[i].call.step(mut g.poll, false, false, g.now)
         if asking[i].call.progress == .Waiting { i = i + 1; continue }
         let done = asking.swap_remove(i) catch { std.NotFound => return }
+        if done.call.token() != 0 { let _ = g.positions.remove(done.call.token()) }
+        if i < asking.len_linear() && asking[i].call.token() != 0 { g.positions.insert(asking[i].call.token(), i) }
         g.heard(mut sessions, mut asking, move done)
     }
+}
+
+/// A reply may belong to a client that has gone away in the meantime.
+priv fn Gateway.waiting(g: Gateway, sessions: Vec<Session>, client: u64, stage: Stage) -> Option<u64> {
+    let i = g.positions.get(client) ?? return .None
+    if i < sessions.len_linear() && sessions[i].client.token == client && sessions[i].stage == stage { .Some(i) } else { .None }
 }
 
 fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Asking>, move done: Asking) needs { gateway.Os, sqlite.Native } {
@@ -465,52 +501,44 @@ fn Gateway.heard(mut g: Gateway, mut sessions: Vec<Session>, mut asking: Vec<Ask
         .Ready => if good && call.status == 200u16 { g.official.answered() }
         .FreeOnly { client } => {
             let bound = good && call.status == 200u16 && gateway.feed.lists(call.body.view_of(), gateway.feed.FREE_ONLY)
-            for i in 0..sessions.len_linear() {
-                if sessions[i].client.token != client || sessions[i].stage != .Probe { continue }
+            if g.waiting(sessions, client, .Probe) is .Some(i) {
                 let pipe = (move call).into_pipe(mut g.poll)
                 g.probed(mut sessions[i], mut asking, bound, move pipe)
                 return
             }
         }
         .Wallet { client } => {
-            for i in 0..sessions.len_linear() {
-                if sessions[i].client.token != client || sessions[i].stage != .Wallet { continue }
+            if g.waiting(sessions, client, .Wallet) is .Some(i) {
                 let address = if good && call.status == 200u16 { wallet_of(call.body.view_of(), sessions[i].who.key.identity) } else { Option<str>.None }
                 g.credited(mut sessions[i], address)
             }
         }
         .Workspace { client, hash, bearer, id } => {
-            for i in 0..sessions.len_linear() {
-                if sessions[i].client.token != client || sessions[i].stage != .Workspace { continue }
+            if g.waiting(sessions, client, .Workspace) is .Some(i) {
                 let reply = if good && call.status == 200u16 {
                     g.store.workspace_view(hash, bearer, g.wall, id, call.body.view_of()) ?? .None
                 } else { Option<str>.None }
                 if reply is .Some(body) { g.console_reply(mut sessions[i], body) }
                 else { g.hand_over(mut sessions[i]) }
                 g.settle(mut sessions[i])
-                break
             }
         }
         .Status { client, hash, bearer } => {
-            for i in 0..sessions.len_linear() {
-                if sessions[i].client.token != client || sessions[i].stage != .Status { continue }
+            if g.waiting(sessions, client, .Status) is .Some(i) {
                 let reply = g.status_body(hash, bearer, call) ?? .None
                 if reply is .Some(body) { g.console_reply(mut sessions[i], body) }
                 else { g.hand_over(mut sessions[i]) }
                 g.settle(mut sessions[i])
-                break
             }
         }
         .KeyRead { client, summary } => {
-            for i in 0..sessions.len_linear() {
-                if sessions[i].client.token != client || sessions[i].stage != .KeyRead { continue }
+            if g.waiting(sessions, client, .KeyRead) is .Some(i) {
                 let body = if good && call.status == 200u16 {
                     g.key_body(sessions[i], summary, call.body.view_of()) ?? .None
                 } else { Option<str>.None }
                 if body is .Some(text) { g.answer(mut sessions[i], 200u16, [], std.bytes.of_str(text).view_of()) }
                 else { g.hand_over(mut sessions[i]) }
                 g.settle(mut sessions[i])
-                break
             }
         }
     }

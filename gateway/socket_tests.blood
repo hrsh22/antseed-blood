@@ -1,0 +1,20 @@
+namespace gateway.server
+
+test "poll positions follow reconnections and vector moves without stale sockets" {
+    let positions: Map<u64, u64> = Map.new()
+    let original = Sockets {}
+    let retry = Sockets {}
+    original.update(mut positions, Sockets { slot: 1, client: 3, up: 4 })
+    retry.update(mut positions, Sockets { slot: 2, client: 5 })
+    assert positions.len() == 3
+    // The original stream takes the retry socket, then its old owner goes.
+    original.update(mut positions, Sockets { slot: 1, client: 5, up: 4 })
+    retry.update(mut positions, Sockets {})
+    assert positions.len() == 2 && !positions.contains(3)
+    assert positions.get(5)? == 1 && positions.get(4)? == 1
+    // swap_remove moved the session, and the upstream socket closed.
+    original.update(mut positions, Sockets { slot: 0, client: 5 })
+    assert positions.get(5)? == 0 && !positions.contains(4)
+    original.update(mut positions, Sockets {})
+    assert positions.len() == 0
+}

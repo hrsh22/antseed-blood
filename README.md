@@ -202,6 +202,8 @@ credentials.
 
 ```sh
 blood test                                                    # no network needed
+blood bench --hw gateway/relay_bench.blood                   # in-memory HTTP body forwarding
+node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway streams  # concurrent event delivery
 blood bench --hw gateway/scan_bench.blood                    # JSON, streams and estimates
 COUNT_BENCH=1 node --no-warnings tools/whole.mjs ../antseed-upstream  # preflights and a full turn
 node --no-warnings tools/compare.mjs ../antseed-upstream      # both gateways side by side
