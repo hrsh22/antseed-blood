@@ -180,6 +180,33 @@ const hook = registerHooks({ load(url, context, next) {
   writeFileSync(entry, "#!/usr/bin/env node\nimport '../proxy/blood-loader.mjs';\nawait import('./blood-entry.js');\n");
 }
 
+function catalog(source) {
+  // The CLI and selectLowestPricedCanonicalOffers both group by the
+  // same peer and canonical key. A singleton is already its own cheapest
+  // offer. Keep Antseed's tie and coding-only rules for duplicate groups.
+  source = replace(source, `const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? [];
+        duplicateOffers.push(offer);
+        offersByPeerModel.set(peerModelKey, duplicateOffers);`,
+    `const group = offersByPeerModel.get(peerModelKey);
+        if (group) group.duplicateOffers.push(offer);
+        else offersByPeerModel.set(peerModelKey, { key, duplicateOffers: [offer] });`);
+  source = replace(source, `const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers));
+    for (const duplicateOffers of offersByPeerModel.values()) {
+        const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate));
+        if (!offer)
+            continue;
+        const key = canonicalModelKey(offer.serviceId);
+        if (!key)
+            continue;`, `for (const { key, duplicateOffers } of offersByPeerModel.values()) {
+        const offer = duplicateOffers.length === 1
+            ? duplicateOffers[0] : selectLowestPricedCanonicalOffers(duplicateOffers)[0];
+        if (!offer) continue;`);
+  const aggregate = 'function aggregateModelCapabilities(entry) {';
+  source = replace(source, aggregate, aggregate + '\n    if (aggregateOffers(entry, guaranteedIntersection)) return;');
+  source = replace(source, 'const ranked = rankModelRoutes(', 'const ranked = rankBuyerRoutes(');
+  return "import { aggregateOffers } from './blood-catalog.mjs';\nimport { rankBuyerRoutes } from './blood-ranking.mjs';\n" + source;
+}
+
 function proxy(source) {
   source = "import { rankBuyerRoutes, policyPasses } from './blood-ranking.mjs';\n" +
     replace(source, 'rankModelRoutes(', 'rankBuyerRoutes(', 2);
@@ -220,7 +247,7 @@ try {
     mkdirSync(dirname(local), { recursive: true });
     symlinkSync(dep, local, 'dir');
   }
-  for (const [name, patch] of [['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy]]) {
+  for (const [name, patch] of [['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
     const file = join(modules, name + '.js');
     writeFileSync(file, patch(read(file)));
     run(process.execPath, ['--check', file]);
@@ -228,6 +255,7 @@ try {
   copyFileSync(join(root, 'tools/buyer/bridge.mjs'), join(modules, 'blood.mjs'));
   if (JSON.parse(read(join(upstream, 'packages/node/package.json'))).version !== '0.2.216') throw new Error('Expected @antseed/node 0.2.216');
   copyFileSync(join(root, 'tools/buyer/ranking.mjs'), join(modules, 'blood-ranking.mjs'));
+  copyFileSync(join(root, 'tools/buyer/catalog.mjs'), join(modules, 'blood-catalog.mjs'));
   streams();
   wire();
   const lib = join(stage, 'libbuyer.a');

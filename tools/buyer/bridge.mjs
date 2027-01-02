@@ -139,3 +139,4 @@ export function httpFrame(kind, type, id, value, max) {
 }
 export const policy = native.policy;
 export const classify = native.classify;
+export const catalog = native.catalog;

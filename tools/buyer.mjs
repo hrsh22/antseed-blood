@@ -1,3 +1,4 @@
+import { models } from './buyer/catalog-tests.mjs';
 import { wire } from './buyer/wire-tests.mjs';
 import { answers, conversions, history as checkHistory } from './buyer/conversions.mjs';
 // Differential tests against a built Antseed checkout. Use BENCH=1 for times.
@@ -138,4 +139,5 @@ try {
 ranking(await load(upstream, 'packages/node/dist/routing/model-route-ranking.js'),
   await load(buyer, 'blood-ranking.mjs'), compare);
 policies(await load(stock, 'route-policy.js'), await load(buyer, 'blood-ranking.mjs'), compare);
+models(await load(stock, 'network-models.js'), await load(buyer, 'network-models.js'), compare);
 if (timings.length) console.log(['µs/op\tJS p50\tBlood p50\tJS p95\tBlood p95\tspeedup', ...timings].join('\n'));

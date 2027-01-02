@@ -186,6 +186,7 @@ static napi_value matrix(napi_env env, napi_callback_info info, bool (*apply)(do
 
 static napi_value score(napi_env env, napi_callback_info info) { return matrix(env, info, antseed_score); }
 static napi_value policy(napi_env env, napi_callback_info info) { return matrix(env, info, antseed_policy); }
+static napi_value catalog(napi_env env, napi_callback_info info) { return matrix(env, info, antseed_catalog); }
 
 typedef struct { napi_env env; napi_value value; } destination;
 
@@ -377,7 +378,7 @@ static napi_value init(napi_env env, napi_value exports) {
         return NULL;
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
-    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(score) };
+    const napi_property_descriptor methods[] = { METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

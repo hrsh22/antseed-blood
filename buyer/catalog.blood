@@ -1,0 +1,27 @@
+/// apps/cli/src/proxy/network-models.ts: collect coverage, common
+/// context sizes and guaranteed booleans across the offers of a model.
+/// Missing is distinct from a reported zero or false.
+namespace buyer
+
+@export("antseed_catalog")
+pub fn aggregate(mut rows: [f64]) -> bool {
+    if rows.len <= 13 || (rows.len - 13) % 8 != 0 { return false }
+    let n = (rows.len - 13) / 8
+    for j in 0..8 { rows[j] = 0.0 }
+    for j in 8..13 { rows[j] = 1.0 }
+    for i in 0..n {
+        let pos = 13 + 8 * i
+        for j in 0..8 {
+            let value = rows[pos + j]
+            if !std.f64.is_nan(value) { rows[j] = rows[j] + 1.0 }
+        }
+        for j in 0..2 {
+            let v = rows[pos + j]
+            if i == 0 || v < rows[8 + j] { rows[8 + j] = v }
+        }
+        for j in 0..3 {
+            if rows[pos + 4 + j] == 0.0 { rows[10 + j] = 0.0 }
+        }
+    }
+    true
+}
