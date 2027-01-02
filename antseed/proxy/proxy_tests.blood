@@ -106,3 +106,25 @@ test "thinking is private and an unclosed Messages tool cannot be marked complet
     assert !a.finish_content(mut out)
     assert out.is_empty()
 }
+
+test "candidate index deduplicates protocols and follows discovery expiry" {
+    let offers = [
+        Service { model: "m", protocol: "anthropic-messages" },
+        Service { model: "other", protocol: "openai-images" },
+        Service { model: "m", protocol: "openai-responses" },
+    ].to_vec()
+    let pin = Seller { address: "discover", peerId: "p", services: offers.clone() }
+    let cfg = Config { port: 1u16, secret: "", sellers: [pin.clone()].to_vec() }
+    let row = Announcement { address: "127.0.0.1:1", peerId: "p", services: offers, validUntil: 100 }
+    cfg.update([pin].to_vec(), [row].to_vec(), 10)
+    let pos = cfg.models.get("m")?
+    assert cfg.offers[pos].len() == 1
+    let o = cfg.offers[pos][0]
+    let rule = shared.policy.Policy {}
+    assert o.select(rule, "p", "m", "/v1/chat/completions", 1u32) == .Some((0, "/v1/messages"))
+    assert o.select(rule, "p", "m", "/v1/responses", 4u32) == .Some((0, "/v1/responses"))
+    assert o.select(rule, "p", "m", "/v1/images/edits", 32u32) is .None
+    assert o.select(shared.policy.Policy.requires_tee(), "p", "m", "/v1/responses", 4u32) is .None
+    cfg.expire(100)
+    assert (try cfg.models.get("m")) is .Err(_)
+}

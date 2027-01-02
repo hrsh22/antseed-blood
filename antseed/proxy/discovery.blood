@@ -47,6 +47,7 @@ fn Config.update(mut cfg: Config, pins: Vec<Seller>, rows: Vec<Announcement>, no
         cfg.validity[i] = row.validUntil
         cfg.expires = std.num.min(cfg.expires, row.validUntil)
     }
+    cfg.organize()
 }
 
 fn Config.expire(mut cfg: Config, now: u64) {
@@ -60,6 +61,7 @@ fn Config.expire(mut cfg: Config, now: u64) {
         }
         cfg.expires = std.num.min(cfg.expires, cfg.validity[i])
     }
+    cfg.organize()
 }
 
 // Match packages/node/src/discovery/dht-node.ts DEFAULT_DHT_CONFIG.reannounceIntervalMs.

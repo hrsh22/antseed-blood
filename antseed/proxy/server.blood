@@ -46,8 +46,7 @@ priv fn Loop.release(mut g: Loop, i: u64) {
 }
 
 priv fn Loop.finish(mut g: Loop, i: u64, slot: u64) {
-    if g.clients[i].success { g.peers[slot].completed = g.peers[slot].completed + 1 }
-    else { g.peers[slot].failures = g.peers[slot].failures + 1 }
+    g.peers[slot].outcome(g.clients[i].success)
     g.release(i)
 }
 
@@ -74,7 +73,7 @@ priv fn Loop.chunk(mut g: Loop, slot: u64, chunk: antseed.httpmsg.Chunk) needs {
     if g.clients[i].phase != .Streaming { return }
     if !g.clients[i].piece(chunk.data.view_of(), chunk.done) {
         g.clients[i].phase = .Gone
-        g.peers[slot].failures = g.peers[slot].failures + 1
+        g.peers[slot].outcome(false)
         return
     }
     if chunk.done {
@@ -104,7 +103,7 @@ priv fn invalid_payment() -> Problem { .Invalid { why: "payment requested on a f
 
 priv fn Loop.drop_peer(mut g: Loop, slot: u64, problem: Problem) needs { Os } {
     g.peers[slot].reset(mut g.poll)
-    g.peers[slot].failures = g.peers[slot].failures + 1
+    g.peers[slot].outcome(false)
     for i in 0..g.clients.len_linear() {
         if g.clients[i].slot != slot { continue }
         g.clients[i].slot = std.u64.MAX

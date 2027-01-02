@@ -1,0 +1,27 @@
+/// Four sellers offer the requested model in both cases. Measure model
+/// lookup, per-seller policy and protocol selection before health ranking.
+namespace antseed.proxy
+
+priv fn run_routes(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let cfg = Config { port: 1u16, secret: "", sellers: Vec.new() }
+    for i in 0..n {
+        let model = if i + 4 >= n { "wanted" } else { "model-$i" }
+        let offers = [Service { model, protocol: "openai-chat-completions" }].to_vec()
+        cfg.sellers.push(Seller { address: "", peerId: "seller-$i", services: offers })
+    }
+    cfg.organize()
+    let rule = shared.policy.Policy {}
+    let sum: u64 = 0
+    while b.step() {
+        let pos = cfg.models.get("wanted") ?? return 0
+        let bit = path_bit("/v1/chat/completions")
+        for offer in cfg.offers[pos] {
+            let .Some((order, path)) = offer.select(rule, cfg.sellers[offer.slot].peerId, "wanted", "/v1/chat/completions", bit) else { continue }
+            sum = sum.wrapping_add(order + path.len)
+        }
+    }
+    sum
+}
+
+pub fn bench_route_four(mut b: std.perf.Bencher) -> u64 { run_routes(mut b, 4) }
+pub fn bench_route_thousand(mut b: std.perf.Bencher) -> u64 { run_routes(mut b, 1_000) }

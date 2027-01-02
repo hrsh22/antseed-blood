@@ -76,20 +76,24 @@ priv fn query_model(query: str) -> Option<str> {
     if model.is_empty() { .None } else { .Some(model) }
 }
 
-fn Client.preview(mut c: Client, sellers: Vec<Seller>, rule: shared.policy.Policy, peers: Vec<Peer>) {
+fn Client.preview(mut c: Client, cfg: Config, rule: shared.policy.Policy, peers: Vec<Peer>) {
     let .Some(model) = query_model(c.query) else { c.error(400u16, "invalid_request", "model is required"); return }
     let order: Vec<u64> = Vec.new()
     let ranks: Vec<u64> = Vec.new()
-    for i in 0..sellers.len() {
-        let offered = for offer in sellers[i].services { if offer.model == model { break true } } else { false }
-        ranks.push(if offered { priority(rule, sellers[i].peerId, model) ?? std.u64.MAX } else { std.u64.MAX })
-        if offered { order.push(i) }
+    let slots: Vec<u64> = Vec.new()
+    if (try cfg.models.get(model)) is .Ok(pos) {
+        for offer in cfg.offers[pos] {
+            let i = offer.slot
+            order.push(slots.len())
+            slots.push(i)
+            ranks.push(if peers[i].retiring { std.u64.MAX } else { priority(rule, cfg.sellers[i].peerId, model) ?? std.u64.MAX })
+        }
     }
     order.sort_by(|a, b| {
         if ranks[a] < ranks[b] { return .Less }
         if ranks[a] > ranks[b] { return .Greater }
-        if peers[a].preferred(peers[b]) { return .Less }
-        if peers[b].preferred(peers[a]) { return .Greater }
+        if peers[slots[a]].preferred(peers[slots[b]]) { return .Less }
+        if peers[slots[b]].preferred(peers[slots[a]]) { return .Greater }
         .Equal
     })
     let w = std.json.Writer.new()
@@ -102,16 +106,21 @@ fn Client.preview(mut c: Client, sellers: Vec<Seller>, rule: shared.policy.Polic
     w.key("candidates")
     w.begin_array()
     for n in 0..order.len() {
-        let i = order[n]
-        let allowed = ranks[i] != std.u64.MAX
+        let i = slots[order[n]]
+        let allowed = ranks[order[n]] != std.u64.MAX
         w.begin_object()
-        w.field_str("peerId", sellers[i].peerId)
+        w.field_str("peerId", cfg.sellers[i].peerId)
+        w.field_u64("active", peers[i].active)
+        w.field_u64("completed", peers[i].completed)
+        w.field_u64("failures", peers[i].failures)
+        w.field_u64("consecutiveFailures", peers[i].consecutive)
+        w.field_u64("lastFirstByteMs", peers[i].first_ms)
         w.field_bool("eligible", allowed)
         w.key("rank")
         if allowed { w.u64(n + 1) } else { w.null() }
         w.key("reasons")
         w.begin_array()
-        if !allowed { w.str("excluded by routing policy") }
+        if !allowed { w.str(if peers[i].retiring { "endpoint changed" } else { "excluded by routing policy" }) }
         w.end_array()
         w.field_u64("inputUsdPerMillion", 0)
         w.field_u64("outputUsdPerMillion", 0)

@@ -17,6 +17,7 @@ linear struct Peer {
     cancelled: u64 = 0,
     completed: u64 = 0,
     failures: u64 = 0,
+    consecutive: u64 = 0,
     first_ms: u64 = 0,
 }
 
@@ -119,4 +120,14 @@ fn Peer.cancel(mut p: Peer, token: u64) needs { crypto.Crypto } fails { Problem 
     p.cancelled = p.cancelled + 1
     let bytes = antseed.httpmsg.encode_chunk("$token", false, []) ?? fail Problem.Offline
     l.send(antseed.frame.HTTP_REQUEST_CANCEL, bytes.view_of()) ?? fail Problem.Offline
+}
+
+fn Peer.outcome(mut p: Peer, success: bool) {
+    if success {
+        p.completed = p.completed + 1
+        p.consecutive = 0
+    } else {
+        p.failures = p.failures + 1
+        p.consecutive = p.consecutive + 1
+    }
 }

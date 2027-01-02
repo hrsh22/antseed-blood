@@ -18,6 +18,8 @@ struct Config {
     latest: Vec<u64> = Vec.new(),
     expires: u64 = std.u64.MAX,
     generation: u64 = 0,
+    models: Map<str, u64> = Map.new(),
+    offers: Vec<Vec<Offer>> = Vec.new(),
 }
 
 @derive(std.Json, std.Eq)
@@ -74,7 +76,7 @@ fn configure(mut out: Config, text: str, discovery: str) needs { std.sys.Process
         }
     }
     out.sellers = cfg.nativeSellers
-    if pins.is_empty() { return }
+    if pins.is_empty() { out.organize(); return }
     if discovery.is_empty() { fail invalid("address discover requires --native-discovery FILE") }
     let raw_network = root.get(src, "network") ?? fail invalid("missing discovery network")
     let resolver = Resolver { program: discovery.clone(), args: lookup_args(raw_network, pins)?, pins: out.sellers.clone() }
@@ -138,4 +140,27 @@ fn options() -> Config needs { Os } fails { Problem } {
     let cfg = Config { port: port.to_u16(), secret, sellers: Vec.new() }
     configure(mut cfg, text, discovery)?
     cfg
+}
+
+// Index the snapshot in configuration order. Do not retain a route or a
+// policy decision: pins, peer state and user restrictions are per request.
+fn Config.organize(mut cfg: Config) {
+    cfg.models = Map.new()
+    cfg.offers.clear()
+    for i in 0..cfg.sellers.len() {
+        for s in cfg.sellers[i].services {
+            let pos = cfg.models.get(s.model) ?? cfg.offers.len()
+            if pos == cfg.offers.len() {
+                cfg.models.insert(s.model.clone(), pos)
+                cfg.offers.push(Vec.new())
+            }
+            let n = cfg.offers[pos].len()
+            if n == 0 || cfg.offers[pos][n-1].slot != i { cfg.offers[pos].push(Offer { slot: i }) }
+            let j = cfg.offers[pos].len() - 1
+            let path = path_for(s.protocol)
+            let bit = path_bit(path)
+            cfg.offers[pos][j].paths = cfg.offers[pos][j].paths | bit
+            if bit > 0u32 && bit <= 4u32 && cfg.offers[pos][j].text.is_empty() { cfg.offers[pos][j].text = path }
+        }
+    }
 }
