@@ -82,6 +82,17 @@ priv fn put_body(mut b: std.bytes.Bytes, body: [u8]) fails { Error } {
 
 pub fn Request.encode(r: Request) -> Vec<u8> fails { Error } {
     let b = std.bytes.Bytes.with_capacity(r.body.len() + 512)
+    r.append(mut b)?
+    b.into_vec()
+}
+
+pub fn Request.framed(r: Request, sequence: u32) -> Vec<u8> fails { Error } {
+    let b = antseed.frame.begin(antseed.frame.HTTP_REQUEST, sequence, r.body.len() + 512)
+    r.append(mut b)?
+    antseed.frame.finish(b) ?? fail Error.TooLong
+}
+
+priv fn Request.append(r: Request, mut b: std.bytes.Bytes) fails { Error } {
     put_text(mut b, r.id)?
     if r.method.len > 0xFF { fail .TooLong }
     b.push_byte(r.method.len.to_u8())
@@ -89,7 +100,6 @@ pub fn Request.encode(r: Request) -> Vec<u8> fails { Error } {
     put_text(mut b, r.path)?
     put_headers(mut b, r.headers)?
     put_body(mut b, r.body.view_of())?
-    b.into_vec()
 }
 
 pub fn Response.encode(r: Response) -> Vec<u8> fails { Error } {
@@ -104,10 +114,21 @@ pub fn Response.encode(r: Response) -> Vec<u8> fails { Error } {
 /// Encodes one chunk without copying `data` into a [[Chunk]] first.
 pub fn encode_chunk(id: str, done: bool, data: [u8]) -> Vec<u8> fails { Error } {
     let b = std.bytes.Bytes.with_capacity(data.len + id.len + 7)
+    append_chunk(mut b, id, done, data)?
+    b.into_vec()
+}
+
+pub fn upload_frame(sequence: u32, id: str, done: bool, data: [u8]) -> Vec<u8> fails { Error } {
+    let kind = if done { antseed.frame.HTTP_REQUEST_END } else { antseed.frame.HTTP_REQUEST_CHUNK }
+    let b = antseed.frame.begin(kind, sequence, data.len + id.len + 7)
+    append_chunk(mut b, id, done, data)?
+    antseed.frame.finish(b) ?? fail Error.TooLong
+}
+
+priv fn append_chunk(mut b: std.bytes.Bytes, id: str, done: bool, data: [u8]) fails { Error } {
     put_text(mut b, id)?
     b.push_byte(if done { 1u8 } else { 0u8 })
     put_body(mut b, data)?
-    b.into_vec()
 }
 
 // --- reading ---

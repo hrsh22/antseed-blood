@@ -43,6 +43,24 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Reserve the envelope when its payload can be written straight into it.
+pub fn begin(kind: u8, id: u32, expected: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADER_LEN + expected)
+    b.push_byte(kind)
+    b.push_u32_be(id)
+    b.push_u32_be(0u32)
+    b
+}
+
+/// Complete a freshly constructed envelope, borrowing no payload bytes.
+pub fn finish(move frame: std.bytes.Bytes) -> Vec<u8> fails { Error } {
+    let size = frame.len()
+    if size < HEADER_LEN || size > MAX_PAYLOAD + HEADER_LEN { fail .TooLarge { len: size } }
+    let data = frame.into_vec()
+    std.bytes.store_u32_be_slice(mut data[0..HEADER_LEN], 5, (size - HEADER_LEN).to_u32())
+    data
+}
+
 /// Appends one encoded frame.
 pub fn encode_into(mut out: std.bytes.Bytes, kind: u8, id: u32, payload: [u8]) fails { Error } {
     if payload.len > MAX_PAYLOAD { fail .TooLarge { len: payload.len } }

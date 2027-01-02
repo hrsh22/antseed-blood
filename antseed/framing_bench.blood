@@ -1,0 +1,42 @@
+/// Compare identical envelopes with and without the intermediate HTTP body.
+/// The single-copy case gives the throughput of moving the same prompt once.
+namespace antseed.framing_bench
+
+priv fn prompt() -> antseed.httpmsg.Request {
+    let b = std.bytes.Bytes.with_capacity(100_000)
+    for _ in 0..10_000 { b.push_str("0123456789") }
+    antseed.httpmsg.Request { id: "123", path: "/v1/chat/completions", method: "POST", headers: Vec.new(), body: b.into_vec() }
+}
+
+pub fn bench_copy_prompt(mut b: std.perf.Bencher) -> u64 {
+    let req = prompt()
+    let sum: u64 = 0
+    while b.step() {
+        let bytes = std.bytes.Bytes.with_capacity(req.body.len())
+        bytes.push_bytes(req.body.view_of())
+        sum = sum.wrapping_add(bytes.len() + bytes.view_of()[99_999].to_u64())
+    }
+    sum
+}
+
+pub fn bench_separate(mut b: std.perf.Bencher) -> u64 {
+    let req = prompt()
+    let sum: u64 = 0
+    while b.step() {
+        let payload = req.encode() ?? return 0
+        let frame = std.bytes.Bytes.with_capacity(payload.len() + antseed.frame.HEADER_LEN)
+        antseed.frame.encode_into(mut frame, antseed.frame.HTTP_REQUEST, 1u32, payload.view_of()) ?? return 0
+        sum = sum.wrapping_add(frame.len() + frame.view_of()[99_999].to_u64())
+    }
+    sum
+}
+
+pub fn bench_direct(mut b: std.perf.Bencher) -> u64 {
+    let req = prompt()
+    let sum: u64 = 0
+    while b.step() {
+        let frame = req.framed(1u32) ?? return 0
+        sum = sum.wrapping_add(frame.len() + frame[99_999].to_u64())
+    }
+    sum
+}

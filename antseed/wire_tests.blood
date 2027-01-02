@@ -69,6 +69,9 @@ test "HTTP requests match in both directions, and cut-off ones are refused" {
         }
         let bytes = want.encode()?
         assert std.enc.hex_str(bytes.view_of()) == antseed.testkit.text(row, "encoded")
+        let frame = std.bytes.Bytes.new()
+        antseed.frame.encode_into(mut frame, antseed.frame.HTTP_REQUEST, i.to_u32(), bytes.view_of())?
+        assert want.framed(i.to_u32())? == frame.into_vec()
         assert antseed.httpmsg.Request.decode(bytes.view_of())? == want
         for cut in 0..bytes.len() {
             let got: Option<antseed.httpmsg.Request> = try { antseed.httpmsg.Request.decode(bytes.view_of()[0..cut])? }
@@ -110,6 +113,10 @@ test "body chunks match in both directions" {
         let data = antseed.testkit.hex(row, "data")?
         let bytes = antseed.httpmsg.encode_chunk(id, done, data.view_of())?
         assert std.enc.hex_str(bytes.view_of()) == antseed.testkit.text(row, "encoded")
+        let frame = std.bytes.Bytes.new()
+        let kind = if done { antseed.frame.HTTP_REQUEST_END } else { antseed.frame.HTTP_REQUEST_CHUNK }
+        antseed.frame.encode_into(mut frame, kind, std.u32.MAX, bytes.view_of())?
+        assert antseed.httpmsg.upload_frame(std.u32.MAX, id, done, data.view_of())? == frame.into_vec()
         assert antseed.httpmsg.Chunk.decode(bytes.view_of())? == antseed.httpmsg.Chunk { id, done, data }
     }
 }
