@@ -7,7 +7,7 @@ Don't guess at syntax or library names. Look them up with `blood show --docs NAM
 
 The official TypeScript is the protocol. Where its written spec disagrees, the code wins: for example
 the payment contract's signing version is `1`, not the `7` in the spec. This repo follows Antseed
-0.1.294 (commit `d85f9a167`). Each module names the official file it matches.
+0.1.295 (commit `7e8ef2502`). Each module names the official file it matches.
 
 The gateway and the optional buyer for free sellers are in Blood. Antseed owns account traffic,
 payments, contracts, sellers and the console UI.

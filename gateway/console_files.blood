@@ -10,7 +10,7 @@ fn console_dist(cli: str) -> Option<str> needs { std.sys.Fs } {
         let pkg = "$dir/node_modules/@antseed/gateway-console"
         if std.sys.Fs.exists(pkg) ?? return .None {
             let info = std.json.decode<PackageInfo>(std.sys.Fs.read_text("$pkg/package.json") ?? return .None) ?? return .None
-            if info.name != "@antseed/gateway-console" || info.version != "0.1.48" { return .None }
+            if info.name != "@antseed/gateway-console" || info.version != shared.upstream.CONSOLE { return .None }
             let root = std.sys.Fs.resolve(pkg) ?? return .None
             let dist = "$root/dist"
             if !((std.sys.Fs.stat(dist) ?? return .None).kind is .Dir) { return .None }

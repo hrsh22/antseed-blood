@@ -59,6 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
 
+      - run: node tools/upstream.mjs --check
       - run: blood pkg fetch
       - run: blood --frozen check
       - run: blood --frozen test
@@ -71,7 +72,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: Antseed/antseed
-          ref: d85f9a167c20032c6d54d30214944abf1959b508 # 0.1.294
+          ref: 7e8ef25022825400f0590ccee5b0304cd9275cd5 # 0.1.295
           path: antseed-upstream
           persist-credentials: false
 
@@ -88,6 +89,7 @@ jobs:
 
       - name: Compare with the official gateway
         run: |
+          node tools/upstream.mjs --check antseed-upstream
           node --test tools/ports.test.mjs
           node --no-warnings tools/compare.mjs antseed-upstream
           node --no-warnings tools/compare.mjs antseed-upstream build/gateway persistent

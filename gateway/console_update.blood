@@ -18,7 +18,7 @@ fn installation(c: gateway.config.Config) -> Option<Installation> needs { gatewa
     let dir = script[0..script.len - suffix.len]
     let pkg = std.sys.Fs.read_text("$dir/package.json") ?? return .None
     let info = std.json.decode<PackageInfo>(pkg) ?? return .None
-    if info.name != "@antseed/cli" || info.version != "0.1.294" { return .None }
+    if info.name != "@antseed/cli" || info.version != shared.upstream.CLI { return .None }
     .Some(Installation { version: info.version, personal: personal_computer(), method: install_method(script), dist: console_dist(dir) })
 }
 

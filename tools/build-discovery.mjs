@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // Make an on-demand executable with absolute paths. The gateway strips
 // PATH, HOME, NODE_OPTIONS and wallet credentials from the buyer process.
-import { chmodSync, accessSync, constants, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, accessSync, constants, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { expectCheckout } from './upstream.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
 const sdk = join(upstream, 'packages/node');
-if (JSON.parse(readFileSync(join(sdk, 'package.json'))).version !== '0.2.216') throw Error('Expected @antseed/node 0.2.216');
+expectCheckout(upstream, 'packages/node');
 const discovery = pathToFileURL(join(sdk, 'dist/discovery/index.js')).href;
 const { DHTNode, PeerLookup, HttpMetadataResolver, DEFAULT_DHT_CONFIG, DEFAULT_LOOKUP_CONFIG } = await import(discovery);
 if (!PeerLookup?.prototype.verifyMetadataSignature || !DHTNode || !PeerLookup?.prototype.resolveLookupResults || !DHTNode.prototype.lookupMany || !HttpMetadataResolver || !DEFAULT_DHT_CONFIG?.operationTimeoutMs || !DEFAULT_LOOKUP_CONFIG?.maxAnnouncementAgeMs) throw Error('Missing Antseed discovery SDK');

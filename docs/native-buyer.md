@@ -18,7 +18,7 @@ A provider rate limit is returned to the client with its retry header when prese
 
 ## Try the isolated test
 
-Use Blood 0.0.30, Node 24 and a built Antseed 0.1.294 checkout as described in the
+Use Blood 0.0.30, Node 24 and a built Antseed 0.1.295 checkout as described in the
 [project test instructions](../README.md#tests). From the repository root, run
 
 ```sh

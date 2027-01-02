@@ -78,7 +78,7 @@ for the fixtures and their sample sizes.
 
 ## Try it
 
-You need Antseed 0.1.294 (`npm install -g @antseed/cli@0.1.294`) and a gateway key made with it. To build,
+You need Antseed 0.1.295 (`npm install -g @antseed/cli@0.1.295`) and a gateway key made with it. To build,
 you need Clang (on a Mac, `xcode-select --install`) and [Blood](https://blood-lang.org) 0.0.30.
 
 ```sh
@@ -174,7 +174,7 @@ page load can still start the helper for sign-in and other API calls.
   registry check is due, Antseed runs it. Antseed also handles active installations, manual checks
   and any errors held in the running helper. Blood never downloads or installs an update.
 
-For status and updates, point `--antseed` at the 0.1.294 CLI executable or its symlink. A shell
+For status and updates, point `--antseed` at the 0.1.295 CLI executable or its symlink. A shell
 wrapper that hides the package, an unrecognized installation or settings only the CLI can resolve
 from an environment file can send these reads to Antseed.
 
@@ -311,7 +311,7 @@ traffic. The standalone process cannot pay and never retries a free request on a
 ## Optional Node buyer build
 
 The gateway still runs the official CLI by default. To try the native buyer operations, start with
-a built Antseed 0.1.294 checkout (see Tests below), Node 24 with its headers and a C compiler.
+a built Antseed 0.1.295 checkout (see Tests below), Node 24 with its headers and a C compiler.
 Run these from the repository root. Set `NODE_INCLUDE_DIR` if `node_api.h` is installed elsewhere.
 
 ```sh
@@ -483,7 +483,7 @@ For a larger run with SQLite planner statistics, use
 ```sh
 git clone https://github.com/Antseed/antseed ../antseed-upstream
 cd ../antseed-upstream
-git checkout d85f9a167
+git checkout 7e8ef2502
 pnpm install --frozen-lockfile --filter "@antseed/cli..."
 pnpm --filter "@antseed/cli..." run build
 ```

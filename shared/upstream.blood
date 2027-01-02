@@ -1,0 +1,8 @@
+/// The Antseed release this code matches. `upstream.json` holds the same numbers for the tools, and
+/// `tools/upstream.mjs --check` compares the two. Move both with `tools/upstream.mjs --to COMMIT`.
+namespace shared.upstream
+
+pub const CLI: str = "0.1.295"
+pub const CONSOLE: str = "0.1.48"
+/// The gateway database's `user_version`.
+pub const DATABASE: u64 = 24

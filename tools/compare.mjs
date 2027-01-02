@@ -21,6 +21,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { pins } from './upstream.mjs';
 import { portPairs } from './ports.mjs';
 
 const [upstreamArg, program = 'build/gateway', only] = process.argv.slice(2);
@@ -490,7 +491,7 @@ class Side {
       writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.1.293', checkedAt: 1 }));
     }
     if (this.group === 'consoleIdle') {
-      writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: '0.1.294', checkedAt: reportTo - 60_000 }));
+      writeFileSync(join(this.dir, 'update-check.json'), JSON.stringify({ latest: pins.cli, checkedAt: reportTo - 60_000 }));
       writeFileSync(join(this.dir, 'config.json'), JSON.stringify({ payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } } }));
     }
     if (this.group === 'consolePolls') {
@@ -980,7 +981,7 @@ const groups = { consoleFiles: {
   },
   'console installer download visible without a helper': async side => {
     const path = join(side.dir, 'status');
-    writeFileSync(path, JSON.stringify({ state: 'ready', action: 'download', from: '0.1.294', to: '0.2.0',
+    writeFileSync(path, JSON.stringify({ state: 'ready', action: 'download', from: pins.cli, to: '0.2.0',
       startedAt: reportTo - 200, finishedAt: reportTo - 100, private: 'not for the console' }));
     try {
       const reply = await consoleRead('update')(side);

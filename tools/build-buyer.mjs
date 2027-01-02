@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { expectCheckout } from './upstream.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const upstream = resolve(process.argv[2] ?? '../antseed-upstream');
@@ -159,7 +160,6 @@ function conversions(adapter, entry) {
 
 function streams() {
   const adapter = join(upstream, 'packages/api-adapter');
-  if (JSON.parse(read(join(adapter, 'package.json'))).version !== '0.1.83') throw new Error('Expected api-adapter 0.1.83');
   const entry = join(modules, 'service-api-adapter.js');
   const exports = replace(read(entry), 'export { createStreamingAdapter, ', 'export { ');
   writeFileSync(entry, "export { createStreamingAdapter } from './blood-stream.js';\n" + exports);
@@ -317,8 +317,6 @@ function tcpRecords(bridge) {
 function wire() {
   const core = join(upstream, 'packages/buyer-core');
   const protocol = join(upstream, 'packages/protocol');
-  if (JSON.parse(read(join(core, 'package.json'))).version !== '0.1.77' ||
-      JSON.parse(read(join(protocol, 'package.json'))).version !== '0.1.30') throw new Error('Unexpected buyer wire protocol');
   const original = realpathSync(join(core, 'dist/proxy-mux.js'));
   let mux = read(original);
   mux = replace(mux, 'encodeHttpRequest(', 'packet(0, ', 2);
@@ -513,7 +511,7 @@ const target = join(build, 'buyer-cli');
 const marker = '.blood-buyer';
 if (existsSync(target) && !existsSync(join(target, marker))) throw new Error(`Unrecognized directory ${target}`);
 const manifest = JSON.parse(read(join(cli, 'package.json')));
-if (manifest.version !== '0.1.294') throw new Error('Expected Antseed CLI 0.1.294');
+expectCheckout(upstream);
 mkdirSync(build, { recursive: true });
 const stage = mkdtempSync(join(build, 'buyer-'));
 const dist = join(stage, 'dist');
@@ -539,7 +537,6 @@ try {
     run(process.execPath, ['--check', file]);
   }
   copyFileSync(join(root, 'tools/buyer/bridge.mjs'), join(modules, 'blood.mjs'));
-  if (JSON.parse(read(join(upstream, 'packages/node/package.json'))).version !== '0.2.216') throw new Error('Expected @antseed/node 0.2.216');
   copyFileSync(join(root, 'tools/buyer/ranking.mjs'), join(modules, 'blood-ranking.mjs'));
   copyFileSync(join(root, 'tools/buyer/catalog.mjs'), join(modules, 'blood-catalog.mjs'));
   streams();

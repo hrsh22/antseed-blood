@@ -5,7 +5,7 @@
 namespace gateway.store
 
 /// The layout this was written for, counted by `MIGRATIONS` in Antseed's `store-migrations.ts`.
-pub const VERSION: u64 = 24
+pub const VERSION: u64 = shared.upstream.DATABASE
 
 /// The database has another layout than [[VERSION]].
 @derive(Copy, Eq, Show)

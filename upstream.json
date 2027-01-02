@@ -1,0 +1,12 @@
+{
+  "cli": "0.1.295",
+  "commit": "7e8ef25022825400f0590ccee5b0304cd9275cd5",
+  "packages": {
+    "packages/node": "0.2.217",
+    "packages/buyer-core": "0.1.78",
+    "packages/protocol": "0.1.30",
+    "packages/api-adapter": "0.1.83",
+    "apps/gateway-console": "0.1.48"
+  },
+  "database": 24
+}
