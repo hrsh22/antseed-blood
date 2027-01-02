@@ -22,7 +22,7 @@ fn quoted(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad, Unsupported 
         i = i + 1
     }
     if i >= text.len { fail Unsupported {} }
-    if !stable_escapes(text, 0, text.len) { fail Unsupported {} }
+    if !stable_escapes(text, 0, text.len, false) { fail Unsupported {} }
     let size = text.len + 2
     (p.offset() - size, p.offset())
 }

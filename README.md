@@ -330,7 +330,9 @@ The optional build calls Blood from the CLI through Node-API. It uses the origin
 implementation when an input falls outside a supported case.
 
 - Blood validates request fields and records their positions in compact JSON. It accepts
-  whitespace and fixed decimals that survive JavaScript serialization. It preserves the
+  whitespace and fixed decimals that survive JavaScript serialization. It decodes escaped
+  Unicode, including surrogate pairs, before computing rewrite offsets. Duplicate names
+  after decoding and unpaired surrogates go to the official parser. It preserves the
   original body when no rewrite is needed. A different body invalidates the positions.
   Blood can derive a session key from the first genuine user turn, including Unicode text.
   Explicit session identifiers still take priority. Antseed handles ambiguous spellings,
@@ -376,6 +378,9 @@ time. The baseline was an unmodified Antseed 0.1.294 checkout on an Apple M4 wit
 | Operation | Antseed, µs | Optional buyer, µs |
 |---|---:|---:|
 | Route and rewrite a 1 MB prompt | 4,223.67 | 160.33 |
+| Route 98 KB of escaped Chinese text | 255.04 | 65.71 |
+| Route 98 KB of escaped emoji | 273.25 | 48.17 |
+| Route 99 KB of mostly ASCII text with 100 Unicode escapes | 803.71 | 32.29 |
 | Derive session identity after routing, 1 MB first turn | 2,001.92 | 572.42 |
 | Messages to Chat, 100 KB prompt | 133.46 | 14.46 |
 | Messages to Chat, 100 KB reply | 316.54 | 12.75 |
@@ -407,6 +412,9 @@ These operations overlap and their savings cannot be added. See the
 
 ```sh
 blood test                                                    # no network needed
+blood bench --hw --samples 19 antseed/proxy/route_bench.blood
+blood bench --hw --samples 19 antseed/proxy/tool_bench.blood
+blood bench --hw --samples 19 antseed/proxy/reasoning_bench.blood
 blood bench --hw antseed/framing_bench.blood                 # direct framing versus a plain copy
 blood bench --hw gateway/relay_bench.blood                   # in-memory HTTP body forwarding
 node --no-warnings tools/compare.mjs ../antseed-upstream build/gateway streams  # concurrent event delivery

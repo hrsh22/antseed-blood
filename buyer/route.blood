@@ -38,6 +38,44 @@ pub fn route_offsets(src: [u8], mut spans: [u32]) -> u64 {
     locate_route(src, mut spans) ?? 0
 }
 
+// ASCII-only encoders spell even ordinary non-ASCII text as \uXXXX.
+// Decode affected strings only. Preserve all delimiters and whitespace
+// for the same structural, number and duplicate-field checks as above.
+priv fn unescape(src: [u8]) -> std.bytes.Bytes fails { std.json.Bad, UseJS } {
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let from: u64 = 0
+    while pos < src.len {
+        let start = std.bytes.find_byte(src, pos, src.len, '"')
+        if start == src.len { break }
+        let stop = std.json.stop_at(src, start + 1)
+        if stop < src.len && src[stop] == '"' {
+            pos = stop + 1
+            continue
+        }
+        let cursor = std.json.Pull.with_surrogates(src[start..src.len], .Reject)
+        let decoded = cursor.read_str_bytes(mut scratch)?
+        out.push_bytes(src[from..start])
+        std.json.push_str_bytes(mut out, decoded)
+        pos = start + cursor.offset()
+        from = pos
+    }
+    if from == 0 { fail UseJS {} }
+    out.push_bytes(src[from..src.len])
+    out
+}
+
+@export("antseed_escaped_route")
+pub fn escaped_route(src: [u8], mut spans: [u32], mut dst: [u8]) -> u64 {
+    let normalized = unescape(src) ?? return 0
+    let value = normalized.view_of()
+    let n = locate_route(value, mut spans) ?? return 0
+    if n > dst.len { return 0 }
+    if n == value.len { return std.slice.copy_from(mut dst, value) }
+    if pack(value, mut dst[0..n]) { n } else { 0 }
+}
+
 /// Compact only JSON that passed the serialization checks above. Copy
 /// uninterrupted spans, including all spaces and escapes in strings.
 @export("antseed_compact")

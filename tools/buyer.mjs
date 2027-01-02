@@ -133,8 +133,40 @@ for (const space of [0, 2]) {
 for (let at = 0; at < 24; at++) for (const c of ['u0061', '/']) for (const run of [1, 2, 3, 4]) {
   const value = '\\\\user/' + 'x'.repeat(at) + '\\'.repeat(run) + c;
   const body = Buffer.from('{"model":"antseed","messages":[{"role":"user","content":"' + value + '"}]}');
-  assert.equal(!!native.openRoute({}, body), run % 2 === 0);
+  const plan = {};
+  assert.ok(native.openRoute(plan, body));
+  assert.equal(Buffer.from(plan.packed).toString(), JSON.stringify(JSON.parse(body)));
+  if (run % 2 === 0) assert.equal(plan.packed, body);
   checkBody(body);
+}
+// Non-ASCII strings and escaped keys must be canonical before computing
+// offsets. Reject duplicates after decoding, including inside a message.
+for (const spaces of ['', '  ']) {
+  for (const value of ['\\ud83c\\udf0f', '\\u4f60\\u597D', '\\u005c\\u0022', '\\u002F', 'literal\\\\u4567\\u0022',
+    ...Array.from({ length: 32 }, (_, i) => '\\u' + i.toString(16).padStart(4, '0'))]) {
+    const text = JSON.stringify({ model: 'antseed', routing: { k: true }, metadata: { user_id: 'abc' },
+      messages: [{ role: 'user', content: 'user-text' }] }, null, spaces)
+      .replace('routing', 'rout\\u0069ng').replace('user-text', 'start ' + value + ' end');
+    const raw = Buffer.from(text);
+    const plan = {};
+    assert.ok(native.openRoute(plan, raw), value);
+    const canonical = json(JSON.parse(text));
+    assert.deepEqual(plan.packed, canonical);
+    assert.equal(native.firstTurn(plan, raw), native.session(canonical, false, 0));
+    assert.equal(new Uint8Array(plan.packed.buffer, plan.packed.byteLength).every(c => c === 0), true);
+    checkBody(raw);
+  }
+}
+for (const source of ['{"model":"a","mod\\u0065l":"b"}','{"messages":[{"role":"a","r\\u006fle":"b"}]}',
+  '{"model":"\\uD800"}', '{"a":"\\udc00"}', '{"b":"\\u12Z4"}', '{"\\u0061":0 1}', '{"\\u0061":true,}',
+  '{"\\u0061":"invalid\nstring"}', '{"\\u0061":1}\\u0020', '{"a":"\\u0022" "missing": 1}']) {
+  assert.equal(native.openRoute({}, Buffer.from(source)), null, source);
+}
+for (const [label, content] of [['CJK', '\\u4f60\\u597d'.repeat(8192)], ['emoji', '\\ud83c\\udf0f'.repeat(8192)],
+  ['sparse', ('x'.repeat(984) + '\\u2713').repeat(100)]]) {
+  const raw = Buffer.from('{"model":"antseed","routing":{"k":"value"},"messages":[{"role":"user","content":"' + content + '"}]}');
+  assert.ok(native.openRoute({}, raw));
+  compare('route escaped ' + label, () => route(original, raw), () => route(migrated, raw));
 }
 for (const extra of ['0.0000001', '-0.0', '1.25e2', '1.12345678901234567', '1.00', '-0', '1e2', '9007199254740993', '{"x":1,"x":2}', '{"z":0,"2":true}', '"\\u0061"', '"\\ud800"', '"\\/"', '[1, 2]']) {
   const raw = Buffer.from(`{"model":"antseed","messages":[{"role":"user","content":"hello","extra":${extra}}]}`);

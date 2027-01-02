@@ -62,9 +62,15 @@ pub fn size(mut p: std.json.Pull, src: [u8]) -> u64 fails { std.json.Bad, Unsupp
             raw.len
         }
         .Str => {
+            // Reject a changed spelling before parsing the whole string.
+            // A caller that normalizes escapes will validate it as it decodes.
+            let first = std.bytes.find_byte2(src, start + 1, src.len, '"', '\\')
+            let escaped = first < src.len && src[first] == '\\'
+            if escaped && first + 1 < src.len && (src[first+1] == 'u' || src[first+1] == '/') &&
+                changes(src, start, first, src.len, true) { fail Unsupported {} }
             p.skip_value()?
             let end = p.offset()
-            if !stable_escapes(src, start, end) { fail Unsupported {} }
+            if escaped && !stable_escapes(src, first, end, true) { fail Unsupported {} }
             end - start
         }
         .Bool => if p.read_bool()? { 4 } else { 5 },
@@ -127,9 +133,20 @@ priv fn unquoted(src: [u8], start: u64, pos: u64) -> bool {
     (pos - i) % 2 == 0
 }
 
+// JSON.stringify keeps lower-case control escapes that have no short
+// spelling. Only the route and history byte counts can use these spans.
+priv fn changes(src: [u8], start: u64, pos: u64, end: u64, controls: bool) -> bool {
+    if !unquoted(src, start, pos) { return false }
+    if !controls || pos + 6 > end || src[pos+1] != 'u' || src[pos+2] != '0' || src[pos+3] != '0' { return true }
+    let hi = src[pos+4]
+    let lo = src[pos+5]
+    if (lo >= 'A' && lo <= 'F') || hi > '1' { return true }
+    hi == '0' && (lo == '8' || lo == '9' || lo == 'a' || lo == 'c' || lo == 'd')
+}
+
 /// JSON.stringify changes only Unicode and slash escapes. Test eight
 /// adjacent pairs together and examine quoting only for actual matches.
-fn stable_escapes(src: [u8], start: u64, end: u64) -> bool {
+fn stable_escapes(src: [u8], start: u64, end: u64, controls: bool) -> bool {
     let pos = std.bytes.find_byte(src, start, end, '\\')
     if pos == end { return true }
     // Most strings have neither pair. Let the library skip that span
@@ -143,13 +160,13 @@ fn stable_escapes(src: [u8], start: u64, end: u64) -> bool {
         let matches = zeroes(a ^ 0x5c5c5c5c5c5c5c5cu64) &
             (zeroes(b ^ 0x7575757575757575u64) | zeroes(b ^ 0x2f2f2f2f2f2f2f2fu64))
         while matches != 0 {
-            if unquoted(src, start, pos + matches.trailing_zeros()/8) { return false }
+            if changes(src, start, pos + matches.trailing_zeros()/8, end, controls) { return false }
             matches = matches & (matches - 1)
         }
         pos += 8
     }
     while pos + 1 < end {
-        if src[pos] == '\\' && (src[pos+1] == '/' || src[pos+1] == 'u') && unquoted(src, start, pos) { return false }
+        if src[pos] == '\\' && (src[pos+1] == '/' || src[pos+1] == 'u') && changes(src, start, pos, end, controls) { return false }
         pos += 1
     }
     true

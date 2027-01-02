@@ -81,6 +81,15 @@ static napi_value route(napi_env env, napi_callback_info info) {
     CHECK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
     if (argc != 2 || !read_bytes(env, args[0], &src) || !(table = route_table(env, args[1]))) return miss(env);
     const uint64_t n = antseed_route(src.data, src.len, spans, 14);
+    if (!n && !blood_last_trap_code() && src.len <= UINT32_MAX && memchr(src.data, '\\', src.len)) {
+        void *out;
+        CHECK(napi_create_arraybuffer(env, src.len, &out, &result));
+        const uint64_t size = antseed_escaped_route(src.data, src.len, spans, 14, out, src.len);
+        if (!size || size > src.len) return miss(env);
+        if (size < src.len) memset((uint8_t *)out + size, 0, src.len - size);
+        memcpy(table, spans, sizeof spans);
+        return byte_view(env, result, size, src.len);
+    }
     if (!n || n > src.len) return miss(env);
     memcpy(table, spans, sizeof spans);
     if (n == src.len) return args[0];
