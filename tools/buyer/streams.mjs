@@ -104,6 +104,33 @@ export function streams(original, migrated, native, compare) {
         check(calls);
         check(calls, { ...options, includeReasoning: false });
       }
+      // Terminals, late errors and data interleaved in the same network
+      // packet must not reopen a stream or emit an answer twice.
+      for (const prefix of [[], [text[from]('   ')], [text[from]('answer')]]) {
+        const failure = block('error', { error: { message: 'late', type: 'rate_limit_error' } });
+        check([start[from], ...prefix, ...end[from], failure, text[from]('late')], options, true);
+        check([start[from], ...prefix, Buffer.concat([failure, ...end[from], text[from]('ignored')])]);
+        check([start[from], ...prefix, Buffer.concat([...end[from], failure, text[from]('ignored')])]);
+      }
+      if (from === chat) for (const reason of ['stop', 'length', 'tool_calls', 'content_filter', 'schema_enforcement_failed']) {
+        check([start[from], choice({}, reason), end[chat][1]]);
+        check([start[from], tokens[0], choice({}, reason), end[chat][1]]);
+      }
+      if (to === chat) {
+        const run = Buffer.concat(Array.from({ length: 64 }, (_, i) => text[from](i % 2 ? '世界' : 'a')));
+        assert.ok(native.textRun(run, from === messages, 'id', 'model', 1));
+        const mixed = Buffer.concat([run, ...end[from]]);
+        assert.equal(native.textRun(mixed, from === messages, 'id', 'model', 1), null);
+        check([start[from], tokens[0], run, mixed]);
+        check([start[from], tokens[0], run.subarray(0, 12), run.subarray(12), ...end[from]]);
+        const batch = create => {
+          const adapter = create(options);
+          adapter.adaptChunk(chunk(start[from]));
+          adapter.adaptChunk(chunk(tokens[0]));
+          return () => adapter.adaptChunk(chunk(run));
+        };
+        compare('64 text events ' + from + ' → Chat', batch(original), batch(migrated));
+      }
       const token = chunk(text[from](' Δ'));
       function steady(create) {
         const adapter = create(options);

@@ -1,0 +1,49 @@
+/// packages/api-adapter/src/{stream-transform,utils}.ts.
+/// States 0..3 are open (bit 0 text, bit 1 tool). Terminal states are
+/// absorbing. A protocol terminal in the final chunk takes precedence
+/// over EOF. See advanceStream in the optional buyer bridge.
+namespace buyer
+
+@export("antseed_advance")
+pub fn advance(state: u32, flags: u32, reason: [u8]) -> u32 {
+    if state >= 4u32 { return state }
+    let seen = state | (flags & 3u32)
+    if (flags & 4u32) != 0u32 { return 4u32 } // error
+    if (flags & 8u32) != 0u32 {
+        if (flags & 16u32) != 0u32 || std.bytes.eq(reason, "length") ||
+            std.bytes.eq(reason, "content_filter") || std.bytes.eq(reason, "schema_enforcement_failed") {
+            return 5u32 // incomplete
+        }
+        if seen == 0u32 && ((flags & 32u32) != 0u32 || std.bytes.eq(reason, "stop") ||
+            std.bytes.eq(reason, "tool_calls")) { return 6u32 } // no answer
+        return 7u32 // completed
+    }
+    if (flags & 64u32) != 0u32 { return 8u32 } // cut off
+    seen
+}
+
+// Once the first text arrived, more text changes neither source state
+// nor Chat's id/model. Translate the whole run atomically, preserving
+// event boundaries. A mixed run falls back before committing any output.
+@export("antseed_chat_run")
+pub fn chat_run(src: [u8], anthropic: bool, id: [u8], model: [u8], created: u64, dest: u64) -> bool needs { Output } {
+    if src.len == 0 || !std.bytes.ends_with(src, "\n\n") { return false }
+    let head = std.bytes.Bytes.with_capacity(id.len + model.len + 160)
+    chat_prefix(mut head, id, model, created)
+    head.push_str("\"content\":\"")
+    let b = std.bytes.Bytes.with_capacity(src.len + head.len() + 64)
+    let pos: u64 = 0
+    while pos < src.len {
+        let end = std.bytes.find(src, pos, src.len, "\n\n")
+        if end == src.len { return false }
+        let block = src[pos..end]
+        let (at, n) = event_text(block, anthropic) ?? return false
+        // event_text certifies a non-escaped JSON string. Its bytes
+        // already have the spelling JSON.stringify would emit.
+        b.push_bytes(head.view_of())
+        b.push_bytes(block[at..at+n])
+        b.push_str("\"},\"finish_reason\":null}]}\n\n")
+        pos = end + 2
+    }
+    Output.send(dest, b.view_of())
+}

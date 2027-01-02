@@ -308,3 +308,54 @@ export function applyQuality(t, chunk) {
 export const policy = native.policy;
 export const classify = native.classify;
 export const catalog = native.catalog;
+
+// Map the adapter's normalized observations into Blood's stream state.
+// A steady run with no new observation needs no transition or array copy.
+const endings = [null, null, null, null, 'error', 'incomplete', 'no_answer', 'completed', 'cut_off'];
+export function streamFlow(normalizer, renderer, cutOff) {
+  let state = 0;
+  const outcome = () => endings[state];
+  const adaptChunk = chunk => {
+    if (state >= 4) return renderer.render([], chunk, outcome());
+    if ((state & 1) && !chunk.done && renderer.textRun && normalizer.readyForText?.()) {
+      const data = renderer.textRun(chunk.data, normalizer.anthropic);
+      if (data) return [{ requestId: chunk.requestId, data, done: chunk.done }];
+    }
+    const events = normalizer.feed(chunk);
+    let flags = chunk.done ? 64 : 0;
+    let reason = '';
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i];
+      if (event.type === 'text_delta') {
+        if (!((flags | state) & 1) && event.delta.trim()) flags |= 1;
+      } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
+        if (!(state & 2)) flags |= 2;
+      } else if (event.type === 'response_done' || event.type === 'response_error') {
+        if (event.type === 'response_error') flags |= 4;
+        else {
+          flags |= 8;
+          if (event.incomplete) flags |= 16;
+          if (event.finishReason === null) flags |= 32;
+          if (typeof event.finishReason === 'string') reason = event.finishReason;
+        }
+        events.length = i + 1;
+        break;
+      }
+    }
+    if (flags) state = native.advance(state, flags, reason);
+    if (state === 8) events.push(cutOff);
+    return renderer.render(events, chunk, outcome());
+  };
+  function failStream(requestId, message, code = null) {
+    if (state >= 4) return [];
+    state = native.advance(state, 4, '');
+    return renderer.render([{ type: 'response_error', message, code }],
+      { requestId, data: new Uint8Array(0), done: true }, outcome());
+  }
+  return { adaptChunk, failStream, outcome };
+}
+
+export function textRun(data, anthropic, id, model, created) {
+  if (!id.isWellFormed() || !model.isWellFormed()) return null;
+  return native.chatRun(data, anthropic, id, model, created);
+}

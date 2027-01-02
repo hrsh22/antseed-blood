@@ -2,7 +2,7 @@
 /// normalized delta, after the official adapter has advanced its state.
 namespace buyer
 
-priv fn chat(mut b: std.bytes.Bytes, kind: u32, id: [u8], model: [u8], created: u64, index: u64, delta: [u8]) {
+fn chat_prefix(mut b: std.bytes.Bytes, id: [u8], model: [u8], created: u64) {
     b.push_str("data: {\"id\":")
     std.json.push_str_bytes(mut b, id)
     b.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
@@ -10,6 +10,10 @@ priv fn chat(mut b: std.bytes.Bytes, kind: u32, id: [u8], model: [u8], created: 
     b.push_str(",\"created\":")
     b.push_u64(created)
     b.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+}
+
+priv fn chat(mut b: std.bytes.Bytes, kind: u32, id: [u8], model: [u8], created: u64, index: u64, delta: [u8]) {
+    chat_prefix(mut b, id, model, created)
     if kind == 0u32 { b.push_str("\"content\":") }
     else if kind == 1u32 { b.push_str("\"reasoning_content\":") }
     else {
