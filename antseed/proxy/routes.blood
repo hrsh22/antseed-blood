@@ -31,23 +31,51 @@ fn priority(rule: shared.policy.Policy, seller: str, model: str) -> Option<u64> 
     .Some(0)
 }
 
+priv fn Client.form(mut c: Client, kind: str) -> Option<str> {
+    let src = c.body.view_of()
+    let fields = shared.form.scan(src, kind)
+    if fields.ambiguous || !fields.closed || fields.service is .Some(_) { return .None }
+    let name = fields.model ?? return .None
+    if name.is_empty() { return .None }
+    let .Some(pin) = shared.models.pinned(name) else { c.model = name; return .Some("") }
+    // Rewrite only the model field. Binary parts may contain any octets,
+    // including a copy of the pinned model string.
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    out.push_bytes(src[0..fields.start])
+    out.push_str(pin.model)
+    out.push_bytes(src[fields.end..src.len])
+    c.model = pin.model.clone()
+    c.body = out
+    .Some(pin.peer.clone())
+}
+
 priv fn Client.resolve(mut c: Client) -> Option<str> {
+    let kind = shared.http1.value(c.headers, "content-type")
+    if std.text.ascii_lower_str(kind).starts_with("multipart/form-data") {
+        if c.path != "/v1/images/edits" { return .None }
+        return c.form(kind)
+    }
     let src = c.body.view_of()
     let fields = shared.json.fields(src) ?? return .None
     // This buyer cannot execute an account's router, proofs or pricing rules.
-    if fields.duplicate || fields.get(src, "routing") is .Some(_) || fields.get(src, "service") is .Some(_) { return .None }
-    let name = fields.text(src, "model") ?? return .None
+    if fields.duplicate || fields.get(src, "routing") is .Some(_) { return .None }
+    let service = fields.text(src, "service")
+    let named = fields.text(src, "model")
+    if fields.get(src, "service") is .Some(_) && service is .None { return .None }
+    if service is .Some(s) && named is .Some(m) && s != m { return .None }
+    let name = if service is .Some(label) { label.clone() } else { named ?? return .None }
     if name.is_empty() { return .None }
-    let .Some(pin) = shared.models.pinned(name) else { c.model = name; return .Some("") }
+    let pinned = shared.models.pinned(name)
+    if pinned is .None && service is .None { c.model = name; return .Some("") }
+    c.model = if pinned is .Some(p) { p.model.clone() } else { name }
     let obj = shared.json.Object.new()
     for i in 0..fields.names.len() {
         let key = fields.names[i]
-        if key == "model" { obj.text(key, pin.model) }
-        else { obj.raw(key, fields.at(src, i)) }
+        if key != "model" && key != "service" { obj.raw(key, fields.at(src, i)) }
     }
-    c.model = pin.model.clone()
+    obj.text("model", c.model)
     c.body = obj.finish()
-    .Some(pin.peer.clone())
+    if pinned is .Some(p) { .Some(p.peer.clone()) } else { .Some("") }
 }
 
 fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: str) needs { std.sys.Clock } {
@@ -99,6 +127,7 @@ fn Client.route(mut c: Client, cfg: Config, peers: Vec<Peer>, since: u64, boot: 
         let path = ""
         for offer in seller.services {
             if offer.model != c.model { continue }
+            if offer.protocol == "openai-images" && c.path == "/v1/images/edits" { path = c.path.clone(); break }
             let candidate = path_for(offer.protocol)
             if candidate == c.path { path = candidate; break }
             if path.is_empty() && protocol(candidate) < 3u32 && protocol(c.path) < 3u32 { path = candidate }

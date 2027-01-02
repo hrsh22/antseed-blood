@@ -1,0 +1,142 @@
+/// Field boundaries in multipart requests. File bytes remain opaque.
+namespace shared.form
+
+priv fn filled(text: str) -> Option<str> {
+    let t = shared.models.trim(text)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv const MAX_FORM_TEXT: u64 = 4096
+
+/// The boundary a `multipart/form-data` content type names.
+pub fn boundary(content_type: str) -> Option<str> {
+    let kind = shared.models.trim(content_type)
+    let low = std.text.ascii_lower_str(kind)
+    if !low.starts_with("multipart/form-data") { return .None }
+    let at = "multipart/form-data".len
+    while at < kind.len && std.text.is_ascii_space(kind.byte(at)) { at = at + 1 }
+    if at >= kind.len || kind.byte(at) != ';' { return .None }
+    while true {
+        let hit = low.find_from("boundary=", at) ?? low.len
+        if hit == low.len { return .None }
+        at = hit + "boundary=".len
+        if at >= kind.len { return .None }
+        let from = at
+        if kind.byte(at) == '"' {
+            let close = kind.find_from("\"", at + 1) ?? 0
+            if close > at + 1 { return filled(kind[at + 1..close]) }
+        }
+        let to = from
+        while to < kind.len && kind.byte(to) != ';' && !std.text.is_ascii_space(kind.byte(to)) { to = to + 1 }
+        if to > from { return filled(kind[from..to]) }
+    }
+    .None
+}
+
+/// The `service` and `model` fields of a form.
+pub struct Fields {
+    pub service: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub ambiguous: bool = false,
+    pub closed: bool = false,
+}
+
+pub fn scan(body: [u8], content_type: str) -> Fields {
+    let fields = Fields {}
+    let .Some(name) = boundary(content_type) else { return fields }
+    let mark = std.bytes.of_str("--$name")
+    let next_mark = std.bytes.of_str("\r\n--$name")
+    let blank = std.bytes.of_str("\r\n\r\n")
+    let at = std.bytes.find(body, 0, body.len, mark.view_of())
+    while at < body.len {
+        at = at + mark.len()
+        if at + 1 < body.len && body[at] == '-' && body[at + 1] == '-' { fields.closed = true; break }
+        let head = std.bytes.find(body, at, body.len, blank.view_of())
+        if head == body.len { break }
+        let from = head + 4
+        let end = std.bytes.find(body, from, body.len, next_mark.view_of())
+        if end == body.len { break }
+        if part_name(body[at..head]) is .Some(field) && (field == "model" || field == "service") {
+            if end - from > MAX_FORM_TEXT { fields.ambiguous = true; at = end + 2; continue }
+            let value = std.text.from_utf8_lossy(body[from..end])
+            if field == "service" && fields.service is .None { fields.service = .Some(value) }
+            else if field == "model" && fields.model is .None {
+                fields.model = .Some(value)
+                fields.start = from
+                fields.end = end
+            } else { fields.ambiguous = true }
+        }
+        at = end + 2
+    }
+    fields
+}
+
+/// The name of a text field. `.None` for a file, and for a part whose name can't be read for sure.
+priv fn part_name(head: [u8]) -> Option<str> {
+    let wanted = "content-disposition:"
+    let at: u64 = 0
+    while at <= head.len {
+        let end = std.bytes.find(head, at, head.len, std.bytes.of_str("\r\n").view_of())
+        let line = head[at..end]
+        at = end + 2
+        if line.len < wanted.len || !std.bytes.eq_ignore_ascii_case(line, 0, wanted.len, wanted) { continue }
+        if std.bytes.find_any2(line, '\r', '\n') is .Some(_) { continue }
+        return disposition_name(shared.models.trim(shared.http1.latin1(line[wanted.len..line.len])))
+    }
+    .None
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_blanks(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len && is_blank(s.byte(at)) { at = at + 1 }
+    at
+}
+
+/// The `name` of a `form-data` disposition without a file name. `.None` unless every byte of it makes sense.
+priv fn disposition_name(s: str) -> Option<str> {
+    let word = "form-data"
+    if s.len < word.len || std.text.ascii_lower_str(s[0..word.len].clone()) != word { return .None }
+    if s.len > word.len && s.byte(word.len) != ';' && !is_blank(s.byte(word.len)) { return .None }
+    let seen: Vec<str> = Vec.new()
+    let name: Option<str> = .None
+    let at = word.len
+    while true {
+        at = skip_blanks(s, at)
+        if at >= s.len { break }
+        if s.byte(at) != ';' { return .None }
+        at = skip_blanks(s, at + 1)
+        if at >= s.len { break }
+        let from = at
+        while at < s.len && (std.text.is_ascii_alnum(s.byte(at)) || s.byte(at) == '*' || s.byte(at) == '_' || s.byte(at) == '-') { at = at + 1 }
+        let key = std.text.ascii_lower_str(s[from..at].clone())
+        if key.is_empty() || at >= s.len || s.byte(at) != '=' || seen.contains(key) { return .None }
+        at = at + 1
+        let value = std.bytes.Bytes.new()
+        if at < s.len && s.byte(at) == '"' {
+            at = at + 1
+            while true {
+                if at >= s.len { return .None }
+                let c = s.byte(at)
+                if c == '"' { break }
+                if c == '\\' && at + 1 < s.len && (s.byte(at + 1) == '"' || s.byte(at + 1) == '\\') { at = at + 1 }
+                value.push_byte(s.byte(at))
+                at = at + 1
+            }
+            at = at + 1
+        } else {
+            while at < s.len && s.byte(at) != ';' && !is_blank(s.byte(at)) {
+                if s.byte(at) == '"' || s.byte(at) == '\\' { return .None }
+                value.push_byte(s.byte(at))
+                at = at + 1
+            }
+            if value.is_empty() { return .None }
+        }
+        if key == "name" { name = .Some(value.into_str_lossy()) }
+        seen.push(key)
+    }
+    if seen.contains("filename") || seen.contains("filename*") { .None } else { name }
+}

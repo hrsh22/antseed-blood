@@ -31,21 +31,22 @@ process.on('exit', () => {
 for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => process.exit(1));
 const protocols = ['openai-chat-completions', 'anthropic-messages', 'openai-responses'];
 const paths = ['/v1/chat/completions', '/v1/messages', '/v1/responses'];
-function fixture(protocol = protocols[0]) {
-  const seller = start(process.execPath, ['tools/seller.mjs', upstream, protocol]);
+function fixture(protocol = protocols[0], ...options) {
+  const seller = start(process.execPath, ['tools/seller.mjs', upstream, protocol, ...options]);
   return new Promise((done, fail) => {
     createInterface({ input: seller.stdout }).once('line', line => done({ ...JSON.parse(line), seller }));
     seller.once('exit', () => fail(new Error('seller failed to start')));
   });
 }
-const [{ address, peerId, model, seller }, second, messages, responses] = await Promise.all([fixture(), fixture(), fixture(protocols[1]), fixture(protocols[2])]);
+const [{ address, peerId, model, seller }, second, messages, responses] = await Promise.all([fixture(), fixture(protocols[0], '--media'), fixture(protocols[1]), fixture(protocols[2])]);
 const [{ buyer: port }] = await portPairs(1);
 const services = [{ model, protocol: 'openai-chat-completions' }];
 // A mismatched first peer must fail authentication before dispatch.
 const wrong = randomBytes(20).toString('hex');
 const settings = { buyer: { nativeSellers: [
   { address, peerId: wrong, services }, { address, peerId, services },
-  { address: second.address, peerId: second.peerId, services },
+  { address: second.address, peerId: second.peerId, services: [...services,
+    { model: 'echo-image', protocol: 'openai-images' }, { model: 'echo-speech', protocol: 'openai-audio-speech' }] },
   ...[messages, responses].map(({ address, peerId }, i) => ({ address, peerId, services: [{ model, protocol: protocols[i + 1] }] })),
 ] } };
 writeFileSync(config, JSON.stringify(settings));
@@ -57,9 +58,9 @@ const auth = { 'x-antseed-gateway-auth': secret };
 const chat = (content, stream = false) => ({ model, stream, messages: [{ role: 'user', content }] });
 function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, cancel, onFirst, port: dest = port } = {}) {
   return new Promise((done, fail) => {
-    const data = body ? Buffer.from(JSON.stringify(body)) : undefined;
+    const data = Buffer.isBuffer(body) ? body : body ? Buffer.from(JSON.stringify(body)) : undefined;
     const req = http.request({ host: '127.0.0.1', port: dest, path, method: body ? 'POST' : 'GET', agent: false,
-      headers: { ...headers, ...(body && { 'content-type': 'application/json' }),
+      headers: { ...(body && { 'content-type': 'application/json' }), ...headers,
         ...(data && !chunked && { 'content-length': data.length }) } }, res => {
       const chunks = [];
       res.on('data', chunk => {
@@ -68,7 +69,10 @@ function ask(body, { path = '/v1/chat/completions', headers = auth, chunked, can
         chunks.push(chunk);
       });
       res.on('error', fail);
-      res.on('end', () => done({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+      res.on('end', () => {
+        const bytes = Buffer.concat(chunks);
+        done({ status: res.statusCode, headers: res.headers, bytes, text: bytes.toString() });
+      });
     });
     req.on('error', fail);
     if (chunked) {
@@ -90,7 +94,7 @@ assert.equal((await ready()).status, 200);
 assert.equal((await ask(chat('private'), { headers: {} })).status, 403);
 const catalog = await ask(undefined, { path: '/v1/models' });
 const list = JSON.parse(catalog.text).data;
-assert.equal(list.length, 1);
+assert.equal(list.length, 3);
 assert.equal(list[0].id, model);
 assert.deepEqual(list[0].supported_protocols, protocols);
 assert.equal(list[0].peers.length, 5);
@@ -172,6 +176,26 @@ for (const [src, from] of protocols.entries()) for (const [dst, to] of protocols
   }
   console.log('ok   JSON and fragmented stream', from, 'to', to);
 }
+const binary = Buffer.concat([Buffer.from([0, 255, 128, 0]), Buffer.from(second.peerId + '@echo-image'), Buffer.alloc(400000, 0xfe)]);
+const form = (name, more = '') => Buffer.concat([
+  Buffer.from('--item\r\nContent-Disposition: form-data; name="model"\r\n\r\n' + name + '\r\n' + more +
+    '--item\r\nContent-Disposition: form-data; name="image"; filename="demo.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'),
+  binary, Buffer.from('\r\n--item--\r\n'),
+]);
+const edit = { path: '/v1/images/edits', headers: { ...auth, 'content-type': 'multipart/form-data; boundary="item"' }, chunked: true };
+const image = await ask(form(second.peerId + '@echo-image'), edit);
+assert.equal(image.status, 200, image.text.slice(0, 150));
+assert.equal(image.bytes.compare(binary), 0);
+const ambiguous = form('echo-image', '--item\r\nContent-Disposition: form-data; name="model"\r\n\r\nanother\r\n');
+assert.equal((await ask(ambiguous, edit)).status, 400);
+const audio = await ask({ model: 'echo-speech', input: 'test', voice: 'fixture' }, { path: '/v1/audio/speech' });
+assert.equal(audio.status, 200, audio.text.slice(0, 150));
+assert.equal(audio.headers['content-type'], 'audio/wav');
+assert.deepEqual(audio.bytes, Buffer.from([0, 128, 240, 255, 13, 10]));
+assert.equal((await ask({ service: model, messages: chat('alias').messages })).status, 200);
+assert.equal((await ask({ ...chat('invalid'), service: 'other' })).status, 400);
+assert.equal((await ask(Buffer.from('{"model":"echo-1","mo\\u0064el":"other"}'))).status, 400);
+console.log('ok   binary multipart edit, speech, service aliases and ambiguous models');
 if (process.env.UPLOAD_BENCH === '1') {
   for (const bytes of [100000, 4000000]) {
     const body = chat('a'.repeat(bytes));

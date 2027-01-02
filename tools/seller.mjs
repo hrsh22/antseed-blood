@@ -29,11 +29,15 @@ const MODEL = 'echo-1';
 const chat = 'openai-chat-completions';
 const protocol = process.argv[3] ?? chat;
 const adapter = protocol === chat ? null : await load('apps/cli/dist/proxy/service-api-adapter.js');
+const media = process.argv.includes('--media') ? {
+  'echo-image': ['openai-images'], 'echo-speech': ['openai-audio-speech'],
+} : {};
+const mediaRequest = req => req.path === '/v1/images/edits' || req.path === '/v1/images/generations' || req.path === '/v1/audio/speech';
 const encode = (text) => new TextEncoder().encode(text);
 const provider = {
   name: 'openai',
-  services: [MODEL],
-  serviceApiProtocols: { [MODEL]: [protocol] },
+  services: [MODEL, ...Object.keys(media)],
+  serviceApiProtocols: { [MODEL]: [protocol], ...media },
   pricing: { defaults: process.argv.includes('--zero-price') ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } :
     { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   maxConcurrency: 50,
@@ -47,6 +51,16 @@ const provider = {
     return { pause, stream: body.stream === true, words: said.length > 1000 ? [`${said.length} characters`] : `You said: ${said}`.split(/(?<= )/) };
   },
   async handleRequest(req) {
+    if (mediaRequest(req)) {
+      if (req.path === '/v1/images/edits') {
+        const form = await new Response(req.body, { headers: req.headers }).formData();
+        return { requestId: req.requestId, statusCode: form.get('model') === 'echo-image' ? 200 : 400,
+          headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(await form.get('image').arrayBuffer()) };
+      }
+      const audio = req.path === '/v1/audio/speech';
+      return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': audio ? 'audio/wav' : 'application/octet-stream' },
+        body: audio ? Uint8Array.from([0, 128, 240, 255, 13, 10]) : req.body };
+    }
     const { words, stream } = this.reply(req);
     const answer = {
       id: 'chatcmpl-echo', object: 'chat.completion', created: 1, model: MODEL,
@@ -58,6 +72,7 @@ const provider = {
       fallbackModel: MODEL, streamRequested: stream }).response : response;
   },
   async handleRequestStream(req, callbacks) {
+    if (mediaRequest(req)) return this.handleRequest(req);
     const { pause, stream, words } = this.reply(req);
     if (!stream) return this.handleRequest(req);
     const headers = { 'content-type': 'text/event-stream' };

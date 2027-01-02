@@ -27,6 +27,7 @@ fn path_for(protocol: str) -> str {
         "openai-chat-completions" => "/v1/chat/completions",
         "openai-responses" => "/v1/responses",
         "anthropic-messages" => "/v1/messages",
+        "typesafe-systemone" => "/v1/systemone",
         "openai-embeddings" => "/v1/embeddings",
         "openai-images" => "/v1/images/generations",
         "openai-audio-speech" | "openai-speech" => "/v1/audio/speech",
