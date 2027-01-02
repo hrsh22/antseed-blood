@@ -2,7 +2,7 @@
 namespace antseed.proxy
 
 pub layer Os = {
-    std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Live,
+    std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Signals.Live,
     std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live,
 }
 
@@ -29,14 +29,14 @@ fn path_for(protocol: str) -> str {
         "anthropic-messages" => "/v1/messages",
         "openai-embeddings" => "/v1/embeddings",
         "openai-images" => "/v1/images/generations",
-        "openai-speech" => "/v1/audio/speech",
+        "openai-audio-speech" | "openai-speech" => "/v1/audio/speech",
         _ => "",
     }
 }
 
 priv fn invalid(why: str) -> Problem { .Invalid { why: why.clone() } }
 
-fn sellers(text: str) -> Vec<Seller> fails { Problem } {
+fn sellers(text: str, discovery: str) -> Vec<Seller> needs { std.sys.Process } fails { Problem } {
     let bytes = std.bytes.of_str(text)
     let src = bytes.view_of()
     let root = shared.json.fields(src) ?? fail invalid("invalid config")
@@ -44,13 +44,17 @@ fn sellers(text: str) -> Vec<Seller> fails { Problem } {
     let cfg = std.json.decode_bytes<Settings>(raw) ?? fail invalid("expected buyer.nativeSellers with address, peerId and services")
     if cfg.nativeSellers.is_empty() { fail invalid("no free seller configured") }
     let seen: Vec<str> = Vec.new()
+    let pins: Vec<str> = Vec.new()
     for i in 0..cfg.nativeSellers.len() {
-        let address = std.sys.SocketAddr.parse(cfg.nativeSellers[i].address) ?? fail invalid("bad seller address")
         let key = antseed.eth.Address.parse(cfg.nativeSellers[i].peerId) ?? fail invalid("bad seller peer id")
         let peer = key.peer_id()
         if seen.contains(peer) { fail invalid("duplicate seller peer id") }
         seen.push(peer.clone())
-        cfg.nativeSellers[i].address = address.text()
+        if cfg.nativeSellers[i].address == "discover" { pins.push(peer.clone()) }
+        else {
+            let address = std.sys.SocketAddr.parse(cfg.nativeSellers[i].address) ?? fail invalid("bad seller address")
+            cfg.nativeSellers[i].address = address.text()
+        }
         cfg.nativeSellers[i].peerId = peer
         let offers = cfg.nativeSellers[i].services
         if offers.is_empty() { fail invalid("empty service list") }
@@ -63,13 +67,62 @@ fn sellers(text: str) -> Vec<Seller> fails { Problem } {
             }
         }
     }
-    cfg.nativeSellers
+    if pins.is_empty() { return cfg.nativeSellers }
+    if discovery.is_empty() { fail invalid("address discover requires --native-discovery FILE") }
+    let raw_network = root.get(src, "network") ?? fail invalid("missing discovery network")
+    let verified = discover(discovery, raw_network, pins)?
+    let ready: Vec<Seller> = Vec.new()
+    for pin in cfg.nativeSellers {
+        if pin.address != "discover" { ready.push(pin.clone()); continue }
+        for row in verified {
+            if row.peerId != pin.peerId { continue }
+            let address = std.sys.SocketAddr.parse(row.address) ?? fail invalid("invalid discovery endpoint")
+            let matches: Vec<Service> = Vec.new()
+            for service in pin.services {
+                for offer in row.services {
+                    if service.model == offer.model && service.protocol == offer.protocol { matches.push(service.clone()); break }
+                }
+            }
+            if !matches.is_empty() {
+                ready.push(Seller { peerId: pin.peerId.clone(), address: address.text(), services: matches })
+            }
+            break
+        }
+    }
+    if ready.is_empty() { fail invalid("no signed free offer matched the configured peers") }
+    ready
+}
+
+priv fn discover(program: str, network: [u8], pins: Vec<str>) -> Vec<Seller> needs { std.sys.Process } fails { Problem } {
+    let fields = shared.json.fields(network) ?? fail invalid("invalid network configuration")
+    let nodes = fields.get(network, "bootstrapNodes") ?? fail invalid("missing network.bootstrapNodes")
+    let endpoints = std.json.decode_bytes<Vec<str>>(nodes) ?? fail invalid("invalid network.bootstrapNodes")
+    if endpoints.is_empty() { fail invalid("empty network.bootstrapNodes") }
+    let local = fields.get(network, "allowPrivateIPs") is .Some(flag) && shared.json.is_true(flag)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("loopback", local)
+    w.key("bootstrapNodes")
+    w.begin_array()
+    for endpoint in endpoints { w.str(endpoint) }
+    w.end_array()
+    w.end_object()
+    let args: Vec<str> = Vec.new()
+    args.push(w.finish())
+    for id in pins { args.push(id.clone()) }
+    // Resolve once before binding. No peer lookup, child process or file
+    // access is needed inside the socket loop.
+    let result = std.sys.Process.run(std.sys.Command {
+        program: program.clone(), args, cwd: "", env: .Some(Vec.new()), stdout: .Capture, stderr: .Inherit, timeout_ns: 0,
+    }) ?? fail invalid("Antseed discovery failed")
+    std.json.decode_bytes<Vec<Seller>>(std.bytes.of_str(result.stdout).view_of()) ?? fail invalid("invalid discovery result")
 }
 
 fn options() -> Config needs { Os } fails { Problem } {
     let port: u64 = 0
     let dir = ""
     let file = ""
+    let discovery = ""
     let i: u64 = 2
     while std.sys.Env.arg(i) is .Some(key) {
         i = i + 1
@@ -79,6 +132,7 @@ fn options() -> Config needs { Os } fails { Problem } {
             "--port" => { port = std.num.parse_u64(value) ?? fail invalid("invalid port") }
             "--data-dir" => { dir = value }
             "--config" => { file = value }
+            "--native-discovery" => { discovery = value }
             _ => fail invalid("unknown buyer option $key"),
         }
     }
@@ -93,5 +147,5 @@ fn options() -> Config needs { Os } fails { Problem } {
             shared.models.trim(saved)
         }
     if secret.is_empty() { fail invalid("empty gateway control secret") }
-    Config { port: port.to_u16(), secret, sellers: sellers(text)? }
+    Config { port: port.to_u16(), secret, sellers: sellers(text, discovery)? }
 }

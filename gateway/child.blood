@@ -119,6 +119,10 @@ priv fn Buyer.start(mut b: Buyer, c: gateway.config.Config) needs { gateway.Os }
         let port = c.buyer_port
         let args = ["buyer", "start", "--port", "$port", "--config",
             c.file.clone(), "--data-dir", c.data_dir.clone()].to_vec()
+        if c.native_discovery is .Some(resolver) {
+            args.push("--native-discovery")
+            args.push(resolver.clone())
+        }
         // Never pass the wallet passphrase, desktop identity or provider
         // environment to a process that only needs a control credential.
         let env: Vec<str> = Vec.new()

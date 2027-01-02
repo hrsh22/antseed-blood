@@ -1,0 +1,58 @@
+// Only public peer ids and bootstrap endpoints cross this boundary.
+// The SDK verifies signatures, freshness, schema and endpoint ownership.
+// The native process still authenticates the resulting connection.
+import { randomBytes } from 'node:crypto';
+import { isIPv4 } from 'node:net';
+
+const own = (obj, key) => obj && Object.hasOwn(obj, key) ? obj[key] : undefined;
+
+export function freeServices(metadata) {
+  const entries = new Map();
+  for (const provider of metadata.providers) {
+    for (const model of provider.services) {
+      const price = own(provider.servicePricing, model) ?? provider.defaultPricing;
+      const health = own(provider.serviceHealth, model);
+      // A conflicting paid offer, unknown price, or separate billing model
+      // makes this seller unsuitable even if another provider lists it free.
+      if (entries.get(model) === null || price?.inputUsdPerMillion !== 0 || price?.outputUsdPerMillion !== 0 ||
+          (price?.cachedInputUsdPerMillion ?? 0) !== 0 || own(provider.serviceUnitBillingModels, model) ||
+          health?.status === 'failing') {
+        entries.set(model, null);
+        continue;
+      }
+      const protocols = entries.get(model) ?? new Set();
+      for (const protocol of own(provider.serviceApiProtocols, model) ?? []) protocols.add(protocol);
+      entries.set(model, protocols);
+    }
+  }
+  return Array.from(entries).flatMap(([model, protocols]) => Array.from(protocols ?? [], protocol => ({ model, protocol })));
+}
+
+export async function resolvePeers({ DHTNode, HttpMetadataResolver, PeerLookup }, [network, ...ids]) {
+  const { bootstrapNodes: names, loopback } = JSON.parse(network);
+  if (!names?.length || !ids.length || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) throw Error('Expected bootstrap nodes and peer ids');
+  const bootstrapNodes = names.map(name => {
+    const match = /^([^:/\s]+):([0-9]+)$/.exec(name);
+    if (!match || +match[2] < 1 || +match[2] > 65535) throw Error('Invalid bootstrap endpoint');
+    return { host: match[1], port: Number(match[2]) };
+  });
+  if (loopback && bootstrapNodes.some(n => n.host !== '127.0.0.1')) throw Error('Private discovery requires loopback bootstrap nodes');
+  const dht = new DHTNode({ peerId: randomBytes(20).toString('hex'), port: 0, bootstrapNodes,
+    allowPrivateIPs: loopback, ...(loopback && { bindHost: '127.0.0.1' }) });
+  try {
+    await dht.start();
+    const http = new HttpMetadataResolver({ allowPrivateAddresses: loopback });
+    const metadataResolver = { resolve: peer => loopback && peer.host !== '127.0.0.1' ? null : http.resolve(peer) };
+    const lookup = new PeerLookup({ dht, metadataResolver, requireValidSignature: true, allowStaleMetadata: false });
+    const rows = await Promise.all(ids.map(async peerId => {
+      const found = await lookup.findByPeerId(peerId);
+      const result = found.filter(r => r.metadata.peerId.toLowerCase() === peerId && isIPv4(r.host))
+        .sort((a, b) => b.metadata.timestamp - a.metadata.timestamp)[0];
+      if (!result) return null;
+      return { peerId, address: result.host + ':' + result.port, services: freeServices(result.metadata) };
+    }));
+    process.stdout.write(JSON.stringify(rows.filter(Boolean)));
+  } finally {
+    await dht.stop();
+  }
+}

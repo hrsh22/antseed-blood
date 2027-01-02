@@ -34,7 +34,8 @@ const provider = {
   name: 'openai',
   services: [MODEL],
   serviceApiProtocols: { [MODEL]: [protocol] },
-  pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  pricing: { defaults: process.argv.includes('--zero-price') ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } :
+    { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   maxConcurrency: 50,
   getCapacity: () => ({ current: 0, max: 50 }),
   reply(req) {
@@ -85,7 +86,7 @@ const provider = {
   },
 };
 
-const dht = new DHTNode({ peerId: toPeerId('0'.repeat(40)), port: 0, bootstrapNodes: [], reannounceIntervalMs: 60_000, operationTimeoutMs: 5_000 });
+const dht = new DHTNode({ bindHost: '127.0.0.1', peerId: toPeerId('0'.repeat(40)), port: 0, bootstrapNodes: [], reannounceIntervalMs: 60_000, operationTimeoutMs: 5_000 });
 await dht.start();
 const seller = new AntseedNode({
   role: 'seller', dataDir: join(home, 'seller'), dhtPort: 0, signalingPort: 0,

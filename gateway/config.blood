@@ -9,6 +9,7 @@ pub struct Config {
     pub runs_buyer: bool = true,
     /// A supervised native buyer can only use the configured free peers.
     pub native_buyer: Option<str> = .None,
+    pub native_discovery: Option<str> = .None,
     /// Antseed's management pages are reachable under `/console`.
     pub console: bool = true,
     pub data_dir: str,
@@ -44,6 +45,7 @@ pub const USAGE: str = r#"antseed-blood gateway: an unofficial, small Antseed ga
     --buyer-port N        Port of the buyer (default: buyer.proxyPort from the config)
     --no-buyer            Don't start a buyer. Use one you run yourself on the buyer port
     --native-buyer FILE   Run this Blood binary for configured free sellers instead of the CLI buyer
+    --native-discovery FILE  Resolve configured peer ids using the Antseed discovery SDK on startup
     --no-console          Serve only the API, without the console
     --public-url URL      Where the console is reached (env: ANTSEED_GATEWAY_PUBLIC_URL)
     --data-dir DIR        Antseed's data directory (default: ~/.antseed, env: ANTSEED_DATA_DIR)
@@ -148,6 +150,7 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
             "--data-dir" => { data_dir = value }
             "--config" | "-c" => { file = value }
             "--antseed" => { c.antseed = value }
+            "--native-discovery" => { c.native_discovery = .Some(path_of(value, "", home)?) }
             "--native-buyer" => {
                 if shared.models.trim(value).is_empty() { fail usage("missing native buyer executable") }
                 c.native_buyer = .Some(path_of(value, "", home)?)
@@ -165,6 +168,10 @@ pub fn read(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.S
     let text = std.sys.Fs.read_text(c.file) catch {
         std.sys.IoError { kind, .. } => if kind is .NotFound { "{}" } else { fail .Other { why: "can't read ${c.file}: $kind" } }
         std.Malformed => "not text"
+    }
+    if c.native_discovery is .Some(resolver) {
+        if c.native_buyer is .None { fail usage("--native-discovery requires --native-buyer") }
+        if !(std.sys.Fs.exists(resolver) ?? false) { fail usage("discovery executable not found") }
     }
     if c.native_buyer is .Some(executable) {
         if !c.runs_buyer { fail usage("--native-buyer and --no-buyer cannot be used together") }

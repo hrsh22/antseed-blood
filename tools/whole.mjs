@@ -27,6 +27,7 @@ if (!upstreamArg) {
 }
 const upstream = resolve(upstreamArg);
 const nativeBuyer = process.env.BLOOD_NATIVE_BUYER && resolve(process.env.BLOOD_NATIVE_BUYER);
+const discovery = process.env.BLOOD_DISCOVERY && resolve(process.env.BLOOD_DISCOVERY);
 const freeRun = !!nativeBuyer || process.env.FREE_BENCH === '1';
 const cli = process.env.BLOOD_BUYER_CLI ? resolve(process.env.BLOOD_BUYER_CLI) : join(upstream, 'apps/cli/dist/cli/index.js');
 const root = mkdtempSync(join(tmpdir(), 'antseed-blood-whole-'));
@@ -57,7 +58,8 @@ const sandbox = process.platform === 'darwin' ? ['/usr/bin/sandbox-exec', '-f', 
 const node = [...sandbox, process.execPath];
 
 mkdirSync(join(root, 'seller'));
-const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream],
+const seller = spawn(node[0], [...node.slice(1), fileURLToPath(new URL('seller.mjs', import.meta.url)), upstream,
+  ...(discovery ? ['openai-chat-completions', '--zero-price'] : [])],
   { env: { PATH: process.env.PATH, HOME: join(root, 'seller') }, stdio: ['ignore', 'pipe', 'ignore'] });
 children.push(seller);
 const { address, dhtPort, peerId, model } = await new Promise((done, fail) => {
@@ -71,7 +73,7 @@ symlinkSync(join(upstream, 'plugins/router-local'), join(plugins, 'node_modules/
 writeFileSync(join(plugins, 'package.json'), '{"private":true,"dependencies":{"@antseed/router-local":"*"}}');
 const config = join(home, 'config.json');
 writeFileSync(config, JSON.stringify({
-  ...(nativeBuyer && { buyer: { nativeSellers: [{ address, peerId, services: [{ model, protocol: 'openai-chat-completions' }] }] } }),
+  ...(nativeBuyer && { buyer: { nativeSellers: [{ address: discovery ? 'discover' : address, peerId, services: [{ model, protocol: 'openai-chat-completions' }] }] } }),
   network: { noOfficialBootstrap: true, bootstrapNodes: [`127.0.0.1:${dhtPort}`], bindHost: '127.0.0.1', natTraversal: false, allowPrivateIPs: true, dhtPort: 0, signalingPort: 0 },
   payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1' } },
 }));
@@ -97,7 +99,8 @@ await new Promise(done => retail.listen(0, '127.0.0.1', done));
 const [{ port, buyer }] = await portPairs(1);
 const log = openSync(logFile, 'a');
 const binary = [...sandbox, resolve(program)];
-const gateway = spawn(binary[0], [...binary.slice(1), ...(nativeBuyer ? ['--native-buyer', nativeBuyer] : []), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
+const gateway = spawn(binary[0], [...binary.slice(1), ...(nativeBuyer ? ['--native-buyer', nativeBuyer] : []),
+  ...(discovery ? ['--native-discovery', discovery] : []), '--data-dir', data, '--config', config, '--antseed', cli, '--port', String(port), '--buyer-port', String(buyer)], {
   env: { PATH: process.env.PATH, HOME: home, ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1', ANTSEED_NO_UPDATE_CHECK: '1', ANTSEED_TELEMETRY: '0', DO_NOT_TRACK: '1',
     ANTSEED_COMPARABLE_PRICES_URL: `http://127.0.0.1:${retail.address().port}/models` },
   stdio: ['ignore', log, log],

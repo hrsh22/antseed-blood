@@ -100,7 +100,9 @@ jobs:
       - name: Test the native buyer against a loopback seller
         run: |
           node --no-warnings tools/native-buyer.mjs antseed-upstream
-          BLOOD_NATIVE_BUYER=build/antseed node --no-warnings tools/whole.mjs antseed-upstream
+          node --test tools/resolve-peers.test.mjs
+          node tools/build-discovery.mjs antseed-upstream
+          BLOOD_NATIVE_BUYER=build/antseed BLOOD_DISCOVERY=build/resolve-peers.mjs node --no-warnings tools/whole.mjs antseed-upstream
 
       - name: Test against the official seller
         run: node tools/live.mjs antseed-upstream --slow
