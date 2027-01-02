@@ -169,6 +169,9 @@ fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads:
     }
     if writes { s.send_on() }
     if reads && !s.replaying {
+        if s.up.rx.is_empty() && g.receive.cap() > s.up.rx.cap() {
+            std.mem.swap(mut s.up.rx, mut g.receive)
+        }
         match s.up.read(65_536) {
             .Moved => g.take_answer(mut s, mut asking) catch { e => g.trouble(mut s, "$e") }
             .Blocked => (),
@@ -176,6 +179,13 @@ fn Gateway.on_up(mut g: Gateway, mut s: Session, mut asking: Vec<Asking>, reads:
                 else if s.intake.end() { g.completed(mut s, mut asking) catch { e => g.trouble(mut s, "$e") } }
                 else { g.broken(mut s, "") }
             .Refused | .Failed => if s.stage == .Answer { g.unavailable(mut s, false) } else { g.broken(mut s, "the connection failed") }
+        }
+        // Forwarding can transfer the read buffer to the writer.
+        if s.up.rx.is_empty() && s.up.rx.cap() > g.receive.cap() {
+            std.mem.swap(mut s.up.rx, mut g.receive)
+        }
+        if s.client.tx.is_empty() && s.client.tx.cap() > g.receive.cap() {
+            std.mem.swap(mut s.client.tx, mut g.receive)
         }
     }
     g.settle(mut s)

@@ -29,6 +29,9 @@ pub linear struct Gateway {
     next_token: u64,
     /// A token is unique across client, upstream and control sockets.
     positions: Map<u64, u64> = Map.new(),
+    /// One socket read runs at a time. Incomplete headers and pending
+    /// writes stay with their connection, only empty storage returns here.
+    receive: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// How many connections fit, two sockets each.
     room: u64,
     /// Clients are let in once the buyer answers, or after a minute.
