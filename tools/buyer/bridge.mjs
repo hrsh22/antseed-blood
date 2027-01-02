@@ -480,3 +480,5 @@ export function textRun(data, anthropic, id, model, created) {
   if (!id.isWellFormed() || !model.isWellFormed()) return null;
   return native.chatRun(data, anthropic, id, model, created);
 }
+
+export const gather = native.gather;

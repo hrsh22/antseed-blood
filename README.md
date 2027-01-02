@@ -285,7 +285,7 @@ Run these from the repository root. Set `NODE_INCLUDE_DIR` if `node_api.h` is in
 ```sh
 node tools/build-buyer.mjs ../antseed-upstream
 node --no-warnings tools/buyer.mjs ../antseed-upstream
-node --no-warnings --test build/buyer-cli/dist/proxy/{buyer-proxy-speed,conversation-identity,network-models,route-policy,response-quality,service-api-adapter,telemetry}.test.js
+node --no-warnings --test build/buyer-cli/dist/proxy/{buyer-proxy-speed,conversation-identity,network-models,route-policy,response-quality,service-api-adapter,telemetry,video-download}.test.js
 BLOOD_BUYER_CLI=build/buyer-cli/dist/cli/index.js node --no-warnings tools/whole.mjs ../antseed-upstream
 ```
 
@@ -318,7 +318,11 @@ implementation when an input falls outside a supported case.
   stream flags, writes HTTP frames and scans split or combined incoming HTTP frames. The CLI
   owns each partial payload and grows it only as data arrives. Mixed control traffic,
   oversized frames and encrypted connections use Antseed's protocol implementation.
-- The CLI passes response bytes directly to Node's HTTP writer. For CLI telemetry, Blood
+- Blood assembles responses spanning multiple slabs into one allocation. The CLI reuses
+  available tail space and writes owned response and video chunks directly to Node.
+  Antseed retains control of delivery acknowledgements, cancellation and accounting.
+  Run `node tools/video-bench.mjs build/stock` to isolate video writer overhead.
+- For CLI telemetry, Blood
   locates usage objects in JSON and SSE, including a separate opening frame. Antseed still
   interprets the reports and calculates costs. Missing or zero counts and unsupported event
   layouts use the full response. The receipt and payment paths always use the original bytes.

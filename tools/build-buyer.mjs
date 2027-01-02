@@ -262,12 +262,41 @@ function wire() {
 import { MAX_PAYLOAD_SIZE } from '@antseed/protocol/messages';
 ${read(join(root, 'tools/buyer/mux.mjs'))}
 ${mux}`;
+  const accumulator = realpathSync(join(core, 'dist/stream-buffer.js'));
+  const slabs = read(accumulator);
+  const first = slabs.indexOf('const output = new Uint8Array(prefix.length + this.totalBytes);');
+  const last = slabs.indexOf('this.clear();', first);
+  if (first < 0 || last < 0) throw Error('Missing stream buffer assembly');
+  let buffer = replace(slabs, 'slabs = [];\n    tailUsed', 'slabs = [];\n    last = EMPTY;\n    tailUsed');
+  buffer = replace(buffer, 'this.slabs.push(slab);', 'this.slabs.push(slab); this.last = slab;');
+  buffer = replace(buffer, 'this.slabs = [];', 'this.slabs = []; this.last = EMPTY;');
+  const opening = slabs.indexOf('let offset = 0;');
+  const growth = slabs.indexOf('if (offset < chunk.length)', opening);
+  if (opening < 0 || growth < 0) throw Error('Missing stream-buffer growth');
+  buffer = replace(buffer, slabs.slice(opening, growth), `const current = this.last;
+        const offset = current.length - this.tailUsed;
+        if (chunk.length <= offset) {
+            if (chunk.length === 1) current[this.tailUsed] = chunk[0];
+            else current.set(chunk, this.tailUsed);
+            this.tailUsed += chunk.length;
+            this.totalBytes += chunk.length;
+            return true;
+        }
+        if (offset) {
+            current.set(chunk.subarray(0, offset), this.tailUsed);
+            this.totalBytes += offset;
+        }
+        `);
+  buffer = replace(buffer, slabs.slice(first, last), `const output = gather(prefix, this.slabs, this.tailUsed, prefix.length + this.totalBytes);
+        `);
+  writeFileSync(join(modules, 'blood-buffer.js'), `import { gather } from ${JSON.stringify(bridge)};\n${buffer}`);
   const patched = join(modules, 'blood-mux.js');
   writeFileSync(patched, source);
   run(process.execPath, ['--check', patched]);
   writeFileSync(join(modules, 'blood-loader.mjs'), `import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
 const modules = new Map([
+  [${JSON.stringify(pathToFileURL(accumulator).href)}, './blood-buffer.js'],
   [${JSON.stringify(pathToFileURL(original).href)}, './blood-mux.js'],
   [${JSON.stringify(pathToFileURL(framing).href)}, './blood-framing.js'],
 ]);
@@ -311,6 +340,14 @@ function catalog(source) {
   source = replace(source, aggregate, aggregate + '\n    if (aggregateOffers(entry, guaranteedIntersection)) return;');
   source = replace(source, 'const ranked = rankModelRoutes(', 'const ranked = rankBuyerRoutes(');
   return "import { aggregateOffers } from './blood-catalog.mjs';\nimport { rankBuyerRoutes } from './blood-ranking.mjs';\n" + source;
+}
+
+function video(source) {
+  // Incoming chunks own their bytes until ServerResponse has drained.
+  // Completion, verification, price, acknowledgement and slot ownership
+  // are entirely the original Antseed implementation.
+  source = replace(source, 'response.write(Buffer.from(chunk.data))', 'response.write(chunk.data)');
+  return replace(source, 'response.end(Buffer.from(answer));', 'response.end(answer);');
 }
 
 function telemetry(source) {
@@ -401,7 +438,7 @@ try {
     mkdirSync(dirname(local), { recursive: true });
     symlinkSync(dep, local, 'dir');
   }
-  for (const [name, patch] of [['telemetry', telemetry], ['response-quality', quality], ['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
+  for (const [name, patch] of [['video-download', video], ['telemetry', telemetry], ['response-quality', quality], ['request-utils', requests], ['conversation-identity', identity], ['buyer-proxy', proxy], ['network-models', catalog]]) {
     const file = join(modules, name + '.js');
     writeFileSync(file, patch(read(file)));
     run(process.execPath, ['--check', file]);

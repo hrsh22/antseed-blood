@@ -609,6 +609,36 @@ static napi_value fn(napi_env env, napi_callback_info info) { \
 SCAN(hints, antseed_hints)
 SCAN(quality, antseed_quality)
 
+// One call for the entire set of slabs. Gather one borrowed view at a
+// time so no JavaScript property access can invalidate an earlier view.
+static napi_value gather(napi_env env, napi_callback_info info) {
+    size_t argc = 4, at = 0;
+    napi_value argv[4], storage, result, array;
+    uint32_t count;
+    int64_t tail, length;
+    uint8_t *out;
+    CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    if (argc != 4) return invalid(env);
+    CHECK(napi_get_array_length(env, argv[1], &count));
+    CHECK(napi_get_value_int64(env, argv[2], &tail));
+    CHECK(napi_get_value_int64(env, argv[3], &length));
+    if (tail < 0 || length <= 0 || !count) return invalid(env);
+    CHECK(napi_create_buffer(env, length, (void **)&out, &storage));
+    for (uint64_t i = 0; i <= count; i++) {
+        napi_value part = argv[0];
+        if (i) CHECK(napi_get_element(env, argv[1], (uint32_t)i - 1, &part));
+        bytes src;
+        if (!read_bytes(env, part, &src)) return invalid(env);
+        size_t used = i == count ? (size_t)tail : src.len;
+        if (!antseed_copy_part(src.data, src.len, used, out, length, at)) return invalid(env);
+        at += used;
+    }
+    if (at != (size_t)length) return invalid(env);
+    CHECK(napi_get_typedarray_info(env, storage, NULL, NULL, NULL, &array, NULL));
+    CHECK(napi_create_typedarray(env, napi_uint8_array, length, array, 0, &result));
+    return result;
+}
+
 static void leave(void *unused) {
     (void)unused;
     blood_thread_leave();
@@ -622,7 +652,7 @@ static napi_value init(napi_env env, napi_value exports) {
     }
     CHECK(napi_add_env_cleanup_hook(env, leave, NULL));
     const napi_property_descriptor methods[] = {
-        METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
+        METHOD(gather), METHOD(plainReply), METHOD(advance), METHOD(chatRun), METHOD(firstTurn), METHOD(route), METHOD(reports), METHOD(hints), METHOD(packet), METHOD(packets), METHOD(incoming), METHOD(quality), METHOD(rewrite), METHOD(session), METHOD(service), METHOD(noRouting), METHOD(delta), METHOD(convert), METHOD(answer), METHOD(boundary), METHOD(frames), METHOD(stripHistory), METHOD(wholeArguments), METHOD(argumentPrefix), METHOD(wire), METHOD(policy), METHOD(classify), METHOD(catalog), METHOD(score) };
     CHECK(napi_define_properties(env, exports, sizeof methods / sizeof methods[0], methods));
     return exports;
 }

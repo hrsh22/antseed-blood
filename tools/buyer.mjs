@@ -1,3 +1,4 @@
+import { accumulators } from './buyer/buffer-tests.mjs';
 import { reports } from './buyer/report-tests.mjs';
 import { intake } from './buyer/intake-tests.mjs';
 import { quality } from './buyer/quality-tests.mjs';
@@ -19,6 +20,7 @@ const load = (base, file) => import(pathToFileURL(resolve(base, file)));
 const native = await load(buyer, 'blood.mjs');
 const json = obj => new TextEncoder().encode(JSON.stringify(obj));
 const timings = [];
+await accumulators(upstream, buyer, compare);
 function compare(name, original, migrated, iterations = 1) {
   assert.deepEqual(migrated(), original(), name);
   if (!process.env.BENCH) return;

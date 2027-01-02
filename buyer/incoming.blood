@@ -96,3 +96,11 @@ pub fn incoming(src: [u8], chunk: bool, mut meta: [u64], dest: u64) -> bool need
     decode(src, chunk, mut meta, dest) catch { UseJS => return false }
     true
 }
+
+// packages/buyer-core/src/stream-buffer.ts. The accumulator owns every
+// slab. Use just the initialized tail and build one exact response.
+@export("antseed_copy_part")
+pub fn copy_part(src: [u8], used: u64, mut out: [u8], start: u64) -> bool {
+    if used > src.len || start > out.len || used > out.len - start { return false }
+    std.slice.copy_from(mut out[start..start+used], src[0..used]) == used
+}
